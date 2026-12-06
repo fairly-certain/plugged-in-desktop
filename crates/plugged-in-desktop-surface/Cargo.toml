@@ -1,0 +1,23 @@
+[package]
+name = "plugged-in-desktop-surface"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 OR MIT"
+publish = false
+description = "Isolated zero-copy VideoFrame & plugged-in-wgpu::Nv12Renderer bridge into Rune NativeSurface."
+
+[dependencies]
+plugged-in-media = { path = "../../../plugged-in/crates/plugged-in-media" }
+plugged-in-wgpu = { path = "../../../plugged-in/crates/plugged-in-wgpu" }
+rune-media = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5", default-features = false, features = ["metal-backend"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+dbg_macro = "deny"
+todo = "deny"
