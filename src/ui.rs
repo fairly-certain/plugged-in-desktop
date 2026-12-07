@@ -9,7 +9,9 @@
 //! - Progressive macOS TCC & Linux Wayland Portal Permissions Onboarding.
 
 use plugged_in_core::{FocusOwner, KvmRole};
-use plugged_in_protocol::{Edge, InputKind, ScrollPhase};
+use plugged_in_protocol::{
+    Edge, InputKind, PermissionEntry, PermissionKind, PermissionStatus, ScrollPhase,
+};
 use rune::{
     ColorScheme, Cx, Drag, El, GesturePhase, KeyEvent, Phase, PhysicalInput, PhysicalKeyCode,
     PointerEvent, SurfaceFit, Tx, WheelEvent, col, el, row, text,
@@ -19,8 +21,7 @@ use rune_kit::{Button, ButtonVariant, TextInput};
 use crate::geometry::{local_to_stream_norm, norm_to_local};
 use crate::keymap::keycode_to_hid;
 use crate::state::{
-    ConnectionStatus, HostSourceMode, OnboardingState, SessionCommand, ShellTab, TransportBadge,
-    ViewerState,
+    ConnectionStatus, HostSourceMode, SessionCommand, ShellTab, TransportBadge, ViewerState,
 };
 use crate::theme::{METRICS, Paint};
 
@@ -420,6 +421,7 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
     } else {
         ButtonVariant::Neutral
     })
+    .disabled(!topo.virtual_display_supported)
     .on_press(move |s: &mut ViewerState| {
         let next = !s.topology.virtual_display_active;
         s.topology.virtual_display_active = next;
@@ -598,7 +600,7 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
         "Enter the other computer's LAN or Tailscale IP:24940 and click Start Sharing (works Mac <-> Linux in either direction).".into()
     };
 
-    col()
+    let mut card = col()
         .key("host-share-card")
         .w_full()
         .fill(p.bg_panel())
@@ -610,8 +612,55 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
             text("Share This Screen & Allow Remote Control")
                 .font(p.title())
                 .color(p.text()),
-        )
-        .child(source_row)
+        );
+
+    if cfg!(target_os = "macos")
+        && state.host_source != HostSourceMode::Synthetic
+        && state.permissions.is_missing(PermissionKind::ScreenRecording)
+    {
+        let warn = p.warning();
+        card = card.child(
+            row()
+                .key("host-screen-recording-banner")
+                .w_full()
+                .items_center()
+                .fill(warn.bg)
+                .border(1.0, p.border())
+                .radius(METRICS.radius)
+                .padding(METRICS.gap_sm)
+                .gap(METRICS.gap_sm)
+                .child(
+                    text(format!(
+                        "Screen Recording permission needed for {} to share your display. Enable it in System Settings, then relaunch.",
+                        state.permissions.responsible_app
+                    ))
+                    .font(p.mono_metric())
+                    .color(warn.fg)
+                    .wrap()
+                    .grow(1.0),
+                )
+                .child(
+                    Button::new("Grant & Open Settings")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut ViewerState| {
+                            s.request_permission(PermissionKind::ScreenRecording);
+                        })
+                        .build(p.k)
+                        .key("host-grant-screen-recording"),
+                )
+                .child(
+                    Button::new("Relaunch App")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut ViewerState| {
+                            s.relaunch_app();
+                        })
+                        .build(p.k)
+                        .key("host-relaunch-app"),
+                ),
+        );
+    }
+
+    card.child(source_row)
         .child(connect_row)
         .child(
             text(status_line)
@@ -624,10 +673,14 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
 
 fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
     let snap = &state.engine_snapshot;
+    let waiting_ax = state.waiting_for_permission == Some(PermissionKind::Accessibility);
+    let missing_ax = state.permissions.is_missing(PermissionKind::Accessibility);
     let kvm_on = state.kvm_enabled || snap.running;
     let focus_remote = matches!(snap.focus, FocusOwner::Remote { .. });
 
-    let (status_label, status_colors) = if snap.running && snap.peer_connected && focus_remote {
+    let (status_label, status_colors) = if waiting_ax {
+        ("WAITING FOR ACCESSIBILITY", p.warning())
+    } else if snap.running && snap.peer_connected && focus_remote {
         ("REMOTE FOCUS", p.info())
     } else if snap.running && snap.peer_connected {
         ("KVM LINKED", p.success())
@@ -746,7 +799,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
             .key("peers-toggle-focus"),
         );
 
-    col()
+    let mut card = col()
         .key("kvm-sharing-card")
         .w_full()
         .fill(p.bg_panel())
@@ -766,30 +819,85 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                         .grow(1.0),
                 )
                 .child(badge(status_label, status_colors.fg, status_colors.bg, p)),
-        )
-        .child(
+        );
+
+    if missing_ax || waiting_ax {
+        let warn = p.warning();
+        let detail = if waiting_ax {
+            format!(
+                "Waiting for {} in System Settings -> Privacy & Security -> Accessibility. Toggle it ON and Mouse Sharing will start automatically (no relaunch needed).",
+                state.permissions.responsible_app
+            )
+        } else {
+            state
+                .permissions
+                .entry(PermissionKind::Accessibility)
+                .map_or_else(
+                    || PermissionKind::Accessibility.reason().to_owned(),
+                    |e| e.detail.clone(),
+                )
+        };
+        card = card.child(
             row()
+                .key("kvm-accessibility-banner")
                 .w_full()
                 .items_center()
-                .gap(METRICS.gap_md)
-                .child(role_row)
-                .child(el().grow(1.0))
-                .child(edge_row),
-        )
-        .child(controls_row)
-        .child(
-            text(format!(
-                "Engine: forwarded={} | injected={} | wakeup+send P50={}µs P99={}µs · Hotkeys: Ctrl+Opt+Shift+S (remote) · Ctrl+Opt+Shift+Esc (local)",
-                snap.events_forwarded,
-                snap.events_injected,
-                snap.wakeup_send_p50_us,
-                snap.wakeup_send_p99_us,
-            ))
-            .font(p.mono_metric())
-            .color(p.muted())
-            .wrap()
-            .w_full(),
-        )
+                .fill(warn.bg)
+                .border(1.0, p.border())
+                .radius(METRICS.radius)
+                .padding(METRICS.gap_sm)
+                .gap(METRICS.gap_sm)
+                .child(
+                    text(detail)
+                        .font(p.mono_metric())
+                        .color(warn.fg)
+                        .wrap()
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Grant & Open Settings")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(|s: &mut ViewerState| {
+                            s.request_permission(PermissionKind::Accessibility);
+                        })
+                        .build(p.k)
+                        .key("kvm-grant-accessibility"),
+                )
+                .child(
+                    Button::new("Reveal in Finder")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut ViewerState| {
+                            s.reveal_app_in_finder();
+                        })
+                        .build(p.k)
+                        .key("kvm-reveal-finder"),
+                ),
+        );
+    }
+
+    card.child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(METRICS.gap_md)
+            .child(role_row)
+            .child(el().grow(1.0))
+            .child(edge_row),
+    )
+    .child(controls_row)
+    .child(
+        text(format!(
+            "Engine: forwarded={} | injected={} | wakeup+send P50={}µs P99={}µs · Hotkeys: Ctrl+Opt+Shift+S (remote) · Ctrl+Opt+Shift+Esc (local)",
+            snap.events_forwarded,
+            snap.events_injected,
+            snap.wakeup_send_p50_us,
+            snap.wakeup_send_p99_us,
+        ))
+        .font(p.mono_metric())
+        .color(p.muted())
+        .wrap()
+        .w_full(),
+    )
 }
 
 fn peers_view(state: &ViewerState, p: Paint) -> El {
@@ -863,9 +971,41 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
         )
 }
 
-fn permission_row(label: &str, detail: &str, ok: bool, p: Paint) -> El {
-    let colors = if ok { p.success() } else { p.warning() };
+fn permission_entry_row(entry: &PermissionEntry, p: Paint) -> El {
+    let kind = entry.kind;
+    let (pill_label, colors) = match entry.status {
+        PermissionStatus::Granted => ("GRANTED", p.success()),
+        PermissionStatus::Missing => ("ACTION NEEDED", p.warning()),
+        PermissionStatus::NotApplicable => ("N/A", p.info()),
+    };
+
+    let mut badges = row().gap(METRICS.gap_xs).items_center();
+    if entry.requires_relaunch && entry.status.is_missing() {
+        let info = p.info();
+        badges = badges.child(badge("RELAUNCH AFTER GRANT", info.fg, info.bg, p));
+    }
+    badges = badges.child(badge(pill_label, colors.fg, colors.bg, p));
+
+    let mut actions = row().gap(METRICS.gap_xs).items_center();
+    if entry.status.is_missing() {
+        let grant_label = if entry.auto_registers_in_settings {
+            "Grant & Open Settings"
+        } else {
+            "Open Settings"
+        };
+        actions = actions.child(
+            Button::new(grant_label)
+                .variant(ButtonVariant::Contrast)
+                .on_press(move |s: &mut ViewerState| {
+                    s.request_permission(kind);
+                })
+                .build(p.k)
+                .key(format!("perm-grant-{}", kind.key())),
+        );
+    }
+
     row()
+        .key(format!("perm-row-{}", kind.key()))
         .w_full()
         .items_center()
         .fill(p.bg_subtle())
@@ -876,21 +1016,57 @@ fn permission_row(label: &str, detail: &str, ok: bool, p: Paint) -> El {
         .child(
             col()
                 .grow(1.0)
-                .gap(2.0)
-                .child(text(label).font(p.title()).color(p.text()))
-                .child(text(detail).font(p.mono_metric()).color(p.muted())),
+                .gap(4.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(METRICS.gap_sm)
+                        .child(text(kind.title()).font(p.title()).color(p.text()))
+                        .child(badges),
+                )
+                .child(
+                    text(kind.reason())
+                        .font(p.body())
+                        .color(p.text())
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    text(&entry.detail)
+                        .font(p.mono_metric())
+                        .color(p.muted())
+                        .wrap()
+                        .w_full(),
+                ),
         )
-        .child(badge(
-            if ok { "GRANTED / READY" } else { "ACTION NEEDED" },
-            colors.fg,
-            colors.bg,
-            p,
-        ))
+        .child(actions)
 }
 
 fn onboarding_view(state: &ViewerState, p: Paint) -> El {
-    let ob = &state.onboarding;
-    col()
+    let report = &state.permissions;
+    let missing_count = report
+        .entries
+        .iter()
+        .filter(|e| e.status.is_missing())
+        .count();
+    let summary_line = if missing_count == 0 {
+        format!(
+            "All declared OS permissions are ready for {}.",
+            report.responsible_app
+        )
+    } else {
+        format!(
+            "Responsible app: {} · {} permission(s) need attention. Accessibility takes effect immediately; Screen Recording and Full Disk Access take effect after relaunch.",
+            report.responsible_app, missing_count
+        )
+    };
+    let bundle_line = report.app_bundle_path.as_deref().map_or_else(
+        || "Running from CLI / developer build (grant permissions to your parent terminal or install Plugged-In.app).".to_owned(),
+        |path| format!("App bundle: {path}"),
+    );
+
+    let mut view_col = col()
         .key("onboarding-view")
         .w_full()
         .grow(1.0)
@@ -904,12 +1080,19 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
                 .padding(METRICS.pad_card)
                 .gap(METRICS.gap_sm)
                 .child(
-                    text(format!("OS Permissions & Portal Onboarding · {}", ob.os_label))
+                    text(format!("Unified OS Permissions · {}", report.os_label))
                         .font(p.title())
                         .color(p.text()),
                 )
                 .child(
-                    text(&ob.status_note)
+                    text(summary_line)
+                        .font(p.body())
+                        .color(p.text())
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    text(bundle_line)
                         .font(p.mono_metric())
                         .color(p.muted())
                         .wrap()
@@ -919,60 +1102,40 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
                     row()
                         .gap(METRICS.gap_sm)
                         .child(
-                            Button::new("Request Screen Recording")
+                            Button::new("Refresh Status")
                                 .variant(ButtonVariant::Contrast)
                                 .on_press(|s: &mut ViewerState| {
-                                    if let Some(sess) = &s.session {
-                                        sess.send(SessionCommand::RequestScreenCapturePrompt);
-                                    } else {
-                                        s.onboarding.screen_recording_granted = true;
-                                    }
-                                })
-                                .build(p.k)
-                                .key("onboarding-request-screen"),
-                        )
-                        .child(
-                            Button::new("Refresh Status")
-                                .variant(ButtonVariant::Neutral)
-                                .on_press(|s: &mut ViewerState| {
-                                    if let Some(sess) = &s.session {
-                                        sess.send(SessionCommand::RefreshPermissions);
-                                    } else {
-                                        s.onboarding = OnboardingState::probe_live();
-                                    }
+                                    s.refresh_permissions();
                                 })
                                 .build(p.k)
                                 .key("onboarding-refresh"),
+                        )
+                        .child(
+                            Button::new("Reveal App in Finder")
+                                .variant(ButtonVariant::Neutral)
+                                .on_press(|s: &mut ViewerState| {
+                                    s.reveal_app_in_finder();
+                                })
+                                .build(p.k)
+                                .key("onboarding-reveal-finder"),
+                        )
+                        .child(
+                            Button::new("Relaunch App")
+                                .variant(ButtonVariant::Neutral)
+                                .on_press(|s: &mut ViewerState| {
+                                    s.relaunch_app();
+                                })
+                                .build(p.k)
+                                .key("onboarding-relaunch"),
                         ),
                 ),
-        )
-        .child(permission_row(
-            "Accessibility / Input Injection",
-            &format!(
-                "macOS CGEventTap & AXIsProcessTrusted / Linux RemoteDesktop EIS portal token ({})",
-                if ob.linux_remote_desktop_token { "persisted" } else { "not stored" }
-            ),
-            ob.accessibility_granted,
-            p,
-        ))
-        .child(permission_row(
-            "Screen Capture (Monitor)",
-            &format!(
-                "macOS ScreenCaptureKit TCC / Linux ScreenCast Monitor token ({})",
-                if ob.linux_screencast_token { "persisted" } else { "not stored" }
-            ),
-            ob.screen_recording_granted,
-            p,
-        ))
-        .child(permission_row(
-            "Virtual Display (Sidecar)",
-            &format!(
-                "macOS CGVirtualDisplay / Linux xdg-desktop-portal `SourceType::VIRTUAL` (supported={})",
-                state.topology.virtual_display_supported
-            ),
-            ob.linux_virtual_token || cfg!(target_os = "macos"),
-            p,
-        ))
+        );
+
+    for entry in &report.entries {
+        view_col = view_col.child(permission_entry_row(entry, p));
+    }
+
+    view_col
 }
 
 pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
@@ -1164,5 +1327,51 @@ mod tests {
         click(&mut rt, "kvm-toggle-btn");
         assert!(rt.state.kvm_enabled);
         assert!(rt.state.engine_snapshot.running);
+    }
+
+    #[test]
+    fn onboarding_renders_all_unified_permission_rows_and_inline_kvm_banner() {
+        let mut rt = Runtime::new(
+            ViewerState::scene_onboarding(),
+            view,
+            (1280.0, 780.0),
+            Env::new(true, 2.0),
+        );
+        let _ = rt.frame(0.0);
+        for kind in PermissionKind::ALL {
+            assert!(
+                rt.find(&format!("perm-row-{}", kind.key())).is_some(),
+                "missing permission row for {:?}",
+                kind
+            );
+        }
+        assert!(rt.find("onboarding-reveal-finder").is_some());
+        assert!(rt.find("onboarding-relaunch").is_some());
+        assert!(rt.find("perm-grant-screen-recording").is_some());
+
+        // Clicking Grant in fixture mode flips ScreenRecording to Granted.
+        let (x, y) = rt
+            .find("perm-grant-screen-recording")
+            .expect("grant button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        let _ = rt.frame(0.0);
+        assert!(
+            rt.state
+                .permissions
+                .is_granted(PermissionKind::ScreenRecording)
+        );
+
+        // Missing Accessibility surfaces inline banner inside KVM card.
+        let mut peers = ViewerState::scene_peers();
+        peers.permissions = crate::state::fixture_permission_report(
+            PermissionStatus::Missing,
+            PermissionStatus::Granted,
+            PermissionStatus::Missing,
+        );
+        let mut rt_peers = Runtime::new(peers, view, (1280.0, 780.0), Env::new(true, 2.0));
+        let _ = rt_peers.frame(0.0);
+        assert!(rt_peers.find("kvm-accessibility-banner").is_some());
+        assert!(rt_peers.find("kvm-grant-accessibility").is_some());
     }
 }

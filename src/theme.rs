@@ -95,6 +95,11 @@ impl Paint {
     }
 
     #[must_use]
+    pub(crate) fn body(self) -> TextStyle {
+        self.k.ty.body.lh(20.0)
+    }
+
+    #[must_use]
     pub(crate) fn mono_metric(self) -> TextStyle {
         self.k.ty.small_medium.lh(16.0)
     }

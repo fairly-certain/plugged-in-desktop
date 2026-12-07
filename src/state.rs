@@ -8,10 +8,14 @@
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use plugged_in_core::{EngineSnapshot, FocusOwner, KvmController, KvmRole};
 use plugged_in_desktop_surface::RuneVideoBridge;
-use plugged_in_protocol::{DisplayRect, DisplayTopology, Edge, InputEvent};
+use plugged_in_protocol::{
+    DisplayRect, DisplayTopology, Edge, InputEvent, PermissionEntry, PermissionKind,
+    PermissionReport, PermissionStatus,
+};
 pub(crate) use plugged_in_session::HostSourceMode;
 use plugged_in_session::ScreenShareHandle;
 use rune::{AppHandle, ColorScheme, NativeSurface, TextEdit};
@@ -205,78 +209,46 @@ impl Default for TopologyState {
     }
 }
 
-/// OS permission & portal onboarding status snapshot.
-#[derive(Debug, Clone)]
-pub(crate) struct OnboardingState {
-    pub(crate) os_label: String,
-    pub(crate) accessibility_granted: bool,
-    pub(crate) screen_recording_granted: bool,
-    pub(crate) linux_remote_desktop_token: bool,
-    pub(crate) linux_screencast_token: bool,
-    pub(crate) linux_virtual_token: bool,
-    pub(crate) status_note: String,
-}
-
-impl OnboardingState {
-    #[must_use]
-    pub(crate) fn probe_live() -> Self {
-        #[cfg(target_os = "macos")]
-        {
-            let accessibility_granted = plugged_in_platform::macos::has_accessibility_permission();
-            let screen_recording_granted =
-                plugged_in_media::macos::has_screen_capture_permission();
-            Self {
-                os_label: "macOS (Apple Silicon)".into(),
-                accessibility_granted,
-                screen_recording_granted,
-                linux_remote_desktop_token: false,
-                linux_screencast_token: false,
-                linux_virtual_token: false,
-                status_note: if accessibility_granted && screen_recording_granted {
-                    "All macOS TCC permissions granted for zero-copy capture and KVM injection."
-                        .into()
+/// Deterministic fixture [`PermissionReport`] for headless scenes & tests (no OS probes).
+#[must_use]
+pub(crate) fn fixture_permission_report(
+    accessibility: PermissionStatus,
+    screen_recording: PermissionStatus,
+    full_disk: PermissionStatus,
+) -> PermissionReport {
+    PermissionReport {
+        os_label: "macOS (Apple Silicon)".into(),
+        app_bundle_path: Some("/Applications/Plugged-In.app".into()),
+        responsible_app: "Plugged-In.app".into(),
+        entries: vec![
+            PermissionEntry::new(
+                PermissionKind::Accessibility,
+                accessibility,
+                if accessibility.is_granted() {
+                    "Granted via macOS Accessibility (CGEventTap / CGEventPost ready)."
                 } else {
-                    "Grant Accessibility and Screen Recording in System Settings for live capture."
-                        .into()
+                    "Toggle Plugged-In.app ON in System Settings -> Privacy & Security -> Accessibility (takes effect immediately)."
                 },
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use plugged_in_platform::linux::{
-                ScreenCastMode, has_persisted_remote_desktop_token,
-                has_persisted_screencast_token_for,
-            };
-            let rd = has_persisted_remote_desktop_token();
-            let sc = has_persisted_screencast_token_for(ScreenCastMode::Monitor);
-            let virt = has_persisted_screencast_token_for(ScreenCastMode::Virtual);
-            Self {
-                os_label: "Linux (Wayland xdg-desktop-portal)".into(),
-                accessibility_granted: rd,
-                screen_recording_granted: sc,
-                linux_remote_desktop_token: rd,
-                linux_screencast_token: sc,
-                linux_virtual_token: virt,
-                status_note: if rd && sc {
-                    "Persisted GNOME portal restore tokens ready for silent reconnect.".into()
+            ),
+            PermissionEntry::new(
+                PermissionKind::ScreenRecording,
+                screen_recording,
+                if screen_recording.is_granted() {
+                    "Granted via macOS Screen & System Audio Recording (ScreenCaptureKit ready)."
                 } else {
-                    "Approve one-time GNOME RemoteDesktop & ScreenCast prompt to store restore tokens."
-                        .into()
+                    "Enable Plugged-In.app in Screen & System Audio Recording, then click Relaunch App."
                 },
-            }
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            Self {
-                os_label: "Unsupported OS".into(),
-                accessibility_granted: false,
-                screen_recording_granted: false,
-                linux_remote_desktop_token: false,
-                linux_screencast_token: false,
-                linux_virtual_token: false,
-                status_note: "Native capture requires macOS or Linux Wayland.".into(),
-            }
-        }
+            ),
+            PermissionEntry::new(
+                PermissionKind::FullDiskAccess,
+                full_disk,
+                if full_disk.is_granted() {
+                    "Granted via macOS Full Disk Access."
+                } else {
+                    "Optional now — prepared for VM disk images & backups. Click Reveal in Finder and drag Plugged-In.app into Full Disk Access."
+                },
+            ),
+        ],
     }
 }
 
@@ -298,9 +270,18 @@ pub(crate) enum SessionCommand {
         addr: SocketAddr,
         edge: Edge,
     },
+    /// Open OS privacy settings for `kind`, poll live every 500 ms, and auto-start KVM when granted.
+    WatchPermissionForKvm {
+        kind: PermissionKind,
+        role: KvmRole,
+        addr: SocketAddr,
+        edge: Edge,
+    },
     StopKvm,
     SetVirtualDisplay(bool),
-    RequestScreenCapturePrompt,
+    RequestPermission(PermissionKind),
+    RevealAppInFinder,
+    RelaunchApp,
     RefreshPermissions,
 }
 
@@ -310,6 +291,7 @@ pub(crate) struct SessionHandle {
     session: ScreenShareHandle,
     kvm: KvmController,
     app: AppHandle<ViewerState>,
+    watch_gen: Arc<AtomicU64>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -325,11 +307,16 @@ impl SessionHandle {
         kvm: KvmController,
         app: AppHandle<ViewerState>,
     ) -> Self {
-        Self { session, kvm, app }
+        Self {
+            session,
+            kvm,
+            app,
+            watch_gen: Arc::new(AtomicU64::new(0)),
+        }
     }
 
     pub(crate) fn send(&self, cmd: SessionCommand) {
-        crate::receiver::dispatch_command(&self.session, &self.kvm, &self.app, cmd);
+        crate::receiver::dispatch_command(&self.session, &self.kvm, &self.app, &self.watch_gen, cmd);
     }
 }
 
@@ -356,7 +343,8 @@ pub(crate) struct ViewerState {
     pub(crate) kvm_enabled: bool,
     pub(crate) kvm_logs: Vec<String>,
     pub(crate) topology: TopologyState,
-    pub(crate) onboarding: OnboardingState,
+    pub(crate) permissions: PermissionReport,
+    pub(crate) waiting_for_permission: Option<PermissionKind>,
     pub(crate) engine_snapshot: Arc<EngineSnapshot>,
     pub(crate) appearance: ColorScheme,
     pub(crate) listen_addr: String,
@@ -388,15 +376,12 @@ impl Default for ViewerState {
             kvm_enabled: false,
             kvm_logs: Vec::new(),
             topology: TopologyState::default(),
-            onboarding: OnboardingState {
-                os_label: "macOS (Apple Silicon)".into(),
-                accessibility_granted: false,
-                screen_recording_granted: false,
-                linux_remote_desktop_token: false,
-                linux_screencast_token: false,
-                linux_virtual_token: false,
-                status_note: "Run live permissions check or approve OS dialogs.".into(),
-            },
+            permissions: fixture_permission_report(
+                PermissionStatus::Granted,
+                PermissionStatus::Granted,
+                PermissionStatus::Missing,
+            ),
+            waiting_for_permission: None,
             engine_snapshot: Arc::new(EngineSnapshot::default()),
             appearance: ColorScheme::Dark,
             listen_addr: "0.0.0.0:24940".into(),
@@ -424,7 +409,8 @@ impl ViewerState {
             ),
             host_source,
             host_streaming: host_target.is_some(),
-            onboarding: OnboardingState::probe_live(),
+            permissions: plugged_in_platform::probe_permissions(),
+            waiting_for_permission: None,
             session: Some(session),
             ..Self::default()
         };
@@ -437,6 +423,25 @@ impl ViewerState {
         let raw = self.peer_addr_input.text.trim().to_owned();
         match raw.parse::<SocketAddr>() {
             Ok(addr) if addr.port() < u16::MAX => {
+                if cfg!(target_os = "macos")
+                    && self.session.is_some()
+                    && self.host_source != HostSourceMode::Synthetic
+                    && self.permissions.is_missing(PermissionKind::ScreenRecording)
+                {
+                    let msg = format!(
+                        "Screen Recording permission required for {} — opening System Settings; enable it and click Relaunch App.",
+                        self.permissions.responsible_app
+                    );
+                    self.host_streaming = false;
+                    self.host_status = Some(msg.clone());
+                    self.notice = Some(msg);
+                    if let Some(sess) = &self.session {
+                        sess.send(SessionCommand::RequestPermission(
+                            PermissionKind::ScreenRecording,
+                        ));
+                    }
+                    return;
+                }
                 self.host_target = Some(addr.to_string());
                 self.host_streaming = true;
                 self.host_status = Some(format!(
@@ -496,6 +501,26 @@ impl ViewerState {
         let raw = self.kvm_addr_input.text.trim().to_owned();
         match raw.parse::<SocketAddr>() {
             Ok(addr) => {
+                if cfg!(target_os = "macos")
+                    && self.permissions.is_missing(PermissionKind::Accessibility)
+                {
+                    self.kvm_enabled = false;
+                    self.waiting_for_permission = Some(PermissionKind::Accessibility);
+                    self.notice = Some(format!(
+                        "Accessibility permission needed for {} — opening System Settings; Mouse Sharing will start automatically as soon as you toggle it ON.",
+                        self.permissions.responsible_app
+                    ));
+                    if let Some(sess) = &self.session {
+                        sess.send(SessionCommand::WatchPermissionForKvm {
+                            kind: PermissionKind::Accessibility,
+                            role: self.kvm_role,
+                            addr,
+                            edge: self.kvm_edge,
+                        });
+                    }
+                    return;
+                }
+                self.waiting_for_permission = None;
                 self.kvm_enabled = true;
                 self.notice = Some(match self.kvm_role {
                     KvmRole::Sender => format!(
@@ -525,6 +550,7 @@ impl ViewerState {
             }
             Err(_) => {
                 self.kvm_enabled = false;
+                self.waiting_for_permission = None;
                 self.notice = Some(format!(
                     "Invalid KVM address {raw:?} (expected <ip>:<port>, e.g. 192.168.0.65:24910)"
                 ));
@@ -535,6 +561,7 @@ impl ViewerState {
     /// Disable standalone KVM mouse & keyboard sharing cleanly.
     pub(crate) fn stop_kvm(&mut self) {
         self.kvm_enabled = false;
+        self.waiting_for_permission = None;
         self.notice = Some("Mouse & Keyboard Sharing (KVM) turned OFF".into());
         if let Some(sess) = &self.session {
             sess.send(SessionCommand::StopKvm);
@@ -545,10 +572,62 @@ impl ViewerState {
 
     /// 1-click toggle for standalone Mouse & Keyboard Sharing (KVM).
     pub(crate) fn toggle_kvm(&mut self) {
-        if self.kvm_enabled || self.engine_snapshot.running {
+        if self.kvm_enabled || self.engine_snapshot.running || self.waiting_for_permission.is_some()
+        {
             self.stop_kvm();
         } else {
             self.start_kvm_from_input();
+        }
+    }
+
+    /// Request OS permission & open the corresponding System Settings pane (or simulate grant in headless scenes).
+    pub(crate) fn request_permission(&mut self, kind: PermissionKind) {
+        if let Some(sess) = &self.session {
+            self.notice = Some(format!(
+                "Opening {} settings for {}...",
+                kind.title(),
+                self.permissions.responsible_app
+            ));
+            sess.send(SessionCommand::RequestPermission(kind));
+        } else {
+            for entry in &mut self.permissions.entries {
+                if entry.kind == kind {
+                    entry.status = PermissionStatus::Granted;
+                    entry.detail = format!("Granted ({})", kind.title());
+                }
+            }
+            if self.waiting_for_permission == Some(kind) {
+                self.waiting_for_permission = None;
+            }
+            self.notice = Some(format!("{} granted (fixture mode)", kind.title()));
+        }
+    }
+
+    /// Reveal the running `.app` bundle in Finder.
+    pub(crate) fn reveal_app_in_finder(&mut self) {
+        if let Some(sess) = &self.session {
+            sess.send(SessionCommand::RevealAppInFinder);
+        } else {
+            self.notice = Some("Revealed /Applications/Plugged-In.app in Finder (fixture mode)".into());
+        }
+    }
+
+    /// Relaunch the running `.app` bundle so macOS picks up newly toggled Screen Recording / Full Disk Access.
+    pub(crate) fn relaunch_app(&mut self) {
+        if let Some(sess) = &self.session {
+            self.notice = Some("Relaunching Plugged-In.app...".into());
+            sess.send(SessionCommand::RelaunchApp);
+        } else {
+            self.notice = Some("Relaunching Plugged-In.app (fixture mode)".into());
+        }
+    }
+
+    /// Re-probe live OS permission statuses.
+    pub(crate) fn refresh_permissions(&mut self) {
+        if let Some(sess) = &self.session {
+            sess.send(SessionCommand::RefreshPermissions);
+        } else {
+            self.notice = Some("Refreshed permission statuses (fixture mode)".into());
         }
     }
 
@@ -693,17 +772,11 @@ impl ViewerState {
     pub(crate) fn scene_onboarding() -> Self {
         let mut s = Self::scene_viewer_live();
         s.tab = ShellTab::Onboarding;
-        s.onboarding = OnboardingState {
-            os_label: "macOS (Apple Silicon)".into(),
-            accessibility_granted: true,
-            screen_recording_granted: false,
-            linux_remote_desktop_token: true,
-            linux_screencast_token: true,
-            linux_virtual_token: false,
-            status_note:
-                "Accessibility granted. Click Request Screen Recording to enable live SCStream."
-                    .into(),
-        };
+        s.permissions = fixture_permission_report(
+            PermissionStatus::Granted,
+            PermissionStatus::Missing,
+            PermissionStatus::Missing,
+        );
         s
     }
 

@@ -21,8 +21,26 @@ PROFILE="${PROFILE:-release}"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 APP_NAME="Plugged-In.app"
 BUNDLE_ID="dev.fairlycertain.plugged-in"
-CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 OPEN_AFTER=0
+
+detect_codesign_identity() {
+  local identities
+  identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  local pattern found
+  for pattern in "Fairly Certain Dev" "Apple Development:" "Developer ID Application:"; do
+    found="$(printf '%s\n' "$identities" | sed -n "s/.*\"\\([^\"]*${pattern}[^\"]*\\)\".*/\\1/p" | head -n 1)"
+    if [[ -n "$found" ]]; then
+      printf '%s\n' "$found"
+      return 0
+    fi
+  done
+  printf '%s\n' "-"
+}
+
+if [[ -z "$CODESIGN_IDENTITY" ]]; then
+  CODESIGN_IDENTITY="$(detect_codesign_identity)"
+fi
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -134,7 +152,12 @@ fi
 rm -rf "$DEST_APP"
 mv "$STAGE_APP" "$DEST_APP"
 
-echo "Installed $DEST_APP ($BUNDLE_VERSION, $BUNDLE_ID)"
+if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
+  echo "Installed $DEST_APP ($BUNDLE_VERSION, $BUNDLE_ID, ad-hoc signed)"
+  echo "Tip: create a self-signed Code Signing cert named 'Fairly Certain Dev' in Keychain Access so macOS TCC permissions persist across rebuilds."
+else
+  echo "Installed $DEST_APP ($BUNDLE_VERSION, $BUNDLE_ID, signed with '$CODESIGN_IDENTITY')"
+fi
 
 if [[ "$OPEN_AFTER" -eq 1 ]]; then
   open -a "$DEST_APP"

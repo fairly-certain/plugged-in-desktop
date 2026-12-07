@@ -6,13 +6,15 @@
 //! and folds coalesced session callbacks into `AppHandle<ViewerState>`.
 
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::Duration;
 
 use plugged_in_core::{CoalescingHost, EngineHost, KvmController, KvmRole};
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_media::VideoFrame;
 use plugged_in_platform::ModifierPolicy;
+use plugged_in_protocol::{PermissionKind, PermissionStatus};
 use plugged_in_session::{
     CursorUpdate, FramePresentation, HostSourceMode, ScreenShareHandle, ScreenShareHost,
     SessionConfig, SessionLinkStatus, SessionStats, SessionTransportKind,
@@ -20,7 +22,7 @@ use plugged_in_session::{
 use rune::{AppHandle, NativeSurface};
 
 use crate::state::{
-    ConnectionStatus, OnboardingState, SessionCommand, SessionHandle, TransportBadge, ViewerState,
+    ConnectionStatus, SessionCommand, SessionHandle, TransportBadge, ViewerState,
 };
 
 struct RuneScreenShareHost {
@@ -251,11 +253,13 @@ pub(crate) fn spawn_session(
     SessionHandle::new(session, kvm, handle)
 }
 
-/// Dispatch a UI-originated `SessionCommand` into `plugged-in-session` or `KvmController`.
+/// Dispatch a UI-originated `SessionCommand` into `plugged-in-session`, `KvmController`,
+/// or `plugged-in-platform::permissions`.
 pub(crate) fn dispatch_command(
     session: &ScreenShareHandle,
     kvm: &KvmController,
     handle: &AppHandle<ViewerState>,
+    watch_gen: &Arc<AtomicU64>,
     cmd: SessionCommand,
 ) {
     match cmd {
@@ -274,11 +278,72 @@ pub(crate) fn dispatch_command(
         SessionCommand::StopHost => {
             session.stop_host();
         }
-        SessionCommand::StartKvm { role, addr, edge } => match role {
-            KvmRole::Sender => kvm.start_sender(addr, edge),
-            KvmRole::Receiver => kvm.start_receiver(addr, edge, ModifierPolicy::Physical),
-        },
+        SessionCommand::StartKvm { role, addr, edge } => {
+            watch_gen.fetch_add(1, Ordering::SeqCst);
+            match role {
+                KvmRole::Sender => kvm.start_sender(addr, edge),
+                KvmRole::Receiver => kvm.start_receiver(addr, edge, ModifierPolicy::Physical),
+            }
+        }
+        SessionCommand::WatchPermissionForKvm {
+            kind,
+            role,
+            addr,
+            edge,
+        } => {
+            let my_gen = watch_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            let gen_ref = Arc::clone(watch_gen);
+            let h = handle.clone();
+            let kvm = kvm.clone();
+            let _ = std::thread::Builder::new()
+                .name("plugged-in-perms-watch".into())
+                .spawn(move || {
+                    if let Err(err) = plugged_in_platform::request_and_open_settings(kind) {
+                        let msg = format!("Could not open {} settings: {err}", kind.title());
+                        h.update(move |st, _tx| {
+                            st.notice = Some(msg);
+                        });
+                    }
+                    // Poll every 500 ms for up to 120 s so toggling Accessibility ON starts KVM instantly.
+                    for _ in 0..240 {
+                        if gen_ref.load(Ordering::SeqCst) != my_gen {
+                            return;
+                        }
+                        if plugged_in_platform::check_permission(kind) == PermissionStatus::Granted
+                        {
+                            let fresh = plugged_in_platform::probe_permissions();
+                            h.update(move |st, _tx| {
+                                st.permissions = fresh;
+                                st.waiting_for_permission = None;
+                                st.kvm_enabled = true;
+                                st.notice = Some(format!(
+                                    "{} granted! Starting Mouse & Keyboard Sharing -> {addr}...",
+                                    kind.title()
+                                ));
+                            });
+                            match role {
+                                KvmRole::Sender => kvm.start_sender(addr, edge),
+                                KvmRole::Receiver => {
+                                    kvm.start_receiver(addr, edge, ModifierPolicy::Physical);
+                                }
+                            }
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    if gen_ref.load(Ordering::SeqCst) == my_gen {
+                        let fresh = plugged_in_platform::probe_permissions();
+                        h.update(move |st, _tx| {
+                            st.permissions = fresh;
+                            if st.waiting_for_permission == Some(kind) {
+                                st.waiting_for_permission = None;
+                            }
+                        });
+                    }
+                });
+        }
         SessionCommand::StopKvm => {
+            watch_gen.fetch_add(1, Ordering::SeqCst);
             kvm.stop();
         }
         SessionCommand::SetVirtualDisplay(active) => {
@@ -289,21 +354,67 @@ pub(crate) fn dispatch_command(
         SessionCommand::RequestFocus(owner) => {
             kvm.request_focus(owner);
         }
-        SessionCommand::RequestScreenCapturePrompt => {
+        SessionCommand::RequestPermission(kind) => {
             let h = handle.clone();
             let _ = std::thread::Builder::new()
-                .name("plugged-in-perms-probe".into())
+                .name("plugged-in-perms-request".into())
                 .spawn(move || {
-                    #[cfg(target_os = "macos")]
-                    {
-                        let _ = plugged_in_media::macos::preflight_screen_capture(
-                            plugged_in_media::macos::MacCaptureConfig::default(),
-                        );
-                    }
-                    let fresh = OnboardingState::probe_live();
+                    let req_err = plugged_in_platform::request_and_open_settings(kind).err();
+                    let fresh = plugged_in_platform::probe_permissions();
+                    let err_msg = req_err.map(|e| format!("{}: {e}", kind.title()));
                     h.update(move |st, _tx| {
-                        st.onboarding = fresh;
+                        st.permissions = fresh;
+                        if let Some(msg) = err_msg {
+                            st.notice = Some(msg);
+                        }
                     });
+                    // For live-toggling Accessibility on macOS, poll for 60 s so the UI pill turns green automatically.
+                    if cfg!(target_os = "macos") && kind == PermissionKind::Accessibility {
+                        for _ in 0..120 {
+                            std::thread::sleep(Duration::from_millis(500));
+                            if plugged_in_platform::check_permission(kind)
+                                == PermissionStatus::Granted
+                            {
+                                let fresh = plugged_in_platform::probe_permissions();
+                                h.update(move |st, _tx| {
+                                    st.permissions = fresh;
+                                    st.notice = Some(
+                                        "Accessibility granted! Mouse & Keyboard Sharing is ready."
+                                            .into(),
+                                    );
+                                });
+                                break;
+                            }
+                        }
+                    }
+                });
+        }
+        SessionCommand::RevealAppInFinder => {
+            let h = handle.clone();
+            let _ = std::thread::Builder::new()
+                .name("plugged-in-reveal-finder".into())
+                .spawn(move || {
+                    let msg = match plugged_in_platform::reveal_current_app_in_finder() {
+                        Ok(()) => "Revealed app in Finder (drag it into System Settings if needed)."
+                            .into(),
+                        Err(err) => format!("Could not reveal app in Finder: {err}"),
+                    };
+                    h.update(move |st, _tx| {
+                        st.notice = Some(msg);
+                    });
+                });
+        }
+        SessionCommand::RelaunchApp => {
+            let h = handle.clone();
+            let _ = std::thread::Builder::new()
+                .name("plugged-in-relaunch".into())
+                .spawn(move || {
+                    if let Err(err) = plugged_in_platform::relaunch_current_app() {
+                        let msg = format!("Relaunch unavailable: {err}");
+                        h.update(move |st, _tx| {
+                            st.notice = Some(msg);
+                        });
+                    }
                 });
         }
         SessionCommand::RefreshPermissions => {
@@ -311,9 +422,10 @@ pub(crate) fn dispatch_command(
             let _ = std::thread::Builder::new()
                 .name("plugged-in-perms-refresh".into())
                 .spawn(move || {
-                    let fresh = OnboardingState::probe_live();
+                    let fresh = plugged_in_platform::probe_permissions();
                     h.update(move |st, _tx| {
-                        st.onboarding = fresh;
+                        st.permissions = fresh;
+                        st.notice = Some("Refreshed OS permission statuses.".into());
                     });
                 });
         }
