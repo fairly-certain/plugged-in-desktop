@@ -217,7 +217,7 @@ pub(crate) fn fixture_permission_report(
     full_disk: PermissionStatus,
 ) -> PermissionReport {
     PermissionReport {
-        os_label: "macOS (Apple Silicon)".into(),
+        os_label: "macOS 27.0.1 (Privacy & Security)".into(),
         app_bundle_path: Some("/Applications/Plugged-In.app".into()),
         responsible_app: "Plugged-In.app".into(),
         entries: vec![
@@ -225,27 +225,28 @@ pub(crate) fn fixture_permission_report(
                 PermissionKind::Accessibility,
                 accessibility,
                 if accessibility.is_granted() {
-                    "Granted via macOS Accessibility (CGEventTap / CGEventPost ready)."
+                    "Granted via Privacy & Security -> Device Control and Data Access (CGEventTap / CGEventPost ready)."
                 } else {
-                    "Toggle Plugged-In.app ON in System Settings -> Privacy & Security -> Accessibility (takes effect immediately)."
+                    "Toggle Plugged-In.app ON in System Settings -> Privacy & Security -> Device Control and Data Access (takes effect immediately)."
                 },
-            ),
+            )
+            .with_title("Device Control and Data Access (Accessibility)"),
             PermissionEntry::new(
                 PermissionKind::ScreenRecording,
                 screen_recording,
                 if screen_recording.is_granted() {
-                    "Granted via macOS Screen & System Audio Recording (ScreenCaptureKit ready)."
+                    "Granted via Privacy & Security -> Screen & System Audio Recording (ScreenCaptureKit ready)."
                 } else {
-                    "Enable Plugged-In.app in Screen & System Audio Recording, then click Relaunch App."
+                    "Enable Plugged-In.app in Privacy & Security -> Screen & System Audio Recording, then click Relaunch App."
                 },
             ),
             PermissionEntry::new(
                 PermissionKind::FullDiskAccess,
                 full_disk,
                 if full_disk.is_granted() {
-                    "Granted via macOS Full Disk Access."
+                    "Granted via Privacy & Security -> Full Disk Access."
                 } else {
-                    "Optional now — prepared for VM disk images & backups. Click Reveal in Finder and drag Plugged-In.app into Full Disk Access."
+                    "Optional now — prepared for VM disk images & backups. Click Reveal in Finder and drag Plugged-In.app into Privacy & Security -> Full Disk Access."
                 },
             ),
         ],
@@ -504,10 +505,14 @@ impl ViewerState {
                 if cfg!(target_os = "macos")
                     && self.permissions.is_missing(PermissionKind::Accessibility)
                 {
+                    let perm_name = self
+                        .permissions
+                        .display_title(PermissionKind::Accessibility)
+                        .to_owned();
                     self.kvm_enabled = false;
                     self.waiting_for_permission = Some(PermissionKind::Accessibility);
                     self.notice = Some(format!(
-                        "Accessibility permission needed for {} — opening System Settings; Mouse Sharing will start automatically as soon as you toggle it ON.",
+                        "{perm_name} needed for {} — opening System Settings -> Privacy & Security; Mouse Sharing will start automatically once toggled ON.",
                         self.permissions.responsible_app
                     ));
                     if let Some(sess) = &self.session {
@@ -582,10 +587,10 @@ impl ViewerState {
 
     /// Request OS permission & open the corresponding System Settings pane (or simulate grant in headless scenes).
     pub(crate) fn request_permission(&mut self, kind: PermissionKind) {
+        let perm_name = self.permissions.display_title(kind).to_owned();
         if let Some(sess) = &self.session {
             self.notice = Some(format!(
-                "Opening {} settings for {}...",
-                kind.title(),
+                "Opening {perm_name} settings for {}...",
                 self.permissions.responsible_app
             ));
             sess.send(SessionCommand::RequestPermission(kind));
@@ -593,13 +598,13 @@ impl ViewerState {
             for entry in &mut self.permissions.entries {
                 if entry.kind == kind {
                     entry.status = PermissionStatus::Granted;
-                    entry.detail = format!("Granted ({})", kind.title());
+                    entry.detail = format!("Granted ({perm_name})");
                 }
             }
             if self.waiting_for_permission == Some(kind) {
                 self.waiting_for_permission = None;
             }
-            self.notice = Some(format!("{} granted (fixture mode)", kind.title()));
+            self.notice = Some(format!("{perm_name} granted (fixture mode)"));
         }
     }
 

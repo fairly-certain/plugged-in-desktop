@@ -679,7 +679,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
     let focus_remote = matches!(snap.focus, FocusOwner::Remote { .. });
 
     let (status_label, status_colors) = if waiting_ax {
-        ("WAITING FOR ACCESSIBILITY", p.warning())
+        ("WAITING FOR PERMISSION", p.warning())
     } else if snap.running && snap.peer_connected && focus_remote {
         ("REMOTE FOCUS", p.info())
     } else if snap.running && snap.peer_connected {
@@ -823,9 +823,12 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
 
     if missing_ax || waiting_ax {
         let warn = p.warning();
+        let ax_title = state
+            .permissions
+            .display_title(PermissionKind::Accessibility);
         let detail = if waiting_ax {
             format!(
-                "Waiting for {} in System Settings -> Privacy & Security -> Accessibility. Toggle it ON and Mouse Sharing will start automatically (no relaunch needed).",
+                "Waiting for {} in System Settings -> Privacy & Security -> {ax_title}. Toggle it ON and Mouse Sharing will start automatically (no relaunch needed).",
                 state.permissions.responsible_app
             )
         } else {
@@ -1022,7 +1025,7 @@ fn permission_entry_row(entry: &PermissionEntry, p: Paint) -> El {
                         .w_full()
                         .items_center()
                         .gap(METRICS.gap_sm)
-                        .child(text(kind.title()).font(p.title()).color(p.text()))
+                        .child(text(entry.title()).font(p.title()).color(p.text()))
                         .child(badges),
                 )
                 .child(
@@ -1057,7 +1060,7 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
         )
     } else {
         format!(
-            "Responsible app: {} · {} permission(s) need attention. Accessibility takes effect immediately; Screen Recording and Full Disk Access take effect after relaunch.",
+            "Responsible app: {} · {} permission(s) need attention. Device Control / Accessibility takes effect immediately; Screen Recording and Full Disk Access take effect after relaunch.",
             report.responsible_app, missing_count
         )
     };
