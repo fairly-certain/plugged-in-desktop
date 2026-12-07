@@ -24,8 +24,9 @@ use crate::state::{
     ConnectionStatus, SessionCommand, SessionHandle, TransportBadge, ViewerState,
 };
 
-const SEAT_POLL_INTERVAL: Duration = Duration::from_millis(750);
-const SEAT_IO_TIMEOUT: Duration = Duration::from_millis(1500);
+const SEAT_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(750);
+const SEAT_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(2000);
+const SEAT_IO_TIMEOUT: Duration = Duration::from_secs(4);
 
 struct RuneScreenShareHost {
     surface: NativeSurface,
@@ -179,6 +180,16 @@ impl ScreenShareHost for RuneScreenShareHost {
 }
 
 fn apply_seat_descriptor(st: &mut ViewerState, desc: SeatDescriptor) {
+    if desc.protocol_version != plugged_in_protocol::SEAT_PROTOCOL_VERSION {
+        st.seat_agent_connected = false;
+        st.seat_agent_error = Some(format!(
+            "Incompatible plugged-in-agent protocol v{} (expected v{})",
+            desc.protocol_version,
+            plugged_in_protocol::SEAT_PROTOCOL_VERSION
+        ));
+        st.seat_descriptor = None;
+        return;
+    }
     st.seat_agent_connected = true;
     st.seat_agent_error = None;
     st.permissions = desc.permissions.clone();
@@ -258,7 +269,16 @@ fn spawn_seat_poller(
                         }
                     }
                 }
-                std::thread::sleep(SEAT_POLL_INTERVAL);
+                let sleep_dur = if last_desc
+                    .as_ref()
+                    .and_then(|d| d.active_session.as_ref())
+                    .is_some()
+                {
+                    SEAT_POLL_ACTIVE_INTERVAL
+                } else {
+                    SEAT_POLL_IDLE_INTERVAL
+                };
+                std::thread::sleep(sleep_dur);
             }
         });
 }

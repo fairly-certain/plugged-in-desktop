@@ -288,6 +288,7 @@ pub(crate) fn fixture_seat_descriptor(
             "plugged-in-agent listening on seat.sock (gen=3)".into(),
             "mutually-pinned KVM session linked with maybe (Right edge)".into(),
         ],
+        ..SeatDescriptor::default()
     }
 }
 
@@ -486,23 +487,22 @@ impl ViewerState {
         let raw = self.peer_addr_input.text.trim().to_owned();
         match raw.parse::<SocketAddr>() {
             Ok(addr) if addr.port() < u16::MAX => {
+                let local_perms = plugged_in_platform::probe_permissions();
                 if cfg!(target_os = "macos")
                     && self.session.is_some()
                     && self.host_source != HostSourceMode::Synthetic
-                    && self.permissions.is_missing(PermissionKind::ScreenRecording)
+                    && local_perms.is_missing(PermissionKind::ScreenRecording)
                 {
                     let msg = format!(
                         "Screen Recording permission required for {} — opening System Settings; enable it and click Relaunch App.",
-                        self.permissions.responsible_app
+                        local_perms.responsible_app
                     );
                     self.host_streaming = false;
                     self.host_status = Some(msg.clone());
                     self.notice = Some(msg);
-                    if let Some(sess) = &self.session {
-                        sess.send(SessionCommand::RequestPermission(
-                            PermissionKind::ScreenRecording,
-                        ));
-                    }
+                    let _ = plugged_in_platform::request_and_open_settings(
+                        PermissionKind::ScreenRecording,
+                    );
                     return;
                 }
                 self.host_target = Some(addr.to_string());
