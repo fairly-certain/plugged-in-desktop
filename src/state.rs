@@ -9,7 +9,7 @@ use std::fmt;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use plugged_in_core::{EngineSnapshot, FocusOwner};
+use plugged_in_core::{EngineSnapshot, FocusOwner, KvmController, KvmRole};
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_protocol::{DisplayRect, DisplayTopology, Edge, InputEvent};
 pub(crate) use plugged_in_session::HostSourceMode;
@@ -293,6 +293,12 @@ pub(crate) enum SessionCommand {
         source: HostSourceMode,
     },
     StopHost,
+    StartKvm {
+        role: KvmRole,
+        addr: SocketAddr,
+        edge: Edge,
+    },
+    StopKvm,
     SetVirtualDisplay(bool),
     RequestScreenCapturePrompt,
     RefreshPermissions,
@@ -302,6 +308,7 @@ pub(crate) enum SessionCommand {
 #[derive(Clone)]
 pub(crate) struct SessionHandle {
     session: ScreenShareHandle,
+    kvm: KvmController,
     app: AppHandle<ViewerState>,
 }
 
@@ -313,12 +320,16 @@ impl fmt::Debug for SessionHandle {
 
 impl SessionHandle {
     #[must_use]
-    pub(crate) fn new(session: ScreenShareHandle, app: AppHandle<ViewerState>) -> Self {
-        Self { session, app }
+    pub(crate) fn new(
+        session: ScreenShareHandle,
+        kvm: KvmController,
+        app: AppHandle<ViewerState>,
+    ) -> Self {
+        Self { session, kvm, app }
     }
 
     pub(crate) fn send(&self, cmd: SessionCommand) {
-        crate::receiver::dispatch_command(&self.session, &self.app, cmd);
+        crate::receiver::dispatch_command(&self.session, &self.kvm, &self.app, cmd);
     }
 }
 
@@ -339,6 +350,11 @@ pub(crate) struct ViewerState {
     pub(crate) peer_addr_input: TextEdit,
     pub(crate) host_streaming: bool,
     pub(crate) host_status: Option<String>,
+    pub(crate) kvm_role: KvmRole,
+    pub(crate) kvm_addr_input: TextEdit,
+    pub(crate) kvm_edge: Edge,
+    pub(crate) kvm_enabled: bool,
+    pub(crate) kvm_logs: Vec<String>,
     pub(crate) topology: TopologyState,
     pub(crate) onboarding: OnboardingState,
     pub(crate) engine_snapshot: Arc<EngineSnapshot>,
@@ -366,6 +382,11 @@ impl Default for ViewerState {
             peer_addr_input: TextEdit::new("192.168.0.65:24940"),
             host_streaming: false,
             host_status: None,
+            kvm_role: KvmRole::Sender,
+            kvm_addr_input: TextEdit::new("192.168.0.65:24910"),
+            kvm_edge: Edge::Right,
+            kvm_enabled: false,
+            kvm_logs: Vec::new(),
             topology: TopologyState::default(),
             onboarding: OnboardingState {
                 os_label: "macOS (Apple Silicon)".into(),
@@ -448,6 +469,86 @@ impl ViewerState {
         self.notice = Some("Host sharing stopped".into());
         if let Some(sess) = &self.session {
             sess.send(SessionCommand::StopHost);
+        }
+    }
+
+    /// Switch standalone KVM role (`Sender` vs `Receiver`), updating default port-24910 address
+    /// if the user has not entered a custom endpoint.
+    pub(crate) fn set_kvm_role(&mut self, role: KvmRole) {
+        self.kvm_role = role;
+        let current = self.kvm_addr_input.text.trim();
+        if matches!(
+            current,
+            "" | "192.168.0.65:24910" | "0.0.0.0:24910" | "192.168.0.12:24910"
+        ) {
+            self.kvm_addr_input = TextEdit::new(match role {
+                KvmRole::Sender => "192.168.0.65:24910",
+                KvmRole::Receiver => "0.0.0.0:24910",
+            });
+        }
+        if self.kvm_enabled {
+            self.start_kvm_from_input();
+        }
+    }
+
+    /// Validate `kvm_addr_input` and enable standalone mouse & keyboard sharing (`plugged-in-core`).
+    pub(crate) fn start_kvm_from_input(&mut self) {
+        let raw = self.kvm_addr_input.text.trim().to_owned();
+        match raw.parse::<SocketAddr>() {
+            Ok(addr) => {
+                self.kvm_enabled = true;
+                self.notice = Some(match self.kvm_role {
+                    KvmRole::Sender => format!(
+                        "Mouse & Keyboard Sharing (KVM) ON -> {addr} (cross {:?} edge)",
+                        self.kvm_edge
+                    ),
+                    KvmRole::Receiver => format!(
+                        "Mouse & Keyboard Sharing (KVM) listening on {addr} (return {:?} edge)",
+                        self.kvm_edge
+                    ),
+                });
+                if let Some(sess) = &self.session {
+                    sess.send(SessionCommand::StartKvm {
+                        role: self.kvm_role,
+                        addr,
+                        edge: self.kvm_edge,
+                    });
+                } else {
+                    let mut snap = (*self.engine_snapshot).clone();
+                    snap.running = true;
+                    match self.kvm_role {
+                        KvmRole::Sender => snap.peer_addr = Some(addr),
+                        KvmRole::Receiver => snap.local_addr = Some(addr),
+                    }
+                    self.engine_snapshot = Arc::new(snap);
+                }
+            }
+            Err(_) => {
+                self.kvm_enabled = false;
+                self.notice = Some(format!(
+                    "Invalid KVM address {raw:?} (expected <ip>:<port>, e.g. 192.168.0.65:24910)"
+                ));
+            }
+        }
+    }
+
+    /// Disable standalone KVM mouse & keyboard sharing cleanly.
+    pub(crate) fn stop_kvm(&mut self) {
+        self.kvm_enabled = false;
+        self.notice = Some("Mouse & Keyboard Sharing (KVM) turned OFF".into());
+        if let Some(sess) = &self.session {
+            sess.send(SessionCommand::StopKvm);
+        } else {
+            self.engine_snapshot = Arc::new(EngineSnapshot::default());
+        }
+    }
+
+    /// 1-click toggle for standalone Mouse & Keyboard Sharing (KVM).
+    pub(crate) fn toggle_kvm(&mut self) {
+        if self.kvm_enabled || self.engine_snapshot.running {
+            self.stop_kvm();
+        } else {
+            self.start_kvm_from_input();
         }
     }
 

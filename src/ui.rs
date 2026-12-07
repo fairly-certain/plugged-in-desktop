@@ -8,7 +8,7 @@
 //!   keyframe triggers, Host Stream source selector)
 //! - Progressive macOS TCC & Linux Wayland Portal Permissions Onboarding.
 
-use plugged_in_core::FocusOwner;
+use plugged_in_core::{FocusOwner, KvmRole};
 use plugged_in_protocol::{Edge, InputKind, ScrollPhase};
 use rune::{
     ColorScheme, Cx, Drag, El, GesturePhase, KeyEvent, Phase, PhysicalInput, PhysicalKeyCode,
@@ -622,16 +622,186 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
         )
 }
 
-fn peers_view(state: &ViewerState, p: Paint) -> El {
+fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
     let snap = &state.engine_snapshot;
-    let t = &state.telemetry;
+    let kvm_on = state.kvm_enabled || snap.running;
     let focus_remote = matches!(snap.focus, FocusOwner::Remote { .. });
+
+    let (status_label, status_colors) = if snap.running && snap.peer_connected && focus_remote {
+        ("REMOTE FOCUS", p.info())
+    } else if snap.running && snap.peer_connected {
+        ("KVM LINKED", p.success())
+    } else if kvm_on {
+        ("KVM ACTIVE", p.warning())
+    } else {
+        ("KVM OFF", p.info())
+    };
+
+    let mut role_row = row().gap(METRICS.gap_xs).items_center();
+    for role in [KvmRole::Sender, KvmRole::Receiver] {
+        role_row = role_row.child(
+            Button::new(role.label())
+                .variant(if state.kvm_role == role {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .on_press(move |s: &mut ViewerState| {
+                    s.set_kvm_role(role);
+                })
+                .build(p.k)
+                .key(match role {
+                    KvmRole::Sender => "kvm-role-sender",
+                    KvmRole::Receiver => "kvm-role-receiver",
+                }),
+        );
+    }
+
+    let mut edge_row = row().gap(METRICS.gap_xs).items_center();
+    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
+        edge_row = edge_row.child(
+            Button::new(format!("{edge:?}"))
+                .variant(if state.kvm_edge == edge {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .on_press(move |s: &mut ViewerState| {
+                    s.kvm_edge = edge;
+                    s.topology.seam_edge = edge;
+                    if s.kvm_enabled {
+                        s.start_kvm_from_input();
+                    }
+                })
+                .build(p.k)
+                .key(match edge {
+                    Edge::Left => "kvm-edge-left",
+                    Edge::Right => "kvm-edge-right",
+                    Edge::Top => "kvm-edge-top",
+                    Edge::Bottom => "kvm-edge-bottom",
+                }),
+        );
+    }
+
+    let addr_placeholder = match state.kvm_role {
+        KvmRole::Sender => "Peer IP:24910 (e.g. 192.168.0.65:24910)",
+        KvmRole::Receiver => "Bind IP:24910 (e.g. 0.0.0.0:24910)",
+    };
+
+    let controls_row = row()
+        .w_full()
+        .gap(METRICS.gap_sm)
+        .items_center()
+        .child(
+            TextInput::new(&state.kvm_addr_input)
+                .label("KVM Endpoint")
+                .placeholder(addr_placeholder)
+                .width(Some(280.0))
+                .on_edit(|s: &mut ViewerState| &mut s.kvm_addr_input)
+                .build(p.k)
+                .key("kvm-addr-input"),
+        )
+        .child(
+            Button::new(if kvm_on {
+                "Disable Mouse Sharing"
+            } else {
+                "Enable Mouse Sharing"
+            })
+            .variant(if kvm_on {
+                ButtonVariant::Contrast
+            } else {
+                ButtonVariant::Neutral
+            })
+            .on_press(|s: &mut ViewerState| {
+                s.toggle_kvm();
+            })
+            .build(p.k)
+            .key("kvm-toggle-btn"),
+        )
+        .child(
+            Button::new(if focus_remote {
+                "Return Focus to Local"
+            } else {
+                "Route Focus to Remote"
+            })
+            .variant(ButtonVariant::Neutral)
+            .disabled(!kvm_on)
+            .on_press(move |s: &mut ViewerState| {
+                let target = if matches!(s.engine_snapshot.focus, FocusOwner::Remote { .. }) {
+                    FocusOwner::Local
+                } else {
+                    FocusOwner::Remote {
+                        edge_normalized: 0.5,
+                    }
+                };
+                if let Some(sess) = &s.session {
+                    sess.send(SessionCommand::RequestFocus(target));
+                } else {
+                    let mut next = (*s.engine_snapshot).clone();
+                    next.focus = target;
+                    s.engine_snapshot = std::sync::Arc::new(next);
+                }
+            })
+            .build(p.k)
+            .key("peers-toggle-focus"),
+        );
+
+    col()
+        .key("kvm-sharing-card")
+        .w_full()
+        .fill(p.bg_panel())
+        .border(1.0, p.border())
+        .radius(METRICS.radius)
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_sm)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text("Mouse & Keyboard Sharing (KVM — No Video)")
+                        .font(p.title())
+                        .color(p.text())
+                        .grow(1.0),
+                )
+                .child(badge(status_label, status_colors.fg, status_colors.bg, p)),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_md)
+                .child(role_row)
+                .child(el().grow(1.0))
+                .child(edge_row),
+        )
+        .child(controls_row)
+        .child(
+            text(format!(
+                "Engine: forwarded={} | injected={} | wakeup+send P50={}µs P99={}µs · Hotkeys: Ctrl+Opt+Shift+S (remote) · Ctrl+Opt+Shift+Esc (local)",
+                snap.events_forwarded,
+                snap.events_injected,
+                snap.wakeup_send_p50_us,
+                snap.wakeup_send_p99_us,
+            ))
+            .font(p.mono_metric())
+            .color(p.muted())
+            .wrap()
+            .w_full(),
+        )
+}
+
+fn peers_view(state: &ViewerState, p: Paint) -> El {
+    let t = &state.telemetry;
 
     col()
         .key("peers-view")
         .w_full()
         .grow(1.0)
         .gap(METRICS.gap_md)
+        .child(kvm_mouse_sharing_card(state, p))
+        .child(share_host_controls_card(state, p))
         .child(
             col()
                 .w_full()
@@ -641,31 +811,18 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                 .padding(METRICS.pad_card)
                 .gap(METRICS.gap_sm)
                 .child(
-                    text("Active Peer Link & Embedded Plugged-In Engine")
+                    text("Active Video Link & Input-Over-Video Controls")
                         .font(p.title())
                         .color(p.text()),
                 )
                 .child(
                     text(format!(
-                        "Peer: {} | Transport: {} | RTT: {:.2}ms | ABR target: {} kbps (FEC group {})",
+                        "Peer: {} | Transport: {} | RTT: {:.2}ms | ABR target: {} kbps (FEC group {}) | Input-over-video sent: {}",
                         t.peer_label,
                         t.transport_label,
                         t.rtt_ms,
                         t.abr_target_kbps,
-                        t.fec_group_size
-                    ))
-                    .font(p.mono_metric())
-                    .color(p.muted())
-                    .wrap()
-                    .w_full(),
-                )
-                .child(
-                    text(format!(
-                        "KVM Engine: forwarded={} | injected={} | wakeup+send P50={}us P99={}us | input-over-video sent={}",
-                        snap.events_forwarded,
-                        snap.events_injected,
-                        snap.wakeup_send_p50_us,
-                        snap.wakeup_send_p99_us,
+                        t.fec_group_size,
                         state.input_events_sent
                     ))
                     .font(p.mono_metric())
@@ -677,38 +834,10 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                     row()
                         .gap(METRICS.gap_sm)
                         .child(
-                            Button::new(if focus_remote {
-                                "Return Focus to Local"
-                            } else {
-                                "Route Focus to Remote"
-                            })
-                            .variant(ButtonVariant::Contrast)
-                            .on_press(move |s: &mut ViewerState| {
-                                let target = if matches!(
-                                    s.engine_snapshot.focus,
-                                    FocusOwner::Remote { .. }
-                                ) {
-                                    FocusOwner::Local
-                                } else {
-                                    FocusOwner::Remote {
-                                        edge_normalized: 0.5,
-                                    }
-                                };
-                                let mut next = (*s.engine_snapshot).clone();
-                                next.focus = target;
-                                s.engine_snapshot = std::sync::Arc::new(next);
-                                if let Some(sess) = &s.session {
-                                    sess.send(SessionCommand::RequestFocus(target));
-                                }
-                            })
-                            .build(p.k)
-                            .key("peers-toggle-focus"),
-                        )
-                        .child(
                             Button::new(if state.input_forwarding {
-                                "Input Forwarding: ON"
+                                "Input-Over-Video: ON"
                             } else {
-                                "Input Forwarding: OFF"
+                                "Input-Over-Video: OFF"
                             })
                             .variant(ButtonVariant::Neutral)
                             .on_press(|s: &mut ViewerState| {
@@ -732,7 +861,6 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                         ),
                 ),
         )
-        .child(share_host_controls_card(state, p))
 }
 
 fn permission_row(label: &str, detail: &str, ok: bool, p: Paint) -> El {
@@ -1005,5 +1133,36 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("Invalid peer address"))
         );
+    }
+
+    #[test]
+    fn kvm_sharing_toggle_validates_addr_and_switches_roles() {
+        let mut rt = Runtime::new(
+            ViewerState::scene_peers(),
+            view,
+            (1280.0, 780.0),
+            Env::new(true, 2.0),
+        );
+        let _ = rt.frame(0.0);
+        assert!(rt.find("kvm-sharing-card").is_some());
+
+        let click = |rt: &mut Runtime<ViewerState>, key: &str| {
+            let (x, y) = rt.find(key).expect("expected element key");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            let _ = rt.frame(0.0);
+        };
+
+        // Switch role to Receiver -> default address updates to 0.0.0.0:24910.
+        click(&mut rt, "kvm-role-receiver");
+        assert_eq!(rt.state.kvm_role, KvmRole::Receiver);
+        assert_eq!(rt.state.kvm_addr_input.text, "0.0.0.0:24910");
+
+        // Enable/disable toggle cleanly updates state.
+        click(&mut rt, "kvm-toggle-btn");
+        assert!(!rt.state.kvm_enabled);
+        click(&mut rt, "kvm-toggle-btn");
+        assert!(rt.state.kvm_enabled);
+        assert!(rt.state.engine_snapshot.running);
     }
 }

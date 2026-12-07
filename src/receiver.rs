@@ -6,10 +6,13 @@
 //! and folds coalesced session callbacks into `AppHandle<ViewerState>`.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+use plugged_in_core::{CoalescingHost, EngineHost, KvmController, KvmRole};
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_media::VideoFrame;
+use plugged_in_platform::ModifierPolicy;
 use plugged_in_session::{
     CursorUpdate, FramePresentation, HostSourceMode, ScreenShareHandle, ScreenShareHost,
     SessionConfig, SessionLinkStatus, SessionStats, SessionTransportKind,
@@ -179,7 +182,44 @@ impl ScreenShareHost for RuneScreenShareHost {
     }
 }
 
-/// Spawn the headless `plugged-in-session` runtime wired to Rune's `NativeSurface` and `AppHandle`.
+type RuneKvmHost = CoalescingHost<Box<dyn Fn() + Send + Sync>>;
+
+fn make_kvm_host(handle: AppHandle<ViewerState>) -> Arc<RuneKvmHost> {
+    let slot: Arc<OnceLock<Weak<RuneKvmHost>>> = Arc::new(OnceLock::new());
+    let slot_cb = Arc::clone(&slot);
+    let notify: Box<dyn Fn() + Send + Sync> = Box::new(move || {
+        let Some(host) = slot_cb.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let pending = host.pending_flag();
+        let snap_cell = host.snapshot_cell();
+        let log_ring = host.log_ring();
+        handle.update(move |st, _tx| {
+            let _ = pending.swap(false, Ordering::SeqCst);
+            let snap = snap_cell.load_full();
+            let logs: Vec<String> = log_ring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect();
+            if let Some(last) = logs.last()
+                && last.contains("failed:")
+            {
+                st.notice = Some(last.clone());
+            }
+            st.kvm_enabled = snap.running;
+            st.engine_snapshot = snap;
+            st.kvm_logs = logs;
+        });
+    });
+    let host = Arc::new(CoalescingHost::new(40, notify));
+    let _ = slot.set(Arc::downgrade(&host));
+    host
+}
+
+/// Spawn the headless `plugged-in-session` + `plugged-in-core::KvmController` runtimes wired to
+/// Rune's `NativeSurface` and `AppHandle`.
 pub(crate) fn spawn_session(
     cfg: SessionConfig,
     surface: NativeSurface,
@@ -206,13 +246,15 @@ pub(crate) fn spawn_session(
         handle: handle.clone(),
     });
     let session = ScreenShareHandle::spawn(cfg, host);
-    SessionHandle::new(session, handle)
+    let kvm_host: Arc<dyn EngineHost> = make_kvm_host(handle.clone());
+    let kvm = KvmController::spawn(kvm_host);
+    SessionHandle::new(session, kvm, handle)
 }
 
-/// Dispatch a UI-originated `SessionCommand` into `plugged-in-session` (handling UI-only
-/// permission refreshes locally on a short worker thread).
+/// Dispatch a UI-originated `SessionCommand` into `plugged-in-session` or `KvmController`.
 pub(crate) fn dispatch_command(
     session: &ScreenShareHandle,
+    kvm: &KvmController,
     handle: &AppHandle<ViewerState>,
     cmd: SessionCommand,
 ) {
@@ -232,17 +274,20 @@ pub(crate) fn dispatch_command(
         SessionCommand::StopHost => {
             session.stop_host();
         }
+        SessionCommand::StartKvm { role, addr, edge } => match role {
+            KvmRole::Sender => kvm.start_sender(addr, edge),
+            KvmRole::Receiver => kvm.start_receiver(addr, edge, ModifierPolicy::Physical),
+        },
+        SessionCommand::StopKvm => {
+            kvm.stop();
+        }
         SessionCommand::SetVirtualDisplay(active) => {
             session.send(plugged_in_session::SessionCommand::SetVirtualDisplay(
                 active,
             ));
         }
         SessionCommand::RequestFocus(owner) => {
-            handle.update(move |st, _tx| {
-                let mut snap = (*st.engine_snapshot).clone();
-                snap.focus = owner;
-                st.engine_snapshot = Arc::new(snap);
-            });
+            kvm.request_focus(owner);
         }
         SessionCommand::RequestScreenCapturePrompt => {
             let h = handle.clone();
