@@ -408,6 +408,37 @@ pub(crate) fn dispatch_command(
                     }
                 });
         }
+        SessionCommand::StopSeatScreenSession(session_id) => {
+            let client = seat_client.cloned();
+            let h = handle.clone();
+            let _ = std::thread::Builder::new()
+                .name("plugged-in-seat-screen-stop".into())
+                .spawn(move || {
+                    let Some(client) = client else {
+                        h.update(|st, _tx| {
+                            st.notice = Some("seat.sock path unavailable on this platform.".into());
+                        });
+                        return;
+                    };
+                    match client.stop_screen_session(session_id) {
+                        Ok(msg) => {
+                            let refreshed = client.status().ok();
+                            h.update(move |st, _tx| {
+                                if let Some(desc) = refreshed {
+                                    apply_seat_descriptor(st, desc);
+                                }
+                                st.notice = Some(msg);
+                            });
+                        }
+                        Err(err) => {
+                            let msg = format!("Could not stop screen-sharing session: {err}");
+                            h.update(move |st, _tx| {
+                                st.notice = Some(msg);
+                            });
+                        }
+                    }
+                });
+        }
         SessionCommand::RefreshSeat => {
             let client = seat_client.cloned();
             let h = handle.clone();

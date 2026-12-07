@@ -792,6 +792,61 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
             .wrap()
             .w_full(),
         );
+        if let Some(ref screen) = desc.active_screen_session {
+            let accent = if screen.connected {
+                p.success()
+            } else {
+                p.warning()
+            };
+            let title = if screen.role == "host" {
+                format!(
+                    "Screen being viewed by {} ({} · {}x{} · {} frames · {:.1} Mbps{})",
+                    screen.peer_label,
+                    screen.source_mode,
+                    screen.width,
+                    screen.height,
+                    screen.frames_sent,
+                    f64::from(screen.bitrate_kbps) / 1000.0,
+                    if screen.allow_input {
+                        " · remote input allowed"
+                    } else {
+                        " · view-only"
+                    }
+                )
+            } else {
+                format!(
+                    "Viewing {} ({})",
+                    screen.peer_label, screen.source_mode
+                )
+            };
+            card = card.child(
+                row()
+                    .key("seat-active-screen-banner")
+                    .w_full()
+                    .items_center()
+                    .fill(accent.bg)
+                    .border(1.0, p.border())
+                    .radius(METRICS.radius)
+                    .padding(METRICS.gap_sm)
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        text(title)
+                            .font(p.mono_metric())
+                            .color(accent.fg)
+                            .wrap()
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new("Stop Screen Share")
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(|s: &mut ViewerState| {
+                                s.stop_seat_screen_session();
+                            })
+                            .build(p.k)
+                            .key("seat-stop-screen-share"),
+                    ),
+            );
+        }
     }
 
     if missing_ax {

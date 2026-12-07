@@ -308,6 +308,7 @@ pub(crate) enum SessionCommand {
     RequestSeatFocus(bool),
     /// Stop the active KVM session owned by `plugged-in-agent` via `seat.sock`.
     StopSeatSession(Option<String>),
+    StopSeatScreenSession(Option<String>),
     /// Immediately refresh live `SeatDescriptor` and permission report from `seat.sock`.
     RefreshSeat,
     SetVirtualDisplay(bool),
@@ -568,6 +569,22 @@ impl ViewerState {
         } else if let Some(desc) = self.seat_descriptor.as_mut() {
             desc.active_session = None;
             self.notice = Some("KVM session stopped cleanly (fixture mode)".into());
+        }
+    }
+
+    /// Stop the active screen-sharing session hosted by `plugged-in-agent` via `seat.sock`.
+    pub(crate) fn stop_seat_screen_session(&mut self) {
+        let session_id = self
+            .seat_descriptor
+            .as_ref()
+            .and_then(|d| d.active_screen_session.as_ref())
+            .map(|s| s.session_id.clone());
+        if let Some(sess) = &self.session {
+            self.notice = Some("Stopping hosted screen-sharing session via plugged-in-agent...".into());
+            sess.send(SessionCommand::StopSeatScreenSession(session_id));
+        } else if let Some(desc) = self.seat_descriptor.as_mut() {
+            desc.active_screen_session = None;
+            self.notice = Some("Screen sharing stopped cleanly (fixture mode)".into());
         }
     }
 
