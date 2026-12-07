@@ -6,12 +6,15 @@
 //! - Deterministic `--snap` headless scenes for every major view.
 
 use std::fmt;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use plugged_in_core::{EngineSnapshot, FocusOwner};
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_protocol::{DisplayRect, DisplayTopology, Edge, InputEvent};
-use rune::{ColorScheme, NativeSurface};
+pub(crate) use plugged_in_session::HostSourceMode;
+use plugged_in_session::ScreenShareHandle;
+use rune::{AppHandle, ColorScheme, NativeSurface, TextEdit};
 
 /// Top-level workspace tab in `plugged-in-desktop`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,24 +83,6 @@ impl TransportBadge {
             Self::DirectLan => "DIRECT LAN",
             Self::TailscaleDirect => "TAILSCALE P2P",
             Self::DerpRelay => "DERP RELAY",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum HostSourceMode {
-    Display,
-    Virtual,
-    Synthetic,
-}
-
-impl HostSourceMode {
-    #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::Display => "Primary Display",
-            Self::Virtual => "Virtual Display (Sidecar)",
-            Self::Synthetic => "Synthetic Test Card",
         }
     }
 }
@@ -295,7 +280,7 @@ impl OnboardingState {
     }
 }
 
-/// Commands dispatched from Rune UI callbacks to the background session thread.
+/// Commands dispatched from Rune UI callbacks to the session adapter.
 #[derive(Debug, Clone)]
 pub(crate) enum SessionCommand {
     ForwardInput(InputEvent),
@@ -303,29 +288,21 @@ pub(crate) enum SessionCommand {
     ReleaseAllNow,
     RequestFocus(FocusOwner),
     ForceKeyframe,
+    StartHost {
+        target: SocketAddr,
+        source: HostSourceMode,
+    },
+    StopHost,
     SetVirtualDisplay(bool),
-    SetHostSource(HostSourceMode),
     RequestScreenCapturePrompt,
     RefreshPermissions,
-    Shutdown,
 }
 
 /// Cloneable UI-to-session command handle (`Debug + Clone`).
 #[derive(Clone)]
 pub(crate) struct SessionHandle {
-    tx: tokio::sync::mpsc::UnboundedSender<SessionCommand>,
-    _shutdown_guard: Arc<SessionShutdownGuard>,
-}
-
-struct SessionShutdownGuard {
-    tx: tokio::sync::mpsc::UnboundedSender<SessionCommand>,
-}
-
-impl Drop for SessionShutdownGuard {
-    fn drop(&mut self) {
-        let _ = self.tx.send(SessionCommand::ReleaseAllNow);
-        let _ = self.tx.send(SessionCommand::Shutdown);
-    }
+    session: ScreenShareHandle,
+    app: AppHandle<ViewerState>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -336,16 +313,12 @@ impl fmt::Debug for SessionHandle {
 
 impl SessionHandle {
     #[must_use]
-    pub(crate) fn new(tx: tokio::sync::mpsc::UnboundedSender<SessionCommand>) -> Self {
-        let guard_tx = tx.clone();
-        Self {
-            tx,
-            _shutdown_guard: Arc::new(SessionShutdownGuard { tx: guard_tx }),
-        }
+    pub(crate) fn new(session: ScreenShareHandle, app: AppHandle<ViewerState>) -> Self {
+        Self { session, app }
     }
 
     pub(crate) fn send(&self, cmd: SessionCommand) {
-        let _ = self.tx.send(cmd);
+        crate::receiver::dispatch_command(&self.session, &self.app, cmd);
     }
 }
 
@@ -363,6 +336,7 @@ pub(crate) struct ViewerState {
     pub(crate) input_seq: u64,
     pub(crate) host_source: HostSourceMode,
     pub(crate) host_target: Option<String>,
+    pub(crate) peer_addr_input: TextEdit,
     pub(crate) host_streaming: bool,
     pub(crate) host_status: Option<String>,
     pub(crate) topology: TopologyState,
@@ -389,6 +363,7 @@ impl Default for ViewerState {
             input_seq: 0,
             host_source: HostSourceMode::Display,
             host_target: None,
+            peer_addr_input: TextEdit::new("192.168.0.65:24940"),
             host_streaming: false,
             host_status: None,
             topology: TopologyState::default(),
@@ -423,6 +398,9 @@ impl ViewerState {
             surface,
             listen_addr: listen_addr.clone(),
             host_target: host_target.clone(),
+            peer_addr_input: TextEdit::new(
+                host_target.as_deref().unwrap_or("192.168.0.65:24940"),
+            ),
             host_source,
             host_streaming: host_target.is_some(),
             onboarding: OnboardingState::probe_live(),
@@ -431,6 +409,46 @@ impl ViewerState {
         };
         s.telemetry.peer_label = format!("listening on {listen_addr}");
         s
+    }
+
+    /// Validate `peer_addr_input` (`<ip:port>` with port `< 65535`) and start live outgoing sharing.
+    pub(crate) fn start_sharing_from_input(&mut self) {
+        let raw = self.peer_addr_input.text.trim().to_owned();
+        match raw.parse::<SocketAddr>() {
+            Ok(addr) if addr.port() < u16::MAX => {
+                self.host_target = Some(addr.to_string());
+                self.host_streaming = true;
+                self.host_status = Some(format!(
+                    "Connecting to {addr} ({})...",
+                    self.host_source.label()
+                ));
+                self.notice = self.host_status.clone();
+                if let Some(sess) = &self.session {
+                    sess.send(SessionCommand::StartHost {
+                        target: addr,
+                        source: self.host_source,
+                    });
+                }
+            }
+            Ok(_) => {
+                self.notice = Some("Port must be < 65535 (media uses port + 1)".into());
+            }
+            Err(_) => {
+                self.notice = Some(format!(
+                    "Invalid peer address {raw:?} (expected <ip>:<port>, e.g. 192.168.0.65:24940)"
+                ));
+            }
+        }
+    }
+
+    /// Stop active outgoing host sharing cleanly.
+    pub(crate) fn stop_sharing(&mut self) {
+        self.host_streaming = false;
+        self.host_status = Some("Host sharing stopped".into());
+        self.notice = Some("Host sharing stopped".into());
+        if let Some(sess) = &self.session {
+            sess.send(SessionCommand::StopHost);
+        }
     }
 
     pub(crate) fn next_input_seq(&mut self) -> u64 {

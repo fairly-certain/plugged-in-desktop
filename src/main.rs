@@ -22,9 +22,9 @@ mod ui;
 
 use std::net::SocketAddr;
 
+use plugged_in_session::SessionConfig;
 use rune::{App, AppSpec, NativeSurface};
 
-use crate::receiver::SessionConfig;
 use crate::state::{HostSourceMode, ViewerState};
 use crate::theme::METRICS;
 
@@ -112,8 +112,9 @@ fn parse_cli() -> SessionConfig {
 
     SessionConfig {
         listen_addr,
-        host_target,
-        host_source,
+        initial_host_target: host_target,
+        initial_host_source: host_source,
+        use_noop_injector: false,
     }
 }
 
@@ -148,8 +149,8 @@ fn main() {
     let handle = app.handle();
     let surface = NativeSurface::new();
     let listen_label = cfg.listen_addr.to_string();
-    let host_label = cfg.host_target.map(|a| a.to_string());
-    let host_source = cfg.host_source;
+    let host_label = cfg.initial_host_target.map(|a| a.to_string());
+    let host_source = cfg.initial_host_source;
     let session = receiver::spawn_session(cfg, surface.clone(), handle);
 
     app.init(move || ViewerState::live(surface, listen_label, host_label, host_source, session))

@@ -14,7 +14,7 @@ use rune::{
     ColorScheme, Cx, Drag, El, GesturePhase, KeyEvent, Phase, PhysicalInput, PhysicalKeyCode,
     PointerEvent, SurfaceFit, Tx, WheelEvent, col, el, row, text,
 };
-use rune_kit::{Button, ButtonVariant};
+use rune_kit::{Button, ButtonVariant, TextInput};
 
 use crate::geometry::{local_to_stream_norm, norm_to_local};
 use crate::keymap::keycode_to_hid;
@@ -278,7 +278,7 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
             .border(1.0, p.border())
             .radius(METRICS.radius)
             .padding(METRICS.pad_outer)
-            .gap(METRICS.gap_sm)
+            .gap(METRICS.gap_md)
             .child(
                 text("Ready for remote display stream")
                     .font(p.title())
@@ -286,16 +286,15 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
             )
             .child(
                 text(format!(
-                    "Listen socket armed on {} (Media +1). Start a sender with:\n  plugged-in-desktop --host <this-ip>:{} --source display|virtual|synthetic\n  plugged-in-bench video-send <this-ip>:{} --fps 60 --frames 600",
-                    state.listen_addr,
-                    state.listen_addr.split(':').next_back().unwrap_or("24940"),
-                    state.listen_addr.split(':').next_back().unwrap_or("24940")
+                    "Listening for incoming screen + control on {} (Media +1). Or share THIS machine's screen to another computer running Plugged-In below:",
+                    state.listen_addr
                 ))
                 .font(p.mono_metric())
                 .color(p.muted())
                 .wrap()
                 .w_full(),
             )
+            .child(share_host_controls_card(state, p))
             .child(
                 text("Zero-copy IOSurface (macOS) & Vulkan DMA-BUF + Nv12Renderer (Linux) armed. Press Cmd/Ctrl+1..4 to switch views, Cmd/Ctrl+I to toggle HUD.")
                     .font(p.mono_metric())
@@ -518,11 +517,7 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
         )
 }
 
-fn peers_view(state: &ViewerState, p: Paint) -> El {
-    let snap = &state.engine_snapshot;
-    let t = &state.telemetry;
-    let focus_remote = matches!(snap.focus, FocusOwner::Remote { .. });
-
+fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
     let mut source_row = row().gap(METRICS.gap_xs).items_center();
     for mode in [
         HostSourceMode::Display,
@@ -538,8 +533,8 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                 })
                 .on_press(move |s: &mut ViewerState| {
                     s.host_source = mode;
-                    if let Some(sess) = &s.session {
-                        sess.send(SessionCommand::SetHostSource(mode));
+                    if s.host_streaming {
+                        s.start_sharing_from_input();
                     }
                 })
                 .build(p.k)
@@ -550,6 +545,87 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                 }),
         );
     }
+
+    let connect_row = row()
+        .w_full()
+        .gap(METRICS.gap_sm)
+        .items_center()
+        .child(
+            TextInput::new(&state.peer_addr_input)
+                .label("Peer Viewer Address")
+                .placeholder("e.g. 192.168.0.65:24940")
+                .width(Some(280.0))
+                .on_edit(|s: &mut ViewerState| &mut s.peer_addr_input)
+                .build(p.k)
+                .key("host-peer-addr-input"),
+        )
+        .child(
+            Button::new(if state.host_streaming {
+                "Restart Sharing"
+            } else {
+                "Start Sharing"
+            })
+            .variant(ButtonVariant::Contrast)
+            .on_press(|s: &mut ViewerState| {
+                s.start_sharing_from_input();
+            })
+            .build(p.k)
+            .key("host-start-sharing"),
+        )
+        .child(
+            Button::new("Stop Sharing")
+                .variant(ButtonVariant::Neutral)
+                .disabled(!state.host_streaming)
+                .on_press(|s: &mut ViewerState| {
+                    s.stop_sharing();
+                })
+                .build(p.k)
+                .key("host-stop-sharing"),
+        );
+
+    let status_line = if let Some(ref status) = state.host_status {
+        status.clone()
+    } else if let Some(ref target) = state.host_target {
+        if state.host_streaming {
+            format!(
+                "Sharing {} -> {target}",
+                state.host_source.label()
+            )
+        } else {
+            format!("Host sharing stopped ({target})")
+        }
+    } else {
+        "Enter the other computer's LAN or Tailscale IP:24940 and click Start Sharing (works Mac <-> Linux in either direction).".into()
+    };
+
+    col()
+        .key("host-share-card")
+        .w_full()
+        .fill(p.bg_panel())
+        .border(1.0, p.border())
+        .radius(METRICS.radius)
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_sm)
+        .child(
+            text("Share This Screen & Allow Remote Control")
+                .font(p.title())
+                .color(p.text()),
+        )
+        .child(source_row)
+        .child(connect_row)
+        .child(
+            text(status_line)
+                .font(p.mono_metric())
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        )
+}
+
+fn peers_view(state: &ViewerState, p: Paint) -> El {
+    let snap = &state.engine_snapshot;
+    let t = &state.telemetry;
+    let focus_remote = matches!(snap.focus, FocusOwner::Remote { .. });
 
     col()
         .key("peers-view")
@@ -565,7 +641,7 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                 .padding(METRICS.pad_card)
                 .gap(METRICS.gap_sm)
                 .child(
-                    text("Active Peer Link & Embedded `plugged-in-core` Engine")
+                    text("Active Peer Link & Embedded Plugged-In Engine")
                         .font(p.title())
                         .color(p.text()),
                 )
@@ -656,41 +732,7 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                         ),
                 ),
         )
-        .child(
-            col()
-                .w_full()
-                .fill(p.bg_panel())
-                .border(1.0, p.border())
-                .radius(METRICS.radius)
-                .padding(METRICS.pad_card)
-                .gap(METRICS.gap_sm)
-                .child(
-                    text("Host Capture Source (`--host <peer> --source ...`)")
-                        .font(p.title())
-                        .color(p.text()),
-                )
-                .child(source_row)
-                .child(
-                    text(if let Some(ref status) = state.host_status {
-                        status.clone()
-                    } else if let Some(ref target) = state.host_target {
-                        if state.host_streaming {
-                            format!(
-                                "Host streamer active -> {target} ({})",
-                                state.host_source.label()
-                            )
-                        } else {
-                            format!("Host streamer stopped ({target})")
-                        }
-                    } else {
-                        "Viewer-only mode. Launch with --host <peer-ip>:24940 --source display|virtual|synthetic to stream from this machine.".into()
-                    })
-                    .font(p.mono_metric())
-                    .color(p.muted())
-                    .wrap()
-                    .w_full(),
-                ),
-        )
+        .child(share_host_controls_card(state, p))
 }
 
 fn permission_row(label: &str, detail: &str, ok: bool, p: Paint) -> El {
@@ -816,7 +858,7 @@ pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
         ShellTab::Onboarding => onboarding_view(state, p),
     };
 
-    let root = col()
+    let mut root = col()
         .key("plugged-in-viewer-root")
         .w_full()
         .h_full()
@@ -826,6 +868,36 @@ pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
         .on_key_preview(handle_shortcut)
         .child(top_bar(state, p))
         .child(body);
+
+    if let Some(ref notice) = state.notice {
+        root = root.child(
+            row()
+                .key("shell-notice-bar")
+                .w_full()
+                .items_center()
+                .fill(p.bg_panel())
+                .border(1.0, p.border())
+                .radius(METRICS.radius)
+                .px(METRICS.pad_card)
+                .py(6.0)
+                .gap(METRICS.gap_sm)
+                .child(
+                    text(notice.as_str())
+                        .font(p.mono_metric())
+                        .color(p.text())
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Dismiss")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut ViewerState| {
+                            s.notice = None;
+                        })
+                        .build(p.k)
+                        .key("dismiss-notice"),
+                ),
+        );
+    }
 
     rune_kit::root(root, overlays)
 }
@@ -877,7 +949,6 @@ mod tests {
         assert!(rt.find("hud-bar").is_some());
         assert!(rt.find("hardware-cursor-overlay").is_some());
 
-        // Switch to Topology tab and toggle seam edge + virtual display.
         let click = |rt: &mut Runtime<ViewerState>, key: &str| {
             let (x, y) = rt.find(key).expect("expected element key");
             rt.pointer_down(x, y);
@@ -894,5 +965,45 @@ mod tests {
         let before = rt.state.topology.virtual_display_active;
         click(&mut rt, "toggle-virtual-display");
         assert_ne!(rt.state.topology.virtual_display_active, before);
+    }
+
+    #[test]
+    fn start_and_stop_sharing_controls_validate_peer_addr() {
+        let mut rt = Runtime::new(
+            ViewerState::scene_connect(),
+            view,
+            (1280.0, 780.0),
+            Env::new(true, 2.0),
+        );
+        let _ = rt.frame(0.0);
+        assert!(rt.find("host-share-card").is_some());
+        assert!(!rt.state.host_streaming);
+
+        let click = |rt: &mut Runtime<ViewerState>, key: &str| {
+            let (x, y) = rt.find(key).expect("expected element key");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            let _ = rt.frame(0.0);
+        };
+
+        // Default pre-filled address is valid -> Start Sharing activates streaming.
+        click(&mut rt, "host-start-sharing");
+        assert!(rt.state.host_streaming);
+        assert_eq!(rt.state.host_target.as_deref(), Some("192.168.0.65:24940"));
+
+        click(&mut rt, "host-stop-sharing");
+        assert!(!rt.state.host_streaming);
+
+        // Invalid address rejects cleanly with notice.
+        rt.state.peer_addr_input = rune::TextEdit::new("not-an-ip");
+        let _ = rt.frame(0.0);
+        click(&mut rt, "host-start-sharing");
+        assert!(!rt.state.host_streaming);
+        assert!(
+            rt.state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Invalid peer address"))
+        );
     }
 }

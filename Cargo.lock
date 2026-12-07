@@ -2536,27 +2536,22 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 [[package]]
 name = "plugged-in-core"
 version = "0.1.0"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=3edf7e8fb2af328083bc0a334b053496de0c7e05#3edf7e8fb2af328083bc0a334b053496de0c7e05"
 dependencies = [
  "arc-swap",
- "plugged-in-platform",
  "plugged-in-protocol",
- "plugged-in-transport",
- "rtrb",
- "thiserror 2.0.21",
- "tokio",
 ]
 
 [[package]]
 name = "plugged-in-desktop"
 version = "0.1.0"
 dependencies = [
- "bytes",
  "plugged-in-core",
  "plugged-in-desktop-surface",
  "plugged-in-media",
  "plugged-in-platform",
  "plugged-in-protocol",
- "plugged-in-transport",
+ "plugged-in-session",
  "rune",
  "rune-kit",
  "rune-theme-opencode",
@@ -2576,6 +2571,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-media"
 version = "0.1.0"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=3edf7e8fb2af328083bc0a334b053496de0c7e05#3edf7e8fb2af328083bc0a334b053496de0c7e05"
 dependencies = [
  "block2 0.6.2",
  "bytes",
@@ -2588,6 +2584,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-platform"
 version = "0.1.0"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=3edf7e8fb2af328083bc0a334b053496de0c7e05#3edf7e8fb2af328083bc0a334b053496de0c7e05"
 dependencies = [
  "ashpd",
  "futures-util",
@@ -2602,14 +2599,29 @@ dependencies = [
 [[package]]
 name = "plugged-in-protocol"
 version = "0.1.0"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=3edf7e8fb2af328083bc0a334b053496de0c7e05#3edf7e8fb2af328083bc0a334b053496de0c7e05"
 dependencies = [
  "postcard",
  "serde",
 ]
 
 [[package]]
+name = "plugged-in-session"
+version = "0.1.0"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=3edf7e8fb2af328083bc0a334b053496de0c7e05#3edf7e8fb2af328083bc0a334b053496de0c7e05"
+dependencies = [
+ "bytes",
+ "plugged-in-media",
+ "plugged-in-platform",
+ "plugged-in-protocol",
+ "plugged-in-transport",
+ "tokio",
+]
+
+[[package]]
 name = "plugged-in-transport"
 version = "0.1.0"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=3edf7e8fb2af328083bc0a334b053496de0c7e05#3edf7e8fb2af328083bc0a334b053496de0c7e05"
 dependencies = [
  "bytes",
  "plugged-in-platform",
@@ -2631,6 +2643,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-wgpu"
 version = "0.1.0"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=3edf7e8fb2af328083bc0a334b053496de0c7e05#3edf7e8fb2af328083bc0a334b053496de0c7e05"
 dependencies = [
  "ash",
  "libc",
