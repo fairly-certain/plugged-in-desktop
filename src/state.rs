@@ -9,8 +9,10 @@
 
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_protocol::{
@@ -20,7 +22,7 @@ use plugged_in_protocol::{
 };
 use plugged_in_seat_client::{UnixSeatClient, default_seat_socket_path};
 pub(crate) use plugged_in_session::HostSourceMode;
-use plugged_in_session::ScreenShareHandle;
+use plugged_in_session::{CursorUpdate, ScreenShareHandle};
 use rune::{AppHandle, ColorScheme, NativeSurface, TextEdit};
 
 /// Top-level workspace tab in `plugged-in-desktop`.
@@ -94,8 +96,17 @@ impl TransportBadge {
     }
 }
 
-/// Hardware cursor overlay state updated by 120 Hz `PICR` Media datagrams and immediate
-/// local pointer prediction.
+/// Duration (microseconds) that active local pointer movement holds position authority over
+/// incoming remote `PICR` echoes so stale network round-trip cursor updates never tug-of-war
+/// against the local cursor.
+pub(crate) const LOCAL_CURSOR_AUTHORITY_US: u64 = 150_000;
+
+/// Quantization grid for normalized cursor coordinates (`1 / 4096` ≈ `< 0.5 px` at 2K, `< 1 px`
+/// at 4K) used to suppress redundant Rune UI relayouts on sub-pixel noise.
+const CURSOR_QUANT_STEPS: f32 = 4096.0;
+
+/// Hardware cursor overlay state updated by 120 Hz `PICR` datagrams and immediate
+/// local pointer prediction, with clean single-writer authority arbitration.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CursorOverlayState {
     pub(crate) visible: bool,
@@ -103,6 +114,12 @@ pub(crate) struct CursorOverlayState {
     pub(crate) norm_y: f32,
     pub(crate) shape_id: u32,
     pub(crate) seq: u32,
+    /// Monotonic timestamp (us) until which local pointer movement owns cursor position.
+    pub(crate) local_override_until_us: u64,
+    /// Latest remote `PICR` cursor snapshot preserved while local authority is active.
+    pub(crate) remote_visible: bool,
+    pub(crate) remote_norm_x: f32,
+    pub(crate) remote_norm_y: f32,
 }
 
 impl Default for CursorOverlayState {
@@ -113,7 +130,73 @@ impl Default for CursorOverlayState {
             norm_y: 0.5,
             shape_id: 1,
             seq: 0,
+            local_override_until_us: 0,
+            remote_visible: false,
+            remote_norm_x: 0.5,
+            remote_norm_y: 0.5,
         }
+    }
+}
+
+impl CursorOverlayState {
+    #[inline]
+    #[must_use]
+    pub(crate) fn quantize_norm(v: f32) -> i32 {
+        (v.clamp(0.0, 1.0) * CURSOR_QUANT_STEPS).round() as i32
+    }
+
+    /// Record local pointer movement inside the viewer canvas. Grants local pointer temporary
+    /// position authority (`LOCAL_CURSOR_AUTHORITY_US`) so stale incoming `PICR` echoes cannot
+    /// overwrite the cursor backwards. Returns `true` if quantized display state changed.
+    pub(crate) fn apply_local_pointer(&mut self, norm_x: f32, norm_y: f32, now_us: u64) -> bool {
+        self.local_override_until_us = now_us.saturating_add(LOCAL_CURSOR_AUTHORITY_US);
+        let changed = !self.visible
+            || Self::quantize_norm(self.norm_x) != Self::quantize_norm(norm_x)
+            || Self::quantize_norm(self.norm_y) != Self::quantize_norm(norm_y);
+        self.visible = true;
+        self.norm_x = norm_x;
+        self.norm_y = norm_y;
+        changed
+    }
+
+    /// Apply a remote `PICR` cursor update. Rejects out-of-order sequences, respects active local
+    /// pointer authority for position (while still applying shape changes immediately), and returns
+    /// `true` ONLY when visible cursor state changed so Rune skips redundant relayouts.
+    pub(crate) fn apply_remote(&mut self, cursor: CursorUpdate, now_us: u64) -> bool {
+        if cursor.seq != 0
+            && self.seq != 0
+            && cursor.seq.wrapping_sub(self.seq) > (u32::MAX / 2)
+        {
+            return false;
+        }
+
+        self.seq = cursor.seq;
+        self.remote_visible = cursor.visible;
+        self.remote_norm_x = cursor.norm_x;
+        self.remote_norm_y = cursor.norm_y;
+
+        let shape_changed = self.shape_id != cursor.shape_id;
+        self.shape_id = cursor.shape_id;
+
+        if now_us < self.local_override_until_us {
+            return shape_changed;
+        }
+
+        let vis_changed = self.visible != cursor.visible;
+        let pos_changed = Self::quantize_norm(self.norm_x) != Self::quantize_norm(cursor.norm_x)
+            || Self::quantize_norm(self.norm_y) != Self::quantize_norm(cursor.norm_y);
+        self.visible = cursor.visible;
+        self.norm_x = cursor.norm_x;
+        self.norm_y = cursor.norm_y;
+        vis_changed || pos_changed || shape_changed
+    }
+
+    /// Reset cursor overlay cleanly when the remote peer disconnects.
+    pub(crate) fn clear_on_disconnect(&mut self) {
+        self.visible = false;
+        self.remote_visible = false;
+        self.local_override_until_us = 0;
+        self.seq = 0;
     }
 }
 
@@ -312,6 +395,13 @@ pub(crate) enum SessionCommand {
     /// Immediately refresh live `SeatDescriptor` and permission report from `seat.sock`.
     RefreshSeat,
     SetVirtualDisplay(bool),
+    /// Freeze and dump the always-on ~1 MiB `rtrb` flight recorder into a JSONL trace file.
+    DumpFlightRecorder {
+        path: PathBuf,
+        reason: String,
+    },
+    /// Gracefully release all held inputs and shut down the background session runtime.
+    Shutdown,
     RequestPermission(PermissionKind),
     RevealAgentInFinder,
     RelaunchApp,
@@ -330,7 +420,7 @@ impl Drop for SeatPollGuard {
 /// Cloneable UI-to-session + `seat.sock` command handle (`Debug + Clone`).
 #[derive(Clone)]
 pub(crate) struct SessionHandle {
-    session: ScreenShareHandle,
+    session: Arc<ScreenShareHandle>,
     seat_client: Option<UnixSeatClient>,
     app: AppHandle<ViewerState>,
     _poll_guard: Arc<SeatPollGuard>,
@@ -347,7 +437,7 @@ impl fmt::Debug for SessionHandle {
 impl SessionHandle {
     #[must_use]
     pub(crate) fn new(
-        session: ScreenShareHandle,
+        session: Arc<ScreenShareHandle>,
         seat_client: Option<UnixSeatClient>,
         app: AppHandle<ViewerState>,
         poll_shutdown: Arc<AtomicBool>,
@@ -364,6 +454,17 @@ impl SessionHandle {
 
     pub(crate) fn send(&self, cmd: SessionCommand) {
         crate::receiver::dispatch_command(&self.session, self.seat_client.as_ref(), &self.app, cmd);
+    }
+
+    pub(crate) fn dump_flight_recorder(&self, path: PathBuf, reason: impl Into<String>) {
+        self.send(SessionCommand::DumpFlightRecorder {
+            path,
+            reason: reason.into(),
+        });
+    }
+
+    pub(crate) fn shutdown(&self) {
+        self.send(SessionCommand::Shutdown);
     }
 }
 
@@ -394,6 +495,7 @@ pub(crate) struct ViewerState {
     pub(crate) permissions: PermissionReport,
     pub(crate) appearance: ColorScheme,
     pub(crate) listen_addr: String,
+    pub(crate) flight_out_path: Option<PathBuf>,
     pub(crate) notice: Option<String>,
     pub(crate) session: Option<SessionHandle>,
 }
@@ -436,6 +538,7 @@ impl Default for ViewerState {
             permissions,
             appearance: ColorScheme::Dark,
             listen_addr: "0.0.0.0:24940".into(),
+            flight_out_path: None,
             notice: None,
             session: None,
         }
@@ -449,6 +552,7 @@ impl ViewerState {
         listen_addr: String,
         host_target: Option<String>,
         host_source: HostSourceMode,
+        flight_out_path: Option<PathBuf>,
         session: SessionHandle,
     ) -> Self {
         let mut s = Self {
@@ -464,6 +568,7 @@ impl ViewerState {
             seat_agent_error: Some("Connecting to plugged-in-agent via seat.sock...".into()),
             seat_descriptor: None,
             permissions: plugged_in_platform::probe_permissions(),
+            flight_out_path,
             session: Some(session),
             ..Self::default()
         };
@@ -681,6 +786,34 @@ impl ViewerState {
         }
     }
 
+    /// Resolve the flight-recorder dump target (`--flight-out` if configured, otherwise a
+    /// timestamped `/tmp/plugged-in-flight-<epoch_secs>.jsonl` file) and trigger an immediate
+    /// ring dump.
+    pub(crate) fn dump_flight_recorder(&mut self, reason: &str) -> PathBuf {
+        let path = self.flight_out_path.clone().unwrap_or_else(|| {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            PathBuf::from(format!("/tmp/plugged-in-flight-{ts}.jsonl"))
+        });
+        if let Some(sess) = &self.session {
+            self.notice = Some(format!(
+                "Dumping flight recorder to {} ({reason})...",
+                path.display()
+            ));
+            sess.send(SessionCommand::DumpFlightRecorder {
+                path: path.clone(),
+                reason: reason.to_owned(),
+            });
+        } else {
+            self.notice = Some(format!(
+                "Flight recorder dump requested -> {} ({reason}, fixture mode)",
+                path.display()
+            ));
+        }
+        path
+    }
+
     #[must_use]
     pub(crate) fn scene_viewer_live() -> Self {
         let surface = NativeSurface::new();
@@ -740,6 +873,7 @@ impl ViewerState {
                 norm_y: 0.44,
                 shape_id: 1,
                 seq: 912,
+                ..CursorOverlayState::default()
             },
             video_peer_connected: true,
             seat_agent_connected: true,
@@ -816,5 +950,112 @@ impl ViewerState {
     #[must_use]
     pub(crate) fn scene_connect() -> Self {
         Self::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_pointer_authority_blocks_stale_picr_tug_of_war() {
+        let mut cursor = CursorOverlayState::default();
+        let t0 = 1_000_000;
+
+        // Local pointer moves to (0.75, 0.25) -> takes temporary position authority.
+        assert!(cursor.apply_local_pointer(0.75, 0.25, t0));
+        assert!(cursor.visible);
+        assert!((cursor.norm_x - 0.75).abs() < 1e-6);
+        assert!((cursor.norm_y - 0.25).abs() < 1e-6);
+
+        // Stale remote PICR arrives 10 ms later at old position (0.40, 0.40) with same shape ->
+        // must NOT overwrite local cursor position AND must return false (no Rune relayout).
+        let stale_remote = CursorUpdate {
+            visible: true,
+            norm_x: 0.40,
+            norm_y: 0.40,
+            shape_id: 1,
+            seq: 10,
+        };
+        assert!(!cursor.apply_remote(stale_remote, t0 + 10_000));
+        assert!((cursor.norm_x - 0.75).abs() < 1e-6);
+        assert!((cursor.norm_y - 0.25).abs() < 1e-6);
+
+        // Remote shape change during local override updates shape_id immediately without moving cursor.
+        let shape_change = CursorUpdate {
+            visible: true,
+            norm_x: 0.42,
+            norm_y: 0.42,
+            shape_id: 2,
+            seq: 11,
+        };
+        assert!(cursor.apply_remote(shape_change, t0 + 20_000));
+        assert_eq!(cursor.shape_id, 2);
+        assert!((cursor.norm_x - 0.75).abs() < 1e-6);
+
+        // Once local authority expires (>= 150 ms), remote PICR regains position authority.
+        let after_expiry = CursorUpdate {
+            visible: true,
+            norm_x: 0.80,
+            norm_y: 0.30,
+            shape_id: 2,
+            seq: 12,
+        };
+        assert!(cursor.apply_remote(after_expiry, t0 + LOCAL_CURSOR_AUTHORITY_US + 1));
+        assert!((cursor.norm_x - 0.80).abs() < 1e-6);
+        assert!((cursor.norm_y - 0.30).abs() < 1e-6);
+    }
+
+    #[test]
+    fn remote_picr_skips_redundant_relayouts_and_out_of_order_packets() {
+        let mut cursor = CursorOverlayState::default();
+        let first = CursorUpdate {
+            visible: true,
+            norm_x: 0.50,
+            norm_y: 0.50,
+            shape_id: 1,
+            seq: 20,
+        };
+        assert!(cursor.apply_remote(first, 1_000));
+
+        // Sub-pixel noise below 1/4096 quantization step returns false -> no relayout.
+        let subpixel = CursorUpdate {
+            visible: true,
+            norm_x: 0.500_01,
+            norm_y: 0.499_99,
+            shape_id: 1,
+            seq: 21,
+        };
+        assert!(!cursor.apply_remote(subpixel, 2_000));
+
+        // Out-of-order older seq is ignored completely.
+        let out_of_order = CursorUpdate {
+            visible: true,
+            norm_x: 0.10,
+            norm_y: 0.10,
+            shape_id: 3,
+            seq: 19,
+        };
+        assert!(!cursor.apply_remote(out_of_order, 3_000));
+        assert_eq!(cursor.shape_id, 1);
+        assert!((cursor.norm_x - 0.50).abs() < 1e-3);
+    }
+
+    #[test]
+    fn dump_flight_recorder_uses_configured_path_or_timestamped_tmp() {
+        let mut st = ViewerState::default();
+        let default_path = st.dump_flight_recorder("manual_hotkey");
+        let default_str = default_path.to_string_lossy();
+        assert!(default_str.starts_with("/tmp/plugged-in-flight-"));
+        assert!(default_str.ends_with(".jsonl"));
+        assert!(
+            st.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("manual_hotkey"))
+        );
+
+        let custom = PathBuf::from("/tmp/custom-flight-test.jsonl");
+        st.flight_out_path = Some(custom.clone());
+        assert_eq!(st.dump_flight_recorder("hotkey"), custom);
     }
 }

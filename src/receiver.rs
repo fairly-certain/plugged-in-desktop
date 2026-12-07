@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use plugged_in_desktop_surface::RuneVideoBridge;
+use plugged_in_desktop_surface::{RuneVideoBridge, install_frame_presented_observer};
 use plugged_in_media::VideoFrame;
 use plugged_in_protocol::{PermissionKind, PermissionStatus, SeatDescriptor};
 use plugged_in_seat_client::{SeatClient, UnixSeatClient};
@@ -32,6 +32,10 @@ struct RuneScreenShareHost {
     surface: NativeSurface,
     bridge: Mutex<RuneVideoBridge>,
     handle: AppHandle<ViewerState>,
+    /// Latest-wins mailbox + scheduled flag so 120 Hz `PICR` updates coalesce atomically
+    /// to at most one pending Rune UI update closure and never queue a relayout backlog.
+    pending_cursor: Arc<Mutex<Option<CursorUpdate>>>,
+    cursor_update_scheduled: Arc<AtomicBool>,
 }
 
 impl ScreenShareHost for RuneScreenShareHost {
@@ -82,7 +86,7 @@ impl ScreenShareHost for RuneScreenShareHost {
         self.handle.update(move |st, _tx| {
             st.status = ConnectionStatus::Waiting;
             st.video_peer_connected = false;
-            st.cursor.visible = false;
+            st.cursor.clear_on_disconnect();
             st.telemetry.fps = 0.0;
             st.telemetry.bitrate_mbps = 0.0;
             st.telemetry.rtt_ms = 0.0;
@@ -117,13 +121,35 @@ impl ScreenShareHost for RuneScreenShareHost {
     }
 
     fn on_cursor(&self, cursor: CursorUpdate) {
-        self.handle.update(move |st, _tx| {
-            st.cursor.visible = cursor.visible;
-            st.cursor.norm_x = cursor.norm_x;
-            st.cursor.norm_y = cursor.norm_y;
-            st.cursor.shape_id = cursor.shape_id;
-            st.cursor.seq = cursor.seq;
-        });
+        {
+            let mut slot = self
+                .pending_cursor
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *slot = Some(cursor);
+        }
+        if self
+            .cursor_update_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let pending = Arc::clone(&self.pending_cursor);
+            let scheduled = Arc::clone(&self.cursor_update_scheduled);
+            self.handle.update_if(move |st, _tx| {
+                // Clear scheduled flag BEFORE taking the latest cursor so any concurrent
+                // `on_cursor` arriving right after immediately schedules a follow-up.
+                scheduled.store(false, Ordering::Release);
+                let latest = pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                let Some(cursor) = latest else {
+                    return false;
+                };
+                st.cursor
+                    .apply_remote(cursor, plugged_in_media::now_monotonic_us())
+            });
+        }
     }
 
     fn on_rtt_ms(&self, rtt_ms: f64) {
@@ -305,12 +331,21 @@ pub(crate) fn spawn_session(
         st.telemetry.gpu_label = gpu_label;
     });
 
+    let surface_for_observer = surface.clone();
     let host = Arc::new(RuneScreenShareHost {
         surface,
         bridge: Mutex::new(bridge),
         handle: handle.clone(),
+        pending_cursor: Arc::new(Mutex::new(None)),
+        cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
     });
-    let session = ScreenShareHandle::spawn(cfg, host);
+    let session = Arc::new(ScreenShareHandle::spawn(cfg, host));
+    let weak_session = Arc::downgrade(&session);
+    install_frame_presented_observer(&surface_for_observer, move |frame_id, present_ts_us| {
+        if let Some(sess) = weak_session.upgrade() {
+            sess.frame_presented(frame_id, present_ts_us);
+        }
+    });
     let seat_client = UnixSeatClient::default_user().map(|c| c.with_timeout(SEAT_IO_TIMEOUT));
     let poll_shutdown = Arc::new(AtomicBool::new(false));
     spawn_seat_poller(seat_client.clone(), handle.clone(), Arc::clone(&poll_shutdown));
@@ -345,6 +380,12 @@ pub(crate) fn dispatch_command(
             session.send(plugged_in_session::SessionCommand::SetVirtualDisplay(
                 active,
             ));
+        }
+        SessionCommand::DumpFlightRecorder { path, reason } => {
+            session.dump_flight_recorder(path, reason);
+        }
+        SessionCommand::Shutdown => {
+            session.shutdown();
         }
         SessionCommand::RequestSeatFocus(remote) => {
             let client = seat_client.cloned();

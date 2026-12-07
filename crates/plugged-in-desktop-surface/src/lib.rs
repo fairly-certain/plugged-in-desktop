@@ -5,12 +5,44 @@
 //! `#![forbid(unsafe_code)]` while still pushing zero-copy macOS `IOSurface` frames and
 //! GPU-rendered `plugged-in-wgpu::Nv12Renderer` frames (10-bit `P422_10` / Linux `DMA-BUF`).
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use plugged_in_media::{
     ColorMatrix, FrameBacking, PixelFormat, VideoFrame, generate_test_card_with_format,
+    now_monotonic_us,
 };
 use plugged_in_wgpu::{GpuRenderTiming, HeadlessVideoRenderer};
 use rune_media::NativeSurface;
 use rune_media::native_surface::{ByteFrame, ColorInfo, Format, Matrix, Transfer};
+
+/// Install a compositor/GPU completion observer on a Rune [`NativeSurface`] that invokes
+/// `on_presented(frame_id, present_ts_us)` once per newly completed `frame_id` when Metal/Vulkan
+/// finishes drawing the frame (`FrameTiming::completed_at.is_some()`).
+///
+/// Keeping this helper inside `plugged-in-desktop-surface` lets `plugged-in-desktop` wire true
+/// GPU presentation confirmation into `plugged_in_session::ScreenShareHandle::frame_presented`
+/// while preserving `#![forbid(unsafe_code)]`.
+pub fn install_frame_presented_observer<F>(surface: &NativeSurface, on_presented: F)
+where
+    F: Fn(u32, u64) + Send + Sync + 'static,
+{
+    let last_presented_id = Arc::new(AtomicU64::new(u64::MAX));
+    surface.set_observer(Arc::new(move |timing| {
+        let Some(completed_at) = timing.completed_at else {
+            return;
+        };
+        let Ok(frame_id) = u32::try_from(timing.frame_id) else {
+            return;
+        };
+        if last_presented_id.swap(timing.frame_id, Ordering::AcqRel) == timing.frame_id {
+            return;
+        }
+        let lag_us = u64::try_from(completed_at.elapsed().as_micros()).unwrap_or(0);
+        let present_ts_us = now_monotonic_us().saturating_sub(lag_us);
+        on_presented(frame_id, present_ts_us);
+    }));
+}
 
 /// Result of presenting a decoded [`VideoFrame`] into Rune's [`NativeSurface`].
 #[derive(Clone, Copy, Debug)]
@@ -229,5 +261,13 @@ mod tests {
             .expect("render via Nv12Renderer into NativeSurface");
         assert!(gpu_res.used_nv12_renderer);
         assert!(gpu_res.gpu_timing.is_some());
+    }
+
+    #[test]
+    fn frame_presented_observer_installs_cleanly_on_native_surface() {
+        let surface = NativeSurface::new();
+        assert!(!surface.observed());
+        install_frame_presented_observer(&surface, |_frame_id, _ts_us| {});
+        assert!(surface.observed());
     }
 }

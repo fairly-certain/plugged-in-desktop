@@ -57,6 +57,10 @@ pub(crate) fn handle_shortcut(state: &mut ViewerState, ev: &KeyEvent, tx: &mut T
         state.show_hud = !state.show_hud;
         return true;
     }
+    if ev.is_command('d') && ev.mods.shift {
+        let _ = state.dump_flight_recorder("manual_hotkey");
+        return true;
+    }
     if ev.is_command('t') {
         state.appearance = match state.appearance {
             ColorScheme::Dark => ColorScheme::Light,
@@ -244,6 +248,12 @@ fn handle_viewer_physical_input(
                 }
                 return true;
             }
+            if *pressed && local_hud_mod && mods.shift && *key == PhysicalKeyCode::KeyD {
+                if !tx.key_repeat() {
+                    let _ = state.dump_flight_recorder("manual_hotkey");
+                }
+                return true;
+            }
             if let Some(hid_code) = keycode_to_hid(*key) {
                 let kind = if *pressed {
                     InputKind::KeyDown
@@ -297,7 +307,7 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
             )
             .child(share_host_controls_card(state, p))
             .child(
-                text("Zero-copy IOSurface (macOS) & Vulkan DMA-BUF + Nv12Renderer (Linux) armed. Press Cmd/Ctrl+1..4 to switch views, Cmd/Ctrl+I to toggle HUD.")
+                text("Zero-copy IOSurface (macOS) & Vulkan DMA-BUF + Nv12Renderer (Linux) armed. Press Cmd/Ctrl+1..4 to switch views, Cmd/Ctrl+I for HUD, Cmd/Ctrl+Shift+D to dump flight recorder.")
                     .font(p.mono_metric())
                     .color(p.muted())
                     .wrap()
@@ -326,9 +336,10 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
                 s.telemetry.width,
                 s.telemetry.height,
             ) {
-                s.cursor.visible = true;
-                s.cursor.norm_x = nx;
-                s.cursor.norm_y = ny;
+                if s.input_forwarding {
+                    let now_us = plugged_in_media::now_monotonic_us();
+                    let _ = s.cursor.apply_local_pointer(nx, ny, now_us);
+                }
                 s.send_input_kind(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
             }
         })
@@ -1508,5 +1519,51 @@ mod tests {
         let _ = rt_peers.frame(0.0);
         assert!(rt_peers.find("kvm-accessibility-banner").is_some());
         assert!(rt_peers.find("kvm-grant-accessibility").is_some());
+    }
+
+    #[test]
+    fn flight_recorder_hotkey_sets_notice_without_conflict() {
+        let mut rt = Runtime::new(
+            ViewerState::scene_viewer_live(),
+            view,
+            (1280.0, 780.0),
+            Env::new(true, 2.0),
+        );
+        let _ = rt.frame(0.0);
+        assert!(rt.state.notice.is_none());
+
+        // Focus the viewer canvas so ancestor `on_key_preview(handle_shortcut)` receives key events.
+        let (x, y) = rt.find("viewer-capture").expect("viewer-capture");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        let _ = rt.frame(0.0);
+
+        // Plain Cmd+D (without Shift) must not trigger flight recorder dump.
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('d'),
+            mods: rune::Mods {
+                cmd: true,
+                ..rune::Mods::default()
+            },
+        });
+        let _ = rt.frame(0.0);
+        assert!(rt.state.notice.is_none());
+
+        // Cmd+Shift+D triggers the flight recorder dump and surfaces a status notice.
+        rt.key(rune::KeyEvent {
+            key: rune::Key::Command('d'),
+            mods: rune::Mods {
+                cmd: true,
+                shift: true,
+                ..rune::Mods::default()
+            },
+        });
+        let _ = rt.frame(0.0);
+        assert!(
+            rt.state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Flight recorder dump"))
+        );
     }
 }
