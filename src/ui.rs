@@ -1,8 +1,27 @@
-//! Thin Rune UI for `plugged-in-desktop` mounting `NativeSurface` + minimal telemetry HUD.
+//! Full daily-driver Rune desktop shell for `plugged-in-desktop`:
+//! - Top navigation & live transport/focus status bar
+//! - Full-bleed Viewer (`NativeSurface` + interactive input-over-video capture + pinned HUD
+//!   overlay that never resizes video + hardware cursor overlay)
+//! - Multi-Monitor Topology Canvas (proportional local+remote display layout, drag/seam
+//!   selector, Sidecar Virtual Display toggle)
+//! - Peers & Link Control (embedded `plugged-in-core` `EngineSnapshot`, live ABR/FEC, focus &
+//!   keyframe triggers, Host Stream source selector)
+//! - Progressive macOS TCC & Linux Wayland Portal Permissions Onboarding.
 
-use rune::{ColorScheme, Cx, El, KeyEvent, SurfaceFit, Tx, col, el, row, text};
+use plugged_in_core::FocusOwner;
+use plugged_in_protocol::{Edge, InputKind, ScrollPhase};
+use rune::{
+    ColorScheme, Cx, Drag, El, GesturePhase, KeyEvent, Phase, PhysicalInput, PhysicalKeyCode,
+    PointerEvent, SurfaceFit, Tx, WheelEvent, col, el, row, text,
+};
+use rune_kit::{Button, ButtonVariant};
 
-use crate::state::{ConnectionStatus, ViewerState};
+use crate::geometry::{local_to_stream_norm, norm_to_local};
+use crate::keymap::keycode_to_hid;
+use crate::state::{
+    ConnectionStatus, HostSourceMode, OnboardingState, SessionCommand, ShellTab, TransportBadge,
+    ViewerState,
+};
 use crate::theme::{METRICS, Paint};
 
 fn is_dark(state: &ViewerState, cx: &Cx<ViewerState>) -> bool {
@@ -13,7 +32,26 @@ fn is_dark(state: &ViewerState, cx: &Cx<ViewerState>) -> bool {
     }
 }
 
-pub(crate) fn handle_shortcut(state: &mut ViewerState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
+pub(crate) fn handle_shortcut(state: &mut ViewerState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx.key_repeat() {
+        return false;
+    }
+    if ev.is_command('1') {
+        state.tab = ShellTab::Viewer;
+        return true;
+    }
+    if ev.is_command('2') {
+        state.tab = ShellTab::Topology;
+        return true;
+    }
+    if ev.is_command('3') {
+        state.tab = ShellTab::Peers;
+        return true;
+    }
+    if ev.is_command('4') {
+        state.tab = ShellTab::Onboarding;
+        return true;
+    }
     if ev.is_command('i') {
         state.show_hud = !state.show_hud;
         return true;
@@ -31,11 +69,73 @@ pub(crate) fn handle_shortcut(state: &mut ViewerState, ev: &KeyEvent, _tx: &mut 
 fn badge(label: &str, fg: rune::Color, bg: rune::Color, p: Paint) -> El {
     el().fill(bg)
         .radius(4.0)
-        .padding(4.0)
+        .px(7.0)
+        .py(3.0)
         .child(text(label).font(p.mono_metric()).color(fg))
 }
 
-fn hud_bar(state: &ViewerState, p: Paint) -> El {
+fn top_bar(state: &ViewerState, p: Paint) -> El {
+    let t = &state.telemetry;
+    let transport_colors = match t.transport_badge {
+        TransportBadge::DirectLan => p.success(),
+        TransportBadge::TailscaleDirect => p.info(),
+        TransportBadge::DerpRelay => p.warning(),
+    };
+    let focus_remote = matches!(state.engine_snapshot.focus, FocusOwner::Remote { .. });
+    let focus_colors = if focus_remote { p.info() } else { p.success() };
+    let focus_label = if focus_remote {
+        "FOCUS: REMOTE"
+    } else {
+        "FOCUS: LOCAL"
+    };
+
+    let mut tabs = row().gap(METRICS.gap_xs).items_center();
+    for &tab in ShellTab::ALL {
+        let active = state.tab == tab;
+        tabs = tabs.child(
+            Button::new(tab.label())
+                .variant(if active {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .on_press(move |s: &mut ViewerState| {
+                    s.tab = tab;
+                })
+                .build(p.k)
+                .key(tab.key()),
+        );
+    }
+
+    row()
+        .key("shell-top-bar")
+        .w_full()
+        .items_center()
+        .fill(p.bg_panel())
+        .border(1.0, p.border())
+        .radius(METRICS.radius)
+        .px(METRICS.pad_card)
+        .py(8.0)
+        .gap(METRICS.gap_md)
+        .child(text("Plugged-In").font(p.title()).color(p.text()))
+        .child(tabs)
+        .child(el().grow(1.0))
+        .child(badge(
+            t.transport_badge.label(),
+            transport_colors.fg,
+            transport_colors.bg,
+            p,
+        ))
+        .child(badge(
+            &format!("RTT {:.1}ms", t.rtt_ms),
+            p.text(),
+            p.bg_subtle(),
+            p,
+        ))
+        .child(badge(focus_label, focus_colors.fg, focus_colors.bg, p))
+}
+
+fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
     let t = &state.telemetry;
     let status_colors = match state.status {
         ConnectionStatus::Live => p.success(),
@@ -51,55 +151,124 @@ fn hud_bar(state: &ViewerState, p: Paint) -> El {
     let zc_colors = if t.zero_copy { p.success() } else { p.warning() };
 
     let metrics_line = format!(
-        "{}x{} @ {:.0} fps  |  {:.2} Mbps  |  dec {:.2} ms  |  gpu {:.2} ms  |  frames {}  |  FEC {}",
+        "{}x{} @ {:.0}fps | {:.2}Mbps (ABR {}k) | dec {:.2}ms | gpu {:.2}ms | FEC {} | in {}",
         t.width,
         t.height,
         t.fps,
         t.bitrate_mbps,
+        t.abr_target_kbps,
         t.decode_ms,
         t.gpu_ms,
-        t.frames_rendered,
         t.fec_recovered,
+        state.input_events_sent,
     );
 
     row()
         .key("hud-bar")
-        .w_full()
+        .inert()
+        .absolute(20.0, 68.0)
         .fill(p.bg_panel())
         .border(1.0, p.border())
         .radius(METRICS.radius)
-        .padding(METRICS.pad_card)
-        .gap(METRICS.gap_md)
+        .px(12.0)
+        .py(8.0)
+        .gap(METRICS.gap_sm)
+        .items_center()
+        .child(badge(
+            state.status.label(),
+            status_colors.fg,
+            status_colors.bg,
+            p,
+        ))
+        .child(badge(zc_label, zc_colors.fg, zc_colors.bg, p))
         .child(
             col()
-                .grow(1.0)
-                .gap(METRICS.gap_xs)
+                .gap(2.0)
                 .child(
-                    row()
-                        .items_center()
-                        .gap(METRICS.gap_sm)
-                        .child(text("Plugged-In Viewer").font(p.title()).color(p.text()))
-                        .child(badge(state.status.label(), status_colors.fg, status_colors.bg, p))
-                        .child(badge(zc_label, zc_colors.fg, zc_colors.bg, p)),
+                    text(format!("{} · {} · {}", t.peer_label, t.codec_label, t.gpu_label))
+                        .font(p.mono_metric())
+                        .color(p.text()),
                 )
-                .child(
-                    text(format!(
-                        "{}  •  {}  •  {}",
-                        t.peer_label, t.transport_label, t.gpu_label
-                    ))
-                    .font(p.mono_metric())
-                    .color(p.muted()),
-                ),
-        )
-        .child(
-            col()
-                .gap(METRICS.gap_xs)
-                .child(text(&t.codec_label).font(p.mono_metric()).color(p.text()))
                 .child(text(metrics_line).font(p.mono_metric()).color(p.muted())),
         )
 }
 
-fn viewport(state: &ViewerState, p: Paint) -> El {
+fn hardware_cursor_overlay(state: &ViewerState, p: Paint) -> Option<El> {
+    if !state.cursor.visible || state.status == ConnectionStatus::Waiting {
+        return None;
+    }
+    let (lx, ly) = norm_to_local(
+        state.cursor.norm_x,
+        state.cursor.norm_y,
+        state.viewport_size[0],
+        state.viewport_size[1],
+        state.telemetry.width,
+        state.telemetry.height,
+    );
+    let accent = p.success().fg;
+    let radius = 7.0;
+    Some(
+        el().key("hardware-cursor-overlay")
+            .inert()
+            .absolute((lx - radius).max(0.0), (ly - radius).max(0.0))
+            .size(radius * 2.0, radius * 2.0)
+            .radius(radius)
+            .fill(accent)
+            .border(2.0, p.bg_panel()),
+    )
+}
+
+fn handle_viewer_physical_input(
+    state: &mut ViewerState,
+    ev: &PhysicalInput,
+    tx: &mut Tx,
+) -> bool {
+    match ev {
+        PhysicalInput::Key {
+            key,
+            pressed,
+            mods,
+            ..
+        } => {
+            // Intercept local Cmd+I (macOS) / Ctrl+I (non-macOS) HUD toggle on key-down only
+            // so we never strobe on auto-repeat or swallow an unrelated release of `I`.
+            let local_hud_mod = if cfg!(target_os = "macos") {
+                mods.cmd
+            } else {
+                mods.ctrl
+            };
+            if *pressed && local_hud_mod && *key == PhysicalKeyCode::KeyI {
+                if !tx.key_repeat() {
+                    state.show_hud = !state.show_hud;
+                }
+                return true;
+            }
+            if let Some(hid_code) = keycode_to_hid(*key) {
+                let kind = if *pressed {
+                    InputKind::KeyDown
+                } else {
+                    InputKind::KeyUp
+                };
+                let val_a = i32::from(*pressed);
+                state.send_input_kind(kind, u16::from(hid_code), val_a, 0);
+                return true;
+            }
+            false
+        }
+        PhysicalInput::FocusLost => {
+            // Safety invariant: always send an ungated redundant ReleaseAll burst on FocusLost!
+            state.send_release_all_ungated();
+            true
+        }
+        PhysicalInput::Modifiers(_) => false,
+    }
+}
+
+fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
+    if state.show_hud && state.status != ConnectionStatus::Waiting {
+        overlays.push(floating_hud_overlay(state, p));
+    }
+
     if state.status == ConnectionStatus::Waiting {
         return col()
             .key("viewer-waiting")
@@ -117,51 +286,548 @@ fn viewport(state: &ViewerState, p: Paint) -> El {
             )
             .child(
                 text(format!(
-                    "Start a sender with: plugged-in-bench video-send <this-ip>:{} --fps 60 --frames 600",
+                    "Listen socket armed on {} (Media +1). Start a sender with:\n  plugged-in-desktop --host <this-ip>:{} --source display|virtual|synthetic\n  plugged-in-bench video-send <this-ip>:{} --fps 60 --frames 600",
+                    state.listen_addr,
+                    state.listen_addr.split(':').next_back().unwrap_or("24940"),
                     state.listen_addr.split(':').next_back().unwrap_or("24940")
                 ))
                 .font(p.mono_metric())
-                .color(p.muted()),
+                .color(p.muted())
+                .wrap()
+                .w_full(),
             )
             .child(
-                text("Zero-copy IOSurface (macOS) & Vulkan DMA-BUF + Nv12Renderer (Linux) armed.")
+                text("Zero-copy IOSurface (macOS) & Vulkan DMA-BUF + Nv12Renderer (Linux) armed. Press Cmd/Ctrl+1..4 to switch views, Cmd/Ctrl+I to toggle HUD.")
                     .font(p.mono_metric())
-                    .color(p.muted()),
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
             );
     }
 
-    el().key("viewer-surface-frame")
+    let mut surface_box = el()
+        .key("viewer-capture")
         .w_full()
         .grow(1.0)
         .fill(p.bg_subtle())
         .border(1.0, p.border())
         .radius(METRICS.radius)
+        .focusable(true)
+        .on_layout(|s: &mut ViewerState, rect: [f32; 4]| {
+            s.viewport_size = [rect[2], rect[3]];
+        })
+        .on_physical_input(handle_viewer_physical_input)
+        .on_pointer_move_local(|s: &mut ViewerState, pe: PointerEvent, _tx: &mut Tx| {
+            if let Some((nx, ny, ax, ay)) = local_to_stream_norm(
+                pe.x,
+                pe.y,
+                s.viewport_size[0],
+                s.viewport_size[1],
+                s.telemetry.width,
+                s.telemetry.height,
+            ) {
+                s.cursor.visible = true;
+                s.cursor.norm_x = nx;
+                s.cursor.norm_y = ny;
+                s.send_input_kind(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
+            }
+        })
+        .on_drag(|s: &mut ViewerState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+            Phase::Down => s.send_input_kind(InputKind::MouseButton, 0, 1, 0),
+            Phase::Up => s.send_input_kind(InputKind::MouseButton, 0, 0, 0),
+            Phase::Move => {}
+        })
+        .on_wheel(|s: &mut ViewerState, w: WheelEvent, _tx: &mut Tx| {
+            if w.precise {
+                let phase = match w.phase {
+                    GesturePhase::Began => ScrollPhase::Began as u16,
+                    GesturePhase::Moved => ScrollPhase::Changed as u16,
+                    GesturePhase::Ended => ScrollPhase::Ended as u16,
+                };
+                let momentum = if w.momentum {
+                    ScrollPhase::Changed as u16
+                } else {
+                    ScrollPhase::None as u16
+                };
+                let packed_code = phase | (momentum << 8);
+                let dx = (w.dx * 256.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+                let dy = (w.dy * 256.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+                s.send_input_kind(InputKind::ScrollContinuous, packed_code, dx, dy);
+            } else {
+                // Discrete notched wheel: protocol v120 units (120 = 1 detent).
+                let dx = (w.dx * 120.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+                let dy = (w.dy * 120.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+                s.send_input_kind(InputKind::ScrollDiscrete, 0, dx, dy);
+            }
+            true
+        })
         .child(
             el().key("native-video-surface")
                 .w_full()
                 .h_full()
                 .native_surface(&state.surface, SurfaceFit::Fit),
+        );
+
+    if let Some(cursor_el) = hardware_cursor_overlay(state, p) {
+        surface_box = surface_box.child(cursor_el);
+    }
+
+    surface_box
+}
+
+fn topology_view(state: &ViewerState, p: Paint) -> El {
+    let topo = &state.topology;
+    let (lw, lh) = topo.local_topology.bounding_size();
+    let (rw, rh) = topo.remote_topology.bounding_size();
+
+    let (local_x, local_y, remote_x, remote_y) = match topo.seam_edge {
+        Edge::Right => (140.0, 90.0, 390.0 + topo.remote_offset_px[0], 96.0 + topo.remote_offset_px[1]),
+        Edge::Left => (390.0, 90.0, 140.0 + topo.remote_offset_px[0], 96.0 + topo.remote_offset_px[1]),
+        Edge::Top => (260.0, 190.0, 260.0 + topo.remote_offset_px[0], 30.0 + topo.remote_offset_px[1]),
+        Edge::Bottom => (260.0, 30.0, 260.0 + topo.remote_offset_px[0], 190.0 + topo.remote_offset_px[1]),
+    };
+
+    let mut seam_controls = row().gap(METRICS.gap_xs).items_center();
+    for (edge, label, key) in [
+        (Edge::Left, "Left Seam", "seam-left"),
+        (Edge::Right, "Right Seam", "seam-right"),
+        (Edge::Top, "Top Seam", "seam-top"),
+        (Edge::Bottom, "Bottom Seam", "seam-bottom"),
+    ] {
+        seam_controls = seam_controls.child(
+            Button::new(label)
+                .variant(if topo.seam_edge == edge {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .on_press(move |s: &mut ViewerState| {
+                    s.topology.seam_edge = edge;
+                    s.topology.remote_offset_px = [0.0, 0.0];
+                })
+                .build(p.k)
+                .key(key),
+        );
+    }
+
+    let vd_active = topo.virtual_display_active;
+    let vd_button = Button::new(if vd_active {
+        "Detach Virtual Display (Sidecar)"
+    } else {
+        "Enable Virtual Display (Sidecar)"
+    })
+    .variant(if vd_active {
+        ButtonVariant::Contrast
+    } else {
+        ButtonVariant::Neutral
+    })
+    .on_press(move |s: &mut ViewerState| {
+        let next = !s.topology.virtual_display_active;
+        s.topology.virtual_display_active = next;
+        if let Some(sess) = &s.session {
+            sess.send(SessionCommand::SetVirtualDisplay(next));
+        }
+    })
+    .build(p.k)
+    .key("toggle-virtual-display");
+
+    let local_tile = col()
+        .key("topology-local-display")
+        .absolute(local_x, local_y)
+        .size(240.0, 142.0)
+        .fill(p.bg_panel())
+        .border(2.0, p.info().fg)
+        .radius(METRICS.radius)
+        .padding(12.0)
+        .gap(4.0)
+        .child(text("LOCAL SEAT").font(p.mono_metric()).color(p.info().fg))
+        .child(text(&topo.local_name).font(p.title()).color(p.text()).wrap().w_full())
+        .child(text(format!("{lw}x{lh} logical")).font(p.mono_metric()).color(p.muted()));
+
+    let remote_tile = col()
+        .key("topology-remote-display")
+        .absolute(remote_x, remote_y)
+        .size(270.0, 142.0)
+        .fill(p.bg_panel())
+        .border(2.0, p.success().fg)
+        .radius(METRICS.radius)
+        .padding(12.0)
+        .gap(4.0)
+        .on_drag(|s: &mut ViewerState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+            Phase::Move => {
+                s.topology.remote_offset_px[0] = d.dx.clamp(-120.0, 120.0);
+                s.topology.remote_offset_px[1] = d.dy.clamp(-80.0, 80.0);
+            }
+            Phase::Up => {
+                if !d.cancelled() {
+                    let h_pass = d.dx.abs() >= 48.0;
+                    let v_pass = d.dy.abs() >= 40.0;
+                    if h_pass && (!v_pass || d.dx.abs() >= d.dy.abs()) {
+                        s.topology.seam_edge = if d.dx >= 0.0 { Edge::Right } else { Edge::Left };
+                    } else if v_pass {
+                        s.topology.seam_edge = if d.dy >= 0.0 { Edge::Bottom } else { Edge::Top };
+                    }
+                }
+                s.topology.remote_offset_px = [0.0, 0.0];
+            }
+            Phase::Down => {}
+        })
+        .child(
+            text(if vd_active {
+                "REMOTE + VIRTUAL DISPLAY"
+            } else {
+                "REMOTE DISPLAY (DRAG)"
+            })
+            .font(p.mono_metric())
+            .color(p.success().fg),
         )
+        .child(text(&topo.remote_name).font(p.title()).color(p.text()).wrap().w_full())
+        .child(
+            text(format!("{rw}x{rh} · seam {:?}", topo.seam_edge))
+                .font(p.mono_metric())
+                .color(p.muted()),
+        );
+
+    col()
+        .key("topology-view")
+        .w_full()
+        .grow(1.0)
+        .gap(METRICS.gap_md)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_md)
+                .fill(p.bg_panel())
+                .border(1.0, p.border())
+                .radius(METRICS.radius)
+                .padding(METRICS.pad_card)
+                .child(seam_controls)
+                .child(el().grow(1.0))
+                .child(vd_button),
+        )
+        .child(
+            el().key("topology-canvas")
+                .w_full()
+                .grow(1.0)
+                .fill(p.bg_subtle())
+                .border(1.0, p.border())
+                .radius(METRICS.radius)
+                .child(local_tile)
+                .child(remote_tile),
+        )
+}
+
+fn peers_view(state: &ViewerState, p: Paint) -> El {
+    let snap = &state.engine_snapshot;
+    let t = &state.telemetry;
+    let focus_remote = matches!(snap.focus, FocusOwner::Remote { .. });
+
+    let mut source_row = row().gap(METRICS.gap_xs).items_center();
+    for mode in [
+        HostSourceMode::Display,
+        HostSourceMode::Virtual,
+        HostSourceMode::Synthetic,
+    ] {
+        source_row = source_row.child(
+            Button::new(mode.label())
+                .variant(if state.host_source == mode {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .on_press(move |s: &mut ViewerState| {
+                    s.host_source = mode;
+                    if let Some(sess) = &s.session {
+                        sess.send(SessionCommand::SetHostSource(mode));
+                    }
+                })
+                .build(p.k)
+                .key(match mode {
+                    HostSourceMode::Display => "source-display",
+                    HostSourceMode::Virtual => "source-virtual",
+                    HostSourceMode::Synthetic => "source-synthetic",
+                }),
+        );
+    }
+
+    col()
+        .key("peers-view")
+        .w_full()
+        .grow(1.0)
+        .gap(METRICS.gap_md)
+        .child(
+            col()
+                .w_full()
+                .fill(p.bg_panel())
+                .border(1.0, p.border())
+                .radius(METRICS.radius)
+                .padding(METRICS.pad_card)
+                .gap(METRICS.gap_sm)
+                .child(
+                    text("Active Peer Link & Embedded `plugged-in-core` Engine")
+                        .font(p.title())
+                        .color(p.text()),
+                )
+                .child(
+                    text(format!(
+                        "Peer: {} | Transport: {} | RTT: {:.2}ms | ABR target: {} kbps (FEC group {})",
+                        t.peer_label,
+                        t.transport_label,
+                        t.rtt_ms,
+                        t.abr_target_kbps,
+                        t.fec_group_size
+                    ))
+                    .font(p.mono_metric())
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+                )
+                .child(
+                    text(format!(
+                        "KVM Engine: forwarded={} | injected={} | wakeup+send P50={}us P99={}us | input-over-video sent={}",
+                        snap.events_forwarded,
+                        snap.events_injected,
+                        snap.wakeup_send_p50_us,
+                        snap.wakeup_send_p99_us,
+                        state.input_events_sent
+                    ))
+                    .font(p.mono_metric())
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+                )
+                .child(
+                    row()
+                        .gap(METRICS.gap_sm)
+                        .child(
+                            Button::new(if focus_remote {
+                                "Return Focus to Local"
+                            } else {
+                                "Route Focus to Remote"
+                            })
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(move |s: &mut ViewerState| {
+                                let target = if matches!(
+                                    s.engine_snapshot.focus,
+                                    FocusOwner::Remote { .. }
+                                ) {
+                                    FocusOwner::Local
+                                } else {
+                                    FocusOwner::Remote {
+                                        edge_normalized: 0.5,
+                                    }
+                                };
+                                let mut next = (*s.engine_snapshot).clone();
+                                next.focus = target;
+                                s.engine_snapshot = std::sync::Arc::new(next);
+                                if let Some(sess) = &s.session {
+                                    sess.send(SessionCommand::RequestFocus(target));
+                                }
+                            })
+                            .build(p.k)
+                            .key("peers-toggle-focus"),
+                        )
+                        .child(
+                            Button::new(if state.input_forwarding {
+                                "Input Forwarding: ON"
+                            } else {
+                                "Input Forwarding: OFF"
+                            })
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(|s: &mut ViewerState| {
+                                let next = !s.input_forwarding;
+                                s.set_input_forwarding(next);
+                            })
+                            .build(p.k)
+                            .key("peers-toggle-input"),
+                        )
+                        .child(
+                            Button::new("Force Recovery IDR")
+                                .variant(ButtonVariant::Neutral)
+                                .on_press(|s: &mut ViewerState| {
+                                    s.telemetry.needs_keyframe = true;
+                                    if let Some(sess) = &s.session {
+                                        sess.send(SessionCommand::ForceKeyframe);
+                                    }
+                                })
+                                .build(p.k)
+                                .key("peers-force-idr"),
+                        ),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .fill(p.bg_panel())
+                .border(1.0, p.border())
+                .radius(METRICS.radius)
+                .padding(METRICS.pad_card)
+                .gap(METRICS.gap_sm)
+                .child(
+                    text("Host Capture Source (`--host <peer> --source ...`)")
+                        .font(p.title())
+                        .color(p.text()),
+                )
+                .child(source_row)
+                .child(
+                    text(if let Some(ref status) = state.host_status {
+                        status.clone()
+                    } else if let Some(ref target) = state.host_target {
+                        if state.host_streaming {
+                            format!(
+                                "Host streamer active -> {target} ({})",
+                                state.host_source.label()
+                            )
+                        } else {
+                            format!("Host streamer stopped ({target})")
+                        }
+                    } else {
+                        "Viewer-only mode. Launch with --host <peer-ip>:24940 --source display|virtual|synthetic to stream from this machine.".into()
+                    })
+                    .font(p.mono_metric())
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+                ),
+        )
+}
+
+fn permission_row(label: &str, detail: &str, ok: bool, p: Paint) -> El {
+    let colors = if ok { p.success() } else { p.warning() };
+    row()
+        .w_full()
+        .items_center()
+        .fill(p.bg_subtle())
+        .border(1.0, p.border())
+        .radius(METRICS.radius)
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_md)
+        .child(
+            col()
+                .grow(1.0)
+                .gap(2.0)
+                .child(text(label).font(p.title()).color(p.text()))
+                .child(text(detail).font(p.mono_metric()).color(p.muted())),
+        )
+        .child(badge(
+            if ok { "GRANTED / READY" } else { "ACTION NEEDED" },
+            colors.fg,
+            colors.bg,
+            p,
+        ))
+}
+
+fn onboarding_view(state: &ViewerState, p: Paint) -> El {
+    let ob = &state.onboarding;
+    col()
+        .key("onboarding-view")
+        .w_full()
+        .grow(1.0)
+        .gap(METRICS.gap_sm)
+        .child(
+            col()
+                .w_full()
+                .fill(p.bg_panel())
+                .border(1.0, p.border())
+                .radius(METRICS.radius)
+                .padding(METRICS.pad_card)
+                .gap(METRICS.gap_sm)
+                .child(
+                    text(format!("OS Permissions & Portal Onboarding · {}", ob.os_label))
+                        .font(p.title())
+                        .color(p.text()),
+                )
+                .child(
+                    text(&ob.status_note)
+                        .font(p.mono_metric())
+                        .color(p.muted())
+                        .wrap()
+                        .w_full(),
+                )
+                .child(
+                    row()
+                        .gap(METRICS.gap_sm)
+                        .child(
+                            Button::new("Request Screen Recording")
+                                .variant(ButtonVariant::Contrast)
+                                .on_press(|s: &mut ViewerState| {
+                                    if let Some(sess) = &s.session {
+                                        sess.send(SessionCommand::RequestScreenCapturePrompt);
+                                    } else {
+                                        s.onboarding.screen_recording_granted = true;
+                                    }
+                                })
+                                .build(p.k)
+                                .key("onboarding-request-screen"),
+                        )
+                        .child(
+                            Button::new("Refresh Status")
+                                .variant(ButtonVariant::Neutral)
+                                .on_press(|s: &mut ViewerState| {
+                                    if let Some(sess) = &s.session {
+                                        sess.send(SessionCommand::RefreshPermissions);
+                                    } else {
+                                        s.onboarding = OnboardingState::probe_live();
+                                    }
+                                })
+                                .build(p.k)
+                                .key("onboarding-refresh"),
+                        ),
+                ),
+        )
+        .child(permission_row(
+            "Accessibility / Input Injection",
+            &format!(
+                "macOS CGEventTap & AXIsProcessTrusted / Linux RemoteDesktop EIS portal token ({})",
+                if ob.linux_remote_desktop_token { "persisted" } else { "not stored" }
+            ),
+            ob.accessibility_granted,
+            p,
+        ))
+        .child(permission_row(
+            "Screen Capture (Monitor)",
+            &format!(
+                "macOS ScreenCaptureKit TCC / Linux ScreenCast Monitor token ({})",
+                if ob.linux_screencast_token { "persisted" } else { "not stored" }
+            ),
+            ob.screen_recording_granted,
+            p,
+        ))
+        .child(permission_row(
+            "Virtual Display (Sidecar)",
+            &format!(
+                "macOS CGVirtualDisplay / Linux xdg-desktop-portal `SourceType::VIRTUAL` (supported={})",
+                state.topology.virtual_display_supported
+            ),
+            ob.linux_virtual_token || cfg!(target_os = "macos"),
+            p,
+        ))
 }
 
 pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
     let p = Paint::new(is_dark(state, cx));
+    let mut overlays = Vec::new();
 
-    let mut root = col()
+    let body = match state.tab {
+        ShellTab::Viewer => viewer_view(state, p, &mut overlays),
+        ShellTab::Topology => topology_view(state, p),
+        ShellTab::Peers => peers_view(state, p),
+        ShellTab::Onboarding => onboarding_view(state, p),
+    };
+
+    let root = col()
         .key("plugged-in-viewer-root")
         .w_full()
         .h_full()
         .fill(p.bg_shell())
         .padding(METRICS.pad_outer)
         .gap(METRICS.gap_sm)
-        .on_key_preview(handle_shortcut);
+        .on_key_preview(handle_shortcut)
+        .child(top_bar(state, p))
+        .child(body);
 
-    if state.show_hud {
-        root = root.child(hud_bar(state, p));
-    }
-    root = root.child(viewport(state, p));
-
-    rune_kit::root(root, Vec::new())
+    rune_kit::root(root, overlays)
 }
 
 #[cfg(test)]
@@ -169,25 +835,64 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
 
+    type SceneCase = (&'static str, fn() -> ViewerState, &'static str);
+
     #[test]
     fn viewer_scenes_render_cleanly_in_rune_runtime() {
+        let scenes: [SceneCase; 7] = [
+            ("viewer-live", ViewerState::scene_viewer_live, "native-video-surface"),
+            ("viewer-idle", ViewerState::scene_viewer_idle, "hud-bar"),
+            ("viewer-degraded", ViewerState::scene_viewer_degraded, "hud-bar"),
+            ("topology", ViewerState::scene_topology, "topology-canvas"),
+            ("peers", ViewerState::scene_peers, "peers-view"),
+            ("onboarding", ViewerState::scene_onboarding, "onboarding-view"),
+            ("connect", ViewerState::scene_connect, "viewer-waiting"),
+        ];
+
+        for (name, build, expected_key) in scenes {
+            for dark in [true, false] {
+                let mut rt = Runtime::new(build(), view, (1280.0, 780.0), Env::new(dark, 2.0));
+                let _ = rt.frame(0.0);
+                assert!(
+                    rt.find("shell-top-bar").is_some(),
+                    "scene {name} (dark={dark}): missing shell-top-bar"
+                );
+                assert!(
+                    rt.find(expected_key).is_some(),
+                    "scene {name} (dark={dark}): missing {expected_key}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn viewer_hud_toggle_and_topology_seam_controls_work() {
         let mut rt = Runtime::new(
             ViewerState::scene_viewer_live(),
             view,
             (1280.0, 780.0),
-            Env::default(),
+            Env::new(true, 2.0),
         );
         let _ = rt.frame(0.0);
         assert!(rt.find("hud-bar").is_some());
-        assert!(rt.find("native-video-surface").is_some());
+        assert!(rt.find("hardware-cursor-overlay").is_some());
 
-        let mut rt_wait = Runtime::new(
-            ViewerState::scene_connect(),
-            view,
-            (1280.0, 780.0),
-            Env::default(),
-        );
-        let _ = rt_wait.frame(0.0);
-        assert!(rt_wait.find("viewer-waiting").is_some());
+        // Switch to Topology tab and toggle seam edge + virtual display.
+        let click = |rt: &mut Runtime<ViewerState>, key: &str| {
+            let (x, y) = rt.find(key).expect("expected element key");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            let _ = rt.frame(0.0);
+        };
+
+        click(&mut rt, "tab-topology");
+        assert_eq!(rt.state.tab, ShellTab::Topology);
+
+        click(&mut rt, "seam-left");
+        assert_eq!(rt.state.topology.seam_edge, Edge::Left);
+
+        let before = rt.state.topology.virtual_display_active;
+        click(&mut rt, "toggle-virtual-display");
+        assert_ne!(rt.state.topology.virtual_display_active, before);
     }
 }
