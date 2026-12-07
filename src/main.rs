@@ -1,10 +1,14 @@
 //! Plugged-In Desktop — native Rune GPU video viewer, multi-monitor topology canvas,
 //! pure `seat.sock` client for single-owner `plugged-in-agent`, and live display streamer.
 //!
-//! Run live receiver window:
-//!   `cargo run --release -- --listen 0.0.0.0:24940`
+//! Production seat mode (default, no flags): binds NO network listener. Screens arrive only as
+//! `plugged-in-agent` (`seat.sock`) authorized `ViewerSessionGrant` dual-channel pinned sessions
+//! (Seat Wire Protocol v2, ADR-004):
+//!   `cargo run --release`
 //!
-//! Run live host+viewer (bidirectional or loopback synthetic):
+//! Explicit opt-in CLI harness (legacy direct session; media leg on an ephemeral port or
+//! `--media-listen`, never `port + 1`):
+//!   `cargo run --release -- --listen 0.0.0.0:24940`
 //!   `cargo run --release -- --listen 0.0.0.0:24940 --host 192.168.0.65:24940 --source display`
 //!
 //! Run automated agentic harness benchmark:
@@ -60,14 +64,20 @@ impl DriveWorkload {
 
 #[derive(Debug)]
 struct CliConfig {
-    session: SessionConfig,
+    /// Explicit CLI harness session; `None` (production seat mode) binds no UDP sockets.
+    session: Option<SessionConfig>,
     flight_out: Option<PathBuf>,
     bench_duration: Option<Duration>,
     drive_input: Option<DriveWorkload>,
 }
 
+/// Harness default listen address, used only when another harness flag opts in without `--listen`.
+const HARNESS_DEFAULT_LISTEN: SocketAddr =
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 24940);
+
 const USAGE: &str = "Usage: plugged-in-desktop \
-[--listen <ip:port>] [--host <ip:port>] [--source display|virtual|synthetic] \
+[--listen <ip:port> [--media-listen <ip:port>]] [--host <ip:port> [--host-media <ip:port>]] \
+[--source display|virtual|synthetic] \
 [--trace-out <path.jsonl>] [--flight-out <path.jsonl>] \
 [--bench-duration <secs>] [--drive-input rapid_mouse_sweep|burst_scroll_and_type] \
 [--noop-injector]";
@@ -88,9 +98,22 @@ fn next_flag_value<'a>(args: &'a [String], i: usize, flag: &str) -> Result<&'a s
         .ok_or_else(|| format!("{flag} requires a value"))
 }
 
+fn parse_addr_flag(args: &[String], i: usize, flag: &str) -> Result<SocketAddr, String> {
+    let raw = next_flag_value(args, i, flag)?;
+    let addr = raw
+        .parse::<SocketAddr>()
+        .map_err(|e| format!("invalid {flag} address {raw:?}: {e}"))?;
+    if addr.port() == 0 {
+        return Err(format!("{flag} port must be non-zero"));
+    }
+    Ok(addr)
+}
+
 fn parse_cli_from(args: &[String]) -> Result<CliConfig, String> {
-    let mut listen_addr = SocketAddr::from(([0, 0, 0, 0], 24940));
-    let mut host_target = None;
+    let mut listen_addr: Option<SocketAddr> = None;
+    let mut media_listen: Option<SocketAddr> = None;
+    let mut host_target: Option<SocketAddr> = None;
+    let mut host_media: Option<SocketAddr> = None;
     let mut host_source = HostSourceMode::Display;
     let mut trace_out: Option<PathBuf> = None;
     let mut flight_out: Option<PathBuf> = None;
@@ -102,29 +125,19 @@ fn parse_cli_from(args: &[String]) -> Result<CliConfig, String> {
     while i < args.len() {
         match args[i].as_str() {
             "--listen" => {
-                let addr_str = next_flag_value(args, i, "--listen")?;
-                match addr_str.parse::<SocketAddr>() {
-                    Ok(addr) if addr.port() < u16::MAX => listen_addr = addr,
-                    Ok(_) => {
-                        return Err("--listen port must be < 65535 (media uses port + 1)".into());
-                    }
-                    Err(e) => {
-                        return Err(format!("invalid --listen address {addr_str:?}: {e}"));
-                    }
-                }
+                listen_addr = Some(parse_addr_flag(args, i, "--listen")?);
+                i += 2;
+            }
+            "--media-listen" => {
+                media_listen = Some(parse_addr_flag(args, i, "--media-listen")?);
                 i += 2;
             }
             "--host" => {
-                let addr_str = next_flag_value(args, i, "--host")?;
-                match addr_str.parse::<SocketAddr>() {
-                    Ok(addr) if addr.port() < u16::MAX => host_target = Some(addr),
-                    Ok(_) => {
-                        return Err("--host port must be < 65535 (media uses port + 1)".into());
-                    }
-                    Err(e) => {
-                        return Err(format!("invalid --host address {addr_str:?}: {e}"));
-                    }
-                }
+                host_target = Some(parse_addr_flag(args, i, "--host")?);
+                i += 2;
+            }
+            "--host-media" => {
+                host_media = Some(parse_addr_flag(args, i, "--host-media")?);
                 i += 2;
             }
             "--source" => {
@@ -177,16 +190,38 @@ fn parse_cli_from(args: &[String]) -> Result<CliConfig, String> {
         }
     }
 
-    let mut cfg = SessionConfig::new(listen_addr);
-    cfg.initial_host_target = host_target;
-    cfg.initial_host_source = host_source;
-    cfg.use_noop_injector = use_noop_injector;
-    if let Some(path) = trace_out {
-        cfg = cfg.with_trace_out(path);
+    if media_listen.is_some() && listen_addr.is_none() {
+        return Err("--media-listen requires --listen".into());
+    }
+    if host_media.is_some() && host_target.is_none() {
+        return Err("--host-media requires --host".into());
     }
 
+    // Only explicit harness flags open direct listeners; production seat mode binds none.
+    let harness_requested = listen_addr.is_some()
+        || host_target.is_some()
+        || bench_duration.is_some()
+        || drive_input.is_some()
+        || trace_out.is_some();
+    let session = harness_requested.then(|| {
+        let mut cfg = SessionConfig::new(listen_addr.unwrap_or(HARNESS_DEFAULT_LISTEN));
+        cfg.initial_host_target = host_target;
+        cfg.initial_host_source = host_source;
+        cfg.use_noop_injector = use_noop_injector;
+        if let Some(bind) = media_listen {
+            cfg = cfg.with_media_listen_addr(bind);
+        }
+        if let Some(target) = host_media {
+            cfg = cfg.with_initial_host_media_target(target);
+        }
+        if let Some(path) = trace_out {
+            cfg = cfg.with_trace_out(path);
+        }
+        cfg
+    });
+
     Ok(CliConfig {
-        session: cfg,
+        session,
         flight_out,
         bench_duration,
         drive_input,
@@ -394,9 +429,16 @@ fn main() {
     let app = App::new(spec);
     let handle = app.handle();
     let surface = NativeSurface::new();
-    let listen_label = cli.session.listen_addr.to_string();
-    let host_label = cli.session.initial_host_target.map(|a| a.to_string());
-    let host_source = cli.session.initial_host_source;
+    let listen_label = cli.session.as_ref().map(|c| c.listen_addr.to_string());
+    let host_label = cli
+        .session
+        .as_ref()
+        .and_then(|c| c.initial_host_target)
+        .map(|a| a.to_string());
+    let host_source = cli
+        .session
+        .as_ref()
+        .map_or(HostSourceMode::Display, |c| c.initial_host_source);
     let flight_out = cli.flight_out.clone();
     let session = receiver::spawn_session(cli.session, surface.clone(), handle.clone());
 
@@ -450,17 +492,26 @@ mod tests {
         ]))
         .expect("parse full agentic CLI");
 
-        assert_eq!(cli.session.listen_addr, "127.0.0.1:25000".parse().expect("addr"));
+        let session = cli
+            .session
+            .as_ref()
+            .expect("harness flags opt into a session");
         assert_eq!(
-            cli.session.initial_host_target,
+            session.listen_addr,
+            "127.0.0.1:25000".parse().expect("addr")
+        );
+        assert_eq!(
+            session.initial_host_target,
             Some("127.0.0.1:25010".parse().expect("addr"))
         );
-        assert_eq!(cli.session.initial_host_source, HostSourceMode::Synthetic);
+        assert_eq!(session.initial_host_source, HostSourceMode::Synthetic);
         assert_eq!(
-            cli.session.trace_out_path.as_deref(),
+            session.trace_out_path.as_deref(),
             Some(std::path::Path::new("/tmp/viewer.trace.jsonl"))
         );
-        assert!(cli.session.use_noop_injector);
+        assert!(session.use_noop_injector);
+        assert_eq!(session.media_listen_addr, None);
+        assert_eq!(session.initial_host_media_target, None);
         assert_eq!(
             cli.flight_out.as_deref(),
             Some(std::path::Path::new("/tmp/viewer.flight.jsonl"))
@@ -476,6 +527,61 @@ mod tests {
         assert!(parse_cli_from(&s(&["--bench-duration", "-5"])).is_err());
         assert!(parse_cli_from(&s(&["--trace-out"])).is_err());
         assert!(parse_cli_from(&s(&["--flight-out"])).is_err());
-        assert!(parse_cli_from(&s(&["--listen", "127.0.0.1:65535"])).is_err());
+        assert!(parse_cli_from(&s(&["--listen", "127.0.0.1:0"])).is_err());
+        assert!(parse_cli_from(&s(&["--host", "127.0.0.1:0"])).is_err());
+        assert!(parse_cli_from(&s(&["--listen", "not-an-addr"])).is_err());
+        assert!(parse_cli_from(&s(&["--media-listen", "127.0.0.1:25001"])).is_err());
+        assert!(parse_cli_from(&s(&["--host-media", "127.0.0.1:25011"])).is_err());
+    }
+
+    #[test]
+    fn default_cli_is_production_seat_mode_without_listeners() {
+        let cli = parse_cli_from(&[]).expect("empty CLI parses");
+        assert!(
+            cli.session.is_none(),
+            "no default :24940/:24941 listener may be configured"
+        );
+        // Flags that do not open sockets keep production seat mode.
+        let cli = parse_cli_from(&s(&["--source", "synthetic", "--noop-injector"]))
+            .expect("non-socket flags parse");
+        assert!(cli.session.is_none());
+        let cli = parse_cli_from(&s(&["--flight-out", "/tmp/f.jsonl"])).expect("flight-out");
+        assert!(cli.session.is_none());
+    }
+
+    #[test]
+    fn parse_cli_accepts_top_port_and_explicit_media_legs() {
+        // No `port + 1` media rule: 65535 is a valid control port.
+        let cli = parse_cli_from(&s(&[
+            "--listen",
+            "127.0.0.1:65535",
+            "--media-listen",
+            "127.0.0.1:25001",
+            "--host",
+            "127.0.0.1:65535",
+            "--host-media",
+            "127.0.0.1:25011",
+        ]))
+        .expect("explicit media legs");
+        let session = cli.session.expect("harness session");
+        assert_eq!(
+            session.listen_addr,
+            "127.0.0.1:65535".parse().expect("addr")
+        );
+        assert_eq!(
+            session.media_listen_addr,
+            Some("127.0.0.1:25001".parse().expect("addr"))
+        );
+        assert_eq!(
+            session.initial_host_media_target,
+            Some("127.0.0.1:25011".parse().expect("addr"))
+        );
+    }
+
+    #[test]
+    fn bench_flags_opt_into_harness_on_default_listen() {
+        let cli = parse_cli_from(&s(&["--bench-duration", "1"])).expect("bench");
+        let session = cli.session.expect("bench needs the harness session");
+        assert_eq!(session.listen_addr, HARNESS_DEFAULT_LISTEN);
     }
 }

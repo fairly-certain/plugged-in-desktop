@@ -8,22 +8,27 @@
 //! - Deterministic `--snap` headless scenes for every major view.
 
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_protocol::{
     ActiveSeatSession, DisplayRect, DisplayTopology, Edge, FormFactor, InputEvent, PermissionEntry,
-    PermissionKind, PermissionReport, PermissionStatus, SEAT_PROTOCOL_VERSION, SeatDescriptor,
-    SeatReadiness, SeatRole,
+    PermissionKind, PermissionReport, PermissionStatus, SEAT_PROTOCOL_VERSION, ScreenDialDirection,
+    ScreenPermission, ScreenShareAnswer, SeatDescriptor, SeatReadiness, SeatRole,
+    ViewerSessionGrant,
 };
 use plugged_in_seat_client::{UnixSeatClient, default_seat_socket_path};
 pub(crate) use plugged_in_session::HostSourceMode;
-use plugged_in_session::{CursorUpdate, ScreenShareHandle};
+use plugged_in_session::{
+    CursorUpdate, PinnedViewerHandle, PinnedViewerTransport, ScreenShareHandle, ScreenShareHost,
+};
 use rune::{AppHandle, ColorScheme, NativeSurface, TextEdit};
+
+use crate::receiver::{PreparedSeatScreenViewer, RuneScreenShareHost};
 
 /// Top-level workspace tab in `plugged-in-desktop`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +205,9 @@ impl CursorOverlayState {
     }
 }
 
+/// Idle peer label in production seat mode (no direct listener is bound).
+pub(crate) const SEAT_MODE_PEER_LABEL: &str = "awaiting authorized seat viewer (seat.sock)";
+
 #[derive(Debug, Clone)]
 pub(crate) struct StreamTelemetry {
     pub(crate) peer_label: String,
@@ -226,7 +234,7 @@ pub(crate) struct StreamTelemetry {
 impl Default for StreamTelemetry {
     fn default() -> Self {
         Self {
-            peer_label: "listening on 0.0.0.0:24940".into(),
+            peer_label: SEAT_MODE_PEER_LABEL.into(),
             transport_label: "QUIC Split Control+Media (WMM VI/VO)".into(),
             transport_badge: TransportBadge::DirectLan,
             codec_label: "HEVC HW".into(),
@@ -376,7 +384,7 @@ pub(crate) fn fixture_seat_descriptor(
 }
 
 /// Commands dispatched from Rune UI callbacks to the session + `seat.sock` adapter.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) enum SessionCommand {
     ForwardInput(InputEvent),
     /// Ungated redundant `ReleaseAll` burst (used on `FocusLost`, forwarding-off, disconnect, quit).
@@ -400,7 +408,17 @@ pub(crate) enum SessionCommand {
         path: PathBuf,
         reason: String,
     },
-    /// Gracefully release all held inputs and shut down the background session runtime.
+    /// Present an authorized `ViewerSessionGrant` dual-channel (`VO` + `VI`) pinned viewer on
+    /// caller-bound endpoints (replacing any previous pinned viewer).
+    #[allow(
+        dead_code,
+        reason = "sent by the seat viewer start flow (no UI trigger yet)"
+    )]
+    AttachViewerGrant {
+        grant: Box<ViewerSessionGrant>,
+        transport: Box<PinnedViewerTransport>,
+    },
+    /// Release held inputs, shut down the pinned viewer and the optional harness session.
     Shutdown,
     RequestPermission(PermissionKind),
     RevealAgentInFinder,
@@ -420,30 +438,45 @@ impl Drop for SeatPollGuard {
 /// Cloneable UI-to-session + `seat.sock` command handle (`Debug + Clone`).
 #[derive(Clone)]
 pub(crate) struct SessionHandle {
-    session: Arc<ScreenShareHandle>,
-    seat_client: Option<UnixSeatClient>,
-    app: AppHandle<ViewerState>,
+    /// Shared zero-copy presentation sink (`RuneVideoBridge` -> `NativeSurface`).
+    pub(crate) host: Arc<RuneScreenShareHost>,
+    /// Explicit opt-in CLI harness (`--listen` / `--host` / bench flags); `None` in production
+    /// seat mode, which binds no unauthenticated UDP listener.
+    pub(crate) harness_session: Option<Arc<ScreenShareHandle>>,
+    /// Active agent-authorized dual-channel (`VO` + `VI`) pinned viewer.
+    pub(crate) pinned_viewer: Arc<Mutex<Option<PinnedViewerHandle>>>,
+    pub(crate) seat_client: Option<UnixSeatClient>,
+    pub(crate) app: AppHandle<ViewerState>,
     _poll_guard: Arc<SeatPollGuard>,
 }
 
 impl fmt::Debug for SessionHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SessionHandle")
+            .field("has_harness_session", &self.harness_session.is_some())
+            .field("has_pinned_viewer", &self.active_pinned_viewer().is_some())
             .field("has_seat_client", &self.seat_client.is_some())
             .finish_non_exhaustive()
     }
 }
 
+fn lock_or_recover<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 impl SessionHandle {
     #[must_use]
     pub(crate) fn new(
-        session: Arc<ScreenShareHandle>,
+        host: Arc<RuneScreenShareHost>,
+        harness_session: Option<Arc<ScreenShareHandle>>,
         seat_client: Option<UnixSeatClient>,
         app: AppHandle<ViewerState>,
         poll_shutdown: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            session,
+            host,
+            harness_session,
+            pinned_viewer: Arc::new(Mutex::new(None)),
             seat_client,
             app,
             _poll_guard: Arc::new(SeatPollGuard {
@@ -453,7 +486,162 @@ impl SessionHandle {
     }
 
     pub(crate) fn send(&self, cmd: SessionCommand) {
-        crate::receiver::dispatch_command(&self.session, self.seat_client.as_ref(), &self.app, cmd);
+        crate::receiver::dispatch_command(self, cmd);
+    }
+
+    /// `true` when the explicit CLI harness session is running.
+    #[must_use]
+    pub(crate) fn has_harness_session(&self) -> bool {
+        self.harness_session.is_some()
+    }
+
+    /// Clone of the active pinned viewer handle, if any.
+    #[must_use]
+    pub(crate) fn active_pinned_viewer(&self) -> Option<PinnedViewerHandle> {
+        lock_or_recover(&self.pinned_viewer).clone()
+    }
+
+    /// Bind viewer `VO` + `VI` endpoints and send `PrepareScreenViewer` over `seat.sock`.
+    #[allow(
+        dead_code,
+        reason = "seat viewer start flow entry point (no UI trigger yet)"
+    )]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "mirrors the PrepareScreenViewer wire fields one-to-one"
+    )]
+    pub(crate) fn prepare_seat_screen_viewer(
+        &self,
+        session_id: String,
+        peer_label: String,
+        source_mode: String,
+        allow_input: bool,
+        direction: ScreenDialDirection,
+        bind_ip: IpAddr,
+        loopback_only: bool,
+    ) -> Result<PreparedSeatScreenViewer, String> {
+        let client = self
+            .seat_client
+            .as_ref()
+            .ok_or_else(|| "seat.sock path unavailable on this platform".to_owned())?;
+        crate::receiver::prepare_seat_screen_viewer(
+            client,
+            session_id,
+            peer_label,
+            source_mode,
+            allow_input,
+            direction,
+            bind_ip,
+            loopback_only,
+        )
+    }
+
+    /// `CommitScreenViewer` with the host's answer and present the granted pinned viewer.
+    #[allow(
+        dead_code,
+        reason = "seat viewer start flow entry point (no UI trigger yet)"
+    )]
+    pub(crate) fn commit_seat_screen_viewer(
+        &self,
+        prepared: PreparedSeatScreenViewer,
+        answer: ScreenShareAnswer,
+    ) -> Result<ViewerSessionGrant, String> {
+        let client = self
+            .seat_client
+            .as_ref()
+            .ok_or_else(|| "seat.sock path unavailable on this platform".to_owned())?;
+        self.retire_pinned_viewer();
+        let (grant, handle) = crate::receiver::commit_and_attach_seat_screen_viewer(
+            client,
+            prepared,
+            answer,
+            Arc::clone(&self.host) as Arc<dyn ScreenShareHost>,
+        )?;
+        self.install_pinned_viewer(&grant, handle);
+        Ok(grant)
+    }
+
+    /// Present an agent- or `swd`-issued [`ViewerSessionGrant`] on caller-bound endpoints,
+    /// replacing (and shutting down) any previous pinned viewer.
+    ///
+    /// `transport` must have been bound inside a runtime that outlives this session.
+    pub(crate) fn attach_pinned_viewer(
+        &self,
+        grant: ViewerSessionGrant,
+        transport: PinnedViewerTransport,
+    ) -> Result<(), String> {
+        self.retire_pinned_viewer();
+        let handle = crate::receiver::spawn_seat_pinned_viewer(
+            &grant,
+            transport,
+            Arc::clone(&self.host) as Arc<dyn ScreenShareHost>,
+        )?;
+        self.install_pinned_viewer(&grant, handle);
+        Ok(())
+    }
+
+    fn install_pinned_viewer(&self, grant: &ViewerSessionGrant, handle: PinnedViewerHandle) {
+        let previous = lock_or_recover(&self.pinned_viewer).replace(handle);
+        if let Some(prev) = previous {
+            self.retire_handle(prev);
+        }
+        let interactive = grant.permissions == ScreenPermission::Interactive;
+        let summary = SeatViewerSummary {
+            session_id: grant.session_id.clone(),
+            host_label: grant.host_label.clone(),
+            interactive,
+        };
+        self.app.update(move |st, _tx| {
+            st.status = ConnectionStatus::Waiting;
+            st.video_peer_connected = false;
+            st.cursor.clear_on_disconnect();
+            st.input_forwarding = interactive;
+            st.telemetry.peer_label = format!(
+                "connecting to {} (authorized seat viewer)",
+                summary.host_label
+            );
+            st.notice = Some(if interactive {
+                format!(
+                    "Authorized interactive screen session with {} (VO + VI pinned).",
+                    summary.host_label
+                )
+            } else {
+                format!(
+                    "Authorized view-only screen session with {}: the host disabled remote input.",
+                    summary.host_label
+                )
+            });
+            st.seat_viewer = Some(summary);
+        });
+    }
+
+    /// Shut down the active pinned viewer (releasing held keys) and join it off the UI thread.
+    pub(crate) fn retire_pinned_viewer(&self) {
+        let previous = lock_or_recover(&self.pinned_viewer).take();
+        if let Some(prev) = previous {
+            self.retire_handle(prev);
+            self.app.update(|st, _tx| {
+                st.seat_viewer = None;
+            });
+        }
+    }
+
+    fn retire_handle(&self, handle: PinnedViewerHandle) {
+        handle.shutdown();
+        let _ = std::thread::Builder::new()
+            .name("plugged-in-viewer-retire".into())
+            .spawn(move || {
+                drop(handle);
+            });
+    }
+
+    /// Shut down the active pinned viewer and join it on the calling thread (app quit).
+    pub(crate) fn shutdown_pinned_viewer_blocking(&self) {
+        let previous = lock_or_recover(&self.pinned_viewer).take();
+        if let Some(prev) = previous {
+            prev.shutdown();
+            drop(prev);
+        }
     }
 
     pub(crate) fn dump_flight_recorder(&self, path: PathBuf, reason: impl Into<String>) {
@@ -466,6 +654,14 @@ impl SessionHandle {
     pub(crate) fn shutdown(&self) {
         self.send(SessionCommand::Shutdown);
     }
+}
+
+/// Active agent-authorized seat viewer, as shown in the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeatViewerSummary {
+    pub(crate) session_id: String,
+    pub(crate) host_label: String,
+    pub(crate) interactive: bool,
 }
 
 #[derive(Debug)]
@@ -494,7 +690,10 @@ pub(crate) struct ViewerState {
     pub(crate) topology: TopologyState,
     pub(crate) permissions: PermissionReport,
     pub(crate) appearance: ColorScheme,
-    pub(crate) listen_addr: String,
+    /// Explicit CLI harness listen address; `None` in production seat mode (no direct listener).
+    pub(crate) listen_addr: Option<String>,
+    /// Active agent-authorized seat viewer session, if any.
+    pub(crate) seat_viewer: Option<SeatViewerSummary>,
     pub(crate) flight_out_path: Option<PathBuf>,
     pub(crate) notice: Option<String>,
     pub(crate) session: Option<SessionHandle>,
@@ -537,7 +736,8 @@ impl Default for ViewerState {
             topology: TopologyState::default(),
             permissions,
             appearance: ColorScheme::Dark,
-            listen_addr: "0.0.0.0:24940".into(),
+            listen_addr: None,
+            seat_viewer: None,
             flight_out_path: None,
             notice: None,
             session: None,
@@ -549,7 +749,7 @@ impl ViewerState {
     #[must_use]
     pub(crate) fn live(
         surface: NativeSurface,
-        listen_addr: String,
+        listen_addr: Option<String>,
         host_target: Option<String>,
         host_source: HostSourceMode,
         flight_out_path: Option<PathBuf>,
@@ -572,7 +772,10 @@ impl ViewerState {
             session: Some(session),
             ..Self::default()
         };
-        s.telemetry.peer_label = format!("listening on {listen_addr}");
+        s.telemetry.peer_label = listen_addr.map_or_else(
+            || SEAT_MODE_PEER_LABEL.to_owned(),
+            |addr| format!("listening on {addr}"),
+        );
         s
     }
 
@@ -588,11 +791,24 @@ impl ViewerState {
         self.active_seat_session().is_some_and(|s| s.focus_remote)
     }
 
-    /// Validate `peer_addr_input` (`<ip:port>` with port `< 65535`) and start live outgoing sharing.
+    /// Validate `peer_addr_input` (`<ip:port>`, non-zero port) and start live outgoing sharing
+    /// through the explicit CLI harness session.
     pub(crate) fn start_sharing_from_input(&mut self) {
         let raw = self.peer_addr_input.text.trim().to_owned();
         match raw.parse::<SocketAddr>() {
-            Ok(addr) if addr.port() < u16::MAX => {
+            Ok(addr) if addr.port() != 0 => {
+                if self
+                    .session
+                    .as_ref()
+                    .is_some_and(|sess| !sess.has_harness_session())
+                {
+                    self.host_streaming = false;
+                    self.notice = Some(
+                        "Direct host sharing needs the explicit CLI harness (--listen / --host). Production seat mode shares screens only through plugged-in-agent."
+                            .into(),
+                    );
+                    return;
+                }
                 let local_perms = plugged_in_platform::probe_permissions();
                 if cfg!(target_os = "macos")
                     && self.session.is_some()
@@ -626,7 +842,7 @@ impl ViewerState {
                 }
             }
             Ok(_) => {
-                self.notice = Some("Port must be < 65535 (media uses port + 1)".into());
+                self.notice = Some("Peer port must be non-zero".into());
             }
             Err(_) => {
                 self.notice = Some(format!(
@@ -884,7 +1100,7 @@ impl ViewerState {
             input_forwarding: true,
             input_events_sent: 1_240,
             appearance: ColorScheme::Dark,
-            listen_addr: "0.0.0.0:24940".into(),
+            listen_addr: None,
             ..Self::default()
         }
     }

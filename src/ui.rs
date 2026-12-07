@@ -275,6 +275,27 @@ fn handle_viewer_physical_input(
     }
 }
 
+/// Waiting-state explanation: authorized seat custody in production, or the explicit harness
+/// listener when `--listen` / `--host` opted into one.
+fn waiting_detail(state: &ViewerState) -> String {
+    if let Some(viewer) = &state.seat_viewer {
+        let scope = if viewer.interactive {
+            "interactive"
+        } else {
+            "view-only"
+        };
+        return format!(
+            "Connecting authorized {scope} screen session {} with {} over pinned QUIC (VO control + VI media).",
+            viewer.session_id, viewer.host_label
+        );
+    }
+    match &state.listen_addr {
+        Some(addr) => format!(
+            "CLI harness listening for incoming screen + control on {addr}. Or share THIS machine's screen to another computer running the harness below:"
+        ),
+        None => "Waiting for a screen session authorized by plugged-in-agent (seat.sock). No direct network listener is open.".to_owned(),
+    }
+}
 fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
     if state.show_hud && state.status != ConnectionStatus::Waiting {
         overlays.push(floating_hud_overlay(state, p));
@@ -296,10 +317,7 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
                     .color(p.text()),
             )
             .child(
-                text(format!(
-                    "Listening for incoming screen + control on {} (Media +1). Or share THIS machine's screen to another computer running Plugged-In below:",
-                    state.listen_addr
-                ))
+                text(waiting_detail(state))
                 .font(p.mono_metric())
                 .color(p.muted())
                 .wrap()
@@ -608,7 +626,7 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
             format!("Host sharing stopped ({target})")
         }
     } else {
-        "Enter the other computer's LAN or Tailscale IP:24940 and click Start Sharing (works Mac <-> Linux in either direction).".into()
+        "Direct sharing is a CLI harness feature: enter the peer's --listen <ip:port> and click Start Sharing (works Mac <-> Linux in either direction).".into()
     };
 
     let mut card = col()

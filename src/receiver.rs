@@ -4,19 +4,30 @@
 //! `Plugged-In.app` is a pure `seat.sock` client for Mouse & Keyboard Sharing (KVM): it NEVER
 //! spawns an in-process `KvmController`, `CGEventTap`, or `/dev/uinput` device that could collide
 //! with the single-owner `plugged-in-agent`.
+//!
+//! Screen viewing follows Seat Wire Protocol v2 (ADR-004): in production seat mode the app binds
+//! NO unauthenticated UDP listeners. It binds two process-local viewer QUIC endpoints (`VO`
+//! control + `VI` media) only for an agent-authorized session, and presents the resulting
+//! `ViewerSessionGrant` dual-channel pinned viewer into the shared [`RuneScreenShareHost`].
+//! The legacy `plugged-in-session` listener runs only behind explicit CLI harness flags.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use plugged_in_desktop_surface::{RuneVideoBridge, install_frame_presented_observer};
 use plugged_in_media::VideoFrame;
-use plugged_in_protocol::{PermissionKind, PermissionStatus, SeatDescriptor};
-use plugged_in_seat_client::{SeatClient, UnixSeatClient};
+use plugged_in_protocol::{
+    CandidateAddr, CandidateKind, PermissionKind, PermissionStatus, PinScheme,
+    SEAT_KVM_MIN_PROTOCOL_VERSION, SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission,
+    ScreenShareAnswer, ScreenShareOffer, SeatDescriptor, ViewerSessionGrant,
+};
+use plugged_in_seat_client::{PrepareScreenViewerParams, SeatClient, UnixSeatClient};
 use plugged_in_session::{
-    CursorUpdate, FramePresentation, HostSourceMode, ScreenShareHandle, ScreenShareHost,
-    SessionConfig, SessionLinkStatus, SessionStats, SessionTransportKind,
+    CursorUpdate, FramePresentation, HostSourceMode, PinnedViewerConfig, PinnedViewerHandle,
+    PinnedViewerTransport, ScreenShareHandle, ScreenShareHost, SessionConfig, SessionLinkStatus,
+    SessionStats, SessionTransportKind, spawn_pinned_viewer,
 };
 use rune::{AppHandle, NativeSurface};
 
@@ -28,7 +39,9 @@ const SEAT_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(750);
 const SEAT_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(2000);
 const SEAT_IO_TIMEOUT: Duration = Duration::from_secs(4);
 
-struct RuneScreenShareHost {
+/// Shared zero-copy presentation sink (`RuneVideoBridge` -> Rune `NativeSurface`) used by the
+/// authorized seat pinned viewer and, when explicitly enabled, the CLI harness session.
+pub(crate) struct RuneScreenShareHost {
     surface: NativeSurface,
     bridge: Mutex<RuneVideoBridge>,
     handle: AppHandle<ViewerState>,
@@ -90,7 +103,11 @@ impl ScreenShareHost for RuneScreenShareHost {
             st.telemetry.fps = 0.0;
             st.telemetry.bitrate_mbps = 0.0;
             st.telemetry.rtt_ms = 0.0;
-            st.telemetry.peer_label = format!("listening on {listen_addr}");
+            st.telemetry.peer_label = if st.listen_addr.is_some() {
+                format!("listening on {listen_addr}")
+            } else {
+                format!("seat viewer idle ({listen_addr})")
+            };
         });
     }
 
@@ -205,13 +222,18 @@ impl ScreenShareHost for RuneScreenShareHost {
     }
 }
 
-fn apply_seat_descriptor(st: &mut ViewerState, desc: SeatDescriptor) {
-    if desc.protocol_version != plugged_in_protocol::SEAT_PROTOCOL_VERSION {
+/// Rolling-upgrade window for `SeatDescriptor` / KVM interop (ADR-004 §3): `v1..=v2`.
+#[must_use]
+pub(crate) fn seat_descriptor_version_supported(protocol_version: u32) -> bool {
+    (SEAT_KVM_MIN_PROTOCOL_VERSION..=SEAT_PROTOCOL_VERSION).contains(&protocol_version)
+}
+
+pub(crate) fn apply_seat_descriptor(st: &mut ViewerState, desc: SeatDescriptor) {
+    if !seat_descriptor_version_supported(desc.protocol_version) {
         st.seat_agent_connected = false;
         st.seat_agent_error = Some(format!(
-            "Incompatible plugged-in-agent protocol v{} (expected v{})",
-            desc.protocol_version,
-            plugged_in_protocol::SEAT_PROTOCOL_VERSION
+            "Incompatible plugged-in-agent seat protocol v{} (this app supports v{}..=v{}); update Plugged-In Agent.app or Plugged-In.app",
+            desc.protocol_version, SEAT_KVM_MIN_PROTOCOL_VERSION, SEAT_PROTOCOL_VERSION
         ));
         st.seat_descriptor = None;
         return;
@@ -232,6 +254,209 @@ fn apply_seat_descriptor(st: &mut ViewerState, desc: SeatDescriptor) {
         st.topology.seam_edge = active.edge;
     }
     st.seat_descriptor = Some(desc);
+}
+
+/// Viewer endpoints bound and advertised to `plugged-in-agent` (`PrepareScreenViewer`), waiting
+/// for the host's `ScreenShareAnswer` before `CommitScreenViewer`.
+#[derive(Debug)]
+pub(crate) struct PreparedSeatScreenViewer {
+    pub(crate) session_id: String,
+    /// v2 offer returned by the agent, to relay to the screen-source host.
+    #[allow(
+        dead_code,
+        reason = "relayed to the host by the seat viewer start flow"
+    )]
+    pub(crate) offer: ScreenShareOffer,
+    /// Process-local `VO` + `VI` endpoints whose identities the offer pins.
+    pub(crate) transport: PinnedViewerTransport,
+}
+
+/// `true` for Tailscale CGNAT IPv4 (`100.64.0.0/10`) and Tailscale ULA IPv6 (`fd7a:115c:a1e0::/48`).
+fn is_tailscale_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            o[0] == 100 && (o[1] & 0xC0) == 64
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+        }
+    }
+}
+
+/// Build the explicit `VO` (control) and `VI` (media) listener candidates a viewer advertises
+/// for `HostDialsViewer` (never `port + 1`: each leg carries its own bound address).
+///
+/// Fails closed on unspecified or zero-port addresses, identical legs, and loopback addresses
+/// unless `loopback_only` is set (same-host harnesses), in which case only loopback is allowed.
+pub(crate) fn viewer_listener_candidates(
+    control_addr: SocketAddr,
+    media_addr: SocketAddr,
+    loopback_only: bool,
+) -> Result<(Vec<CandidateAddr>, Vec<CandidateAddr>), String> {
+    let candidate = |leg: &str, addr: SocketAddr| -> Result<Vec<CandidateAddr>, String> {
+        let ip = addr.ip();
+        if addr.port() == 0 {
+            return Err(format!("{leg} listener {addr} has no bound port"));
+        }
+        if ip.is_unspecified() {
+            return Err(format!(
+                "{leg} listener is bound to unspecified {addr}; HostDialsViewer needs a concrete LAN or Tailscale bind IP to advertise"
+            ));
+        }
+        if loopback_only && !ip.is_loopback() {
+            return Err(format!(
+                "loopback_only viewer must bind loopback, but {leg} listener is {addr}"
+            ));
+        }
+        if !loopback_only && ip.is_loopback() {
+            return Err(format!(
+                "refusing to advertise loopback {leg} listener {addr} to a remote host (set loopback_only for same-host sessions)"
+            ));
+        }
+        let kind = if is_tailscale_ip(ip) {
+            CandidateKind::Tailscale
+        } else {
+            CandidateKind::DirectLan
+        };
+        Ok(vec![CandidateAddr { addr, kind }])
+    };
+    if control_addr == media_addr {
+        return Err(format!(
+            "control and media listeners must be distinct sockets (both {control_addr})"
+        ));
+    }
+    Ok((
+        candidate("control (VO)", control_addr)?,
+        candidate("media (VI)", media_addr)?,
+    ))
+}
+
+/// Bind both viewer legs (`VO` + `VI`) for `direction`, then ask `plugged-in-agent` for a v2
+/// `ScreenShareOffer` pinned to their identities (`PrepareScreenViewer`).
+///
+/// Works on both macOS and Linux from synchronous threads (`plugged-in-session` lazily supplies
+/// its internal QUIC reactor when no Tokio runtime is entered). On any error the bound sockets
+/// are dropped before returning.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "mirrors the PrepareScreenViewer wire fields one-to-one"
+)]
+pub(crate) fn prepare_seat_screen_viewer<C: SeatClient>(
+    client: &C,
+    session_id: String,
+    peer_label: String,
+    source_mode: String,
+    allow_input: bool,
+    direction: ScreenDialDirection,
+    bind_ip: IpAddr,
+    loopback_only: bool,
+) -> Result<PreparedSeatScreenViewer, String> {
+    if session_id.trim().is_empty() {
+        return Err("screen viewer session_id must not be empty".into());
+    }
+    let (transport, advert) = PinnedViewerTransport::bind_for_direction(bind_ip, direction)
+        .map_err(|e| format!("could not bind viewer VO+VI QUIC endpoints on {bind_ip}: {e}"))?;
+    let (control_candidates, media_candidates) = match direction {
+        ScreenDialDirection::ViewerDialsHost => (Vec::new(), Vec::new()),
+        ScreenDialDirection::HostDialsViewer => {
+            viewer_listener_candidates(advert.control_addr, advert.media_addr, loopback_only)?
+        }
+    };
+    let permissions = if allow_input {
+        ScreenPermission::Interactive
+    } else {
+        ScreenPermission::ViewOnly
+    };
+    let offer = client
+        .prepare_screen_viewer_v2(PrepareScreenViewerParams {
+            session_id: session_id.clone(),
+            peer_daemon_id: None,
+            peer_label,
+            source_mode,
+            allow_input,
+            permissions: Some(permissions),
+            pin_scheme: PinScheme::CertDerSha256V1,
+            viewer_node_id: Some(advert.control_node_id.to_hex()),
+            viewer_media_node_id: Some(advert.media_node_id.to_hex()),
+            direction,
+            control_candidates,
+            media_candidates,
+        })
+        .map_err(|e| format!("plugged-in-agent refused PrepareScreenViewer: {e}"))?;
+    if offer.session_id != session_id {
+        return Err(format!(
+            "plugged-in-agent returned screen offer for session {} (expected {session_id})",
+            offer.session_id
+        ));
+    }
+    if offer.direction != direction {
+        return Err(format!(
+            "plugged-in-agent returned screen offer direction {:?} (requested {direction:?})",
+            offer.direction
+        ));
+    }
+    Ok(PreparedSeatScreenViewer {
+        session_id,
+        offer,
+        transport,
+    })
+}
+
+/// `CommitScreenViewer` and extract the agent-issued [`ViewerSessionGrant`].
+///
+/// Fails closed when the agent commits without a grant: no viewer may start unauthorized.
+pub(crate) fn commit_seat_screen_viewer_grant<C: SeatClient>(
+    client: &C,
+    session_id: &str,
+    answer: ScreenShareAnswer,
+) -> Result<ViewerSessionGrant, String> {
+    let (message, grant) = client
+        .commit_screen_viewer_with_grant(session_id, answer)
+        .map_err(|e| format!("plugged-in-agent refused CommitScreenViewer: {e}"))?;
+    grant.ok_or_else(|| {
+        format!(
+            "plugged-in-agent committed screen session {session_id} without a ViewerSessionGrant ({message}); refusing to start an unauthorized viewer"
+        )
+    })
+}
+
+/// Spawn the dual-channel pinned viewer described by `grant` on the caller-bound `transport`,
+/// presenting into `host`.
+pub(crate) fn spawn_seat_pinned_viewer(
+    grant: &ViewerSessionGrant,
+    transport: PinnedViewerTransport,
+    host: Arc<dyn ScreenShareHost>,
+) -> Result<PinnedViewerHandle, String> {
+    let cfg = PinnedViewerConfig::from_grant(grant, transport)?;
+    Ok(spawn_pinned_viewer(cfg, host))
+}
+
+/// Commit a prepared viewer with the host's `ScreenShareAnswer`, then attach the granted
+/// dual-channel pinned viewer to `host`.
+///
+/// If the grant is unusable after a successful commit, the agent session is stopped again
+/// (best effort) so it never records a viewer lease nobody is presenting.
+pub(crate) fn commit_and_attach_seat_screen_viewer<C: SeatClient>(
+    client: &C,
+    prepared: PreparedSeatScreenViewer,
+    answer: ScreenShareAnswer,
+    host: Arc<dyn ScreenShareHost>,
+) -> Result<(ViewerSessionGrant, PinnedViewerHandle), String> {
+    let PreparedSeatScreenViewer {
+        session_id,
+        transport,
+        ..
+    } = prepared;
+    let grant = commit_seat_screen_viewer_grant(client, &session_id, answer)?;
+    match spawn_seat_pinned_viewer(&grant, transport, host) {
+        Ok(handle) => Ok((grant, handle)),
+        Err(err) => {
+            let _ = client.stop_screen_session(Some(session_id));
+            Err(format!("viewer grant rejected: {err}"))
+        }
+    }
 }
 
 fn spawn_seat_poller(
@@ -309,10 +534,13 @@ fn spawn_seat_poller(
         });
 }
 
-/// Spawn the headless `plugged-in-session` video runtime and pure `seat.sock` poller wired to
-/// Rune's `NativeSurface` and `AppHandle`.
+/// Spawn the shared zero-copy presentation host, the pure `seat.sock` poller and, ONLY when the
+/// user explicitly passed CLI harness flags, the legacy `plugged-in-session` harness.
+///
+/// With `harness == None` (production seat mode) no UDP socket is bound at launch: screen
+/// viewing waits for an agent-authorized `ViewerSessionGrant` (ADR-004).
 pub(crate) fn spawn_session(
-    cfg: SessionConfig,
+    harness: Option<SessionConfig>,
     surface: NativeSurface,
     handle: AppHandle<ViewerState>,
 ) -> SessionHandle {
@@ -339,53 +567,116 @@ pub(crate) fn spawn_session(
         pending_cursor: Arc::new(Mutex::new(None)),
         cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
     });
-    let session = Arc::new(ScreenShareHandle::spawn(cfg, host));
-    let weak_session = Arc::downgrade(&session);
-    install_frame_presented_observer(&surface_for_observer, move |frame_id, present_ts_us| {
-        if let Some(sess) = weak_session.upgrade() {
-            sess.frame_presented(frame_id, present_ts_us);
-        }
+    let harness_session = harness.map(|cfg| {
+        let session = Arc::new(ScreenShareHandle::spawn(
+            cfg,
+            Arc::clone(&host) as Arc<dyn ScreenShareHost>,
+        ));
+        let weak_session = Arc::downgrade(&session);
+        install_frame_presented_observer(&surface_for_observer, move |frame_id, present_ts_us| {
+            if let Some(sess) = weak_session.upgrade() {
+                sess.frame_presented(frame_id, present_ts_us);
+            }
+        });
+        session
     });
     let seat_client = UnixSeatClient::default_user().map(|c| c.with_timeout(SEAT_IO_TIMEOUT));
     let poll_shutdown = Arc::new(AtomicBool::new(false));
-    spawn_seat_poller(seat_client.clone(), handle.clone(), Arc::clone(&poll_shutdown));
-    SessionHandle::new(session, seat_client, handle, poll_shutdown)
+    spawn_seat_poller(
+        seat_client.clone(),
+        handle.clone(),
+        Arc::clone(&poll_shutdown),
+    );
+    SessionHandle::new(host, harness_session, seat_client, handle, poll_shutdown)
 }
 
-/// Dispatch a UI-originated `SessionCommand` into `plugged-in-session` or `plugged-in-agent`
-/// over `seat.sock`.
-pub(crate) fn dispatch_command(
-    session: &ScreenShareHandle,
-    seat_client: Option<&UnixSeatClient>,
-    handle: &AppHandle<ViewerState>,
-    cmd: SessionCommand,
-) {
+fn post_notice(handle: &AppHandle<ViewerState>, msg: String) {
+    handle.update(move |st, _tx| {
+        st.notice = Some(msg);
+    });
+}
+
+/// Harness session for `what`, or a clear UI notice in production seat mode (never panics).
+fn harness_or_notice<'a>(session: &'a SessionHandle, what: &str) -> Option<&'a ScreenShareHandle> {
+    let harness = session.harness_session.as_deref();
+    if harness.is_none() {
+        post_notice(
+            &session.app,
+            format!(
+                "{what} needs the explicit CLI harness (--listen / --host); production seat mode binds no direct listeners."
+            ),
+        );
+    }
+    harness
+}
+
+/// Dispatch a UI-originated `SessionCommand` into the authorized pinned viewer, the optional CLI
+/// harness session, or `plugged-in-agent` over `seat.sock`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
+    let seat_client = session.seat_client.as_ref();
+    let handle = &session.app;
     match cmd {
         SessionCommand::ForwardInput(ev) => {
-            session.send(plugged_in_session::SessionCommand::ForwardInput(ev));
+            if let Some(viewer) = session.active_pinned_viewer() {
+                // View-only grants never forward input (the host also hard-refuses it).
+                if viewer.allow_input() {
+                    viewer.forward_input(ev);
+                }
+            } else if let Some(harness) = session.harness_session.as_deref() {
+                harness.send(plugged_in_session::SessionCommand::ForwardInput(ev));
+            }
         }
         SessionCommand::ReleaseAllNow => {
-            session.release_all_now();
+            if let Some(viewer) = session.active_pinned_viewer() {
+                viewer.release_all_now();
+            } else if let Some(harness) = session.harness_session.as_deref() {
+                harness.release_all_now();
+            }
         }
         SessionCommand::ForceKeyframe => {
-            session.send(plugged_in_session::SessionCommand::ForceKeyframe);
+            if let Some(viewer) = session.active_pinned_viewer() {
+                viewer.force_keyframe();
+            } else if let Some(harness) = session.harness_session.as_deref() {
+                harness.send(plugged_in_session::SessionCommand::ForceKeyframe);
+            }
         }
         SessionCommand::StartHost { target, source } => {
-            session.start_host(target, source);
+            if let Some(harness) = harness_or_notice(session, "Direct host sharing") {
+                harness.start_host(target, source);
+            }
         }
         SessionCommand::StopHost => {
-            session.stop_host();
+            if let Some(harness) = harness_or_notice(session, "Stopping direct host sharing") {
+                harness.stop_host();
+            }
         }
         SessionCommand::SetVirtualDisplay(active) => {
-            session.send(plugged_in_session::SessionCommand::SetVirtualDisplay(
-                active,
-            ));
+            if let Some(harness) = harness_or_notice(session, "Virtual display") {
+                harness.send(plugged_in_session::SessionCommand::SetVirtualDisplay(
+                    active,
+                ));
+            }
         }
         SessionCommand::DumpFlightRecorder { path, reason } => {
-            session.dump_flight_recorder(path, reason);
+            if let Some(harness) = harness_or_notice(session, "Flight recorder dump") {
+                harness.dump_flight_recorder(path, reason);
+            }
+        }
+        SessionCommand::AttachViewerGrant { grant, transport } => {
+            if let Err(err) = session.attach_pinned_viewer(*grant, *transport) {
+                post_notice(
+                    handle,
+                    format!("Could not start authorized screen viewer: {err}"),
+                );
+            }
         }
         SessionCommand::Shutdown => {
-            session.shutdown();
+            // Synchronous: releases held keys and joins the viewer before the app quits.
+            session.shutdown_pinned_viewer_blocking();
+            if let Some(harness) = session.harness_session.as_deref() {
+                harness.shutdown();
+            }
         }
         SessionCommand::RequestSeatFocus(remote) => {
             let client = seat_client.cloned();
@@ -450,6 +741,8 @@ pub(crate) fn dispatch_command(
                 });
         }
         SessionCommand::StopSeatScreenSession(session_id) => {
+            // Stop local presentation first so input stops flowing even if seat.sock is down.
+            session.retire_pinned_viewer();
             let client = seat_client.cloned();
             let h = handle.clone();
             let _ = std::thread::Builder::new()
@@ -615,6 +908,301 @@ pub(crate) fn dispatch_command(
                         });
                     }
                 });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+
+    use plugged_in_protocol::{PermissionStatus, SeatRequest, SeatResponse};
+    use plugged_in_seat_client::{FakeSeatClient, SeatClientError};
+
+    use super::*;
+    use crate::state::{fixture_permission_report, fixture_seat_descriptor};
+
+    const LOOPBACK: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+
+    fn descriptor_v(version: u32) -> SeatDescriptor {
+        let perms = fixture_permission_report(
+            PermissionStatus::Granted,
+            PermissionStatus::Granted,
+            PermissionStatus::Missing,
+        );
+        let mut desc = fixture_seat_descriptor(perms, None);
+        desc.protocol_version = version;
+        desc
+    }
+
+    fn fake_client() -> FakeSeatClient {
+        FakeSeatClient::new(descriptor_v(SEAT_PROTOCOL_VERSION))
+    }
+
+    #[test]
+    fn apply_seat_descriptor_accepts_v1_and_v2_rejects_v0_and_v3() {
+        for version in [1, 2] {
+            let mut st = ViewerState {
+                seat_agent_connected: false,
+                ..ViewerState::default()
+            };
+            apply_seat_descriptor(&mut st, descriptor_v(version));
+            assert!(st.seat_agent_connected, "v{version} must be accepted");
+            assert!(st.seat_agent_error.is_none());
+            assert_eq!(
+                st.seat_descriptor.as_ref().map(|d| d.protocol_version),
+                Some(version)
+            );
+        }
+        for version in [0, 3] {
+            let mut st = ViewerState::default();
+            apply_seat_descriptor(&mut st, descriptor_v(version));
+            assert!(!st.seat_agent_connected, "v{version} must be rejected");
+            assert!(st.seat_descriptor.is_none());
+            let err = st.seat_agent_error.expect("rejection explains itself");
+            assert!(
+                err.contains(&format!("v{version}")) && err.contains("v1..=v2"),
+                "unclear error: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_rejects_unadvertisable_host_dials_viewer_ip_before_contacting_agent() {
+        let fake = fake_client();
+        let err = prepare_seat_screen_viewer(
+            &fake,
+            "scr-bad-ip".into(),
+            "maybe".into(),
+            "display".into(),
+            true,
+            ScreenDialDirection::HostDialsViewer,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            false,
+        )
+        .expect_err("unspecified HostDialsViewer bind IP must fail closed");
+        assert!(err.contains("unspecified"), "{err}");
+        assert!(
+            fake.recorded_requests().is_empty(),
+            "the agent must never see an offer for unadvertisable endpoints"
+        );
+    }
+
+    #[test]
+    fn host_dials_viewer_candidates_are_explicit_and_fail_closed() {
+        let ctrl: SocketAddr = "127.0.0.1:41500".parse().expect("addr");
+        let media: SocketAddr = "127.0.0.1:41501".parse().expect("addr");
+        let (c, m) = viewer_listener_candidates(ctrl, media, true).expect("loopback harness");
+        assert_eq!(
+            c,
+            vec![CandidateAddr {
+                addr: ctrl,
+                kind: CandidateKind::DirectLan
+            }]
+        );
+        assert_eq!(
+            m,
+            vec![CandidateAddr {
+                addr: media,
+                kind: CandidateKind::DirectLan
+            }]
+        );
+
+        // Loopback is never advertised to a remote host; LAN is never accepted as loopback-only.
+        assert!(viewer_listener_candidates(ctrl, media, false).is_err());
+        let lan_c: SocketAddr = "192.168.0.10:41500".parse().expect("addr");
+        let lan_m: SocketAddr = "192.168.0.10:41501".parse().expect("addr");
+        assert!(viewer_listener_candidates(lan_c, lan_m, true).is_err());
+        let (c, _) = viewer_listener_candidates(lan_c, lan_m, false).expect("LAN");
+        assert_eq!(c[0].kind, CandidateKind::DirectLan);
+
+        // Tailscale addresses are classified as such (swd rejects CGNAT `direct_lan`).
+        let ts_c: SocketAddr = "100.101.102.103:41500".parse().expect("addr");
+        let ts_m: SocketAddr = "[fd7a:115c:a1e0::1]:41501".parse().expect("addr");
+        let (c, m) = viewer_listener_candidates(ts_c, ts_m, false).expect("tailscale");
+        assert_eq!(c[0].kind, CandidateKind::Tailscale);
+        assert_eq!(m[0].kind, CandidateKind::Tailscale);
+
+        // Unspecified binds, zero ports, and a shared socket for both legs are rejected.
+        let any_c: SocketAddr = "0.0.0.0:41500".parse().expect("addr");
+        let any_m: SocketAddr = "0.0.0.0:41501".parse().expect("addr");
+        assert!(viewer_listener_candidates(any_c, any_m, false).is_err());
+        let zero: SocketAddr = "192.168.0.10:0".parse().expect("addr");
+        assert!(viewer_listener_candidates(zero, lan_m, false).is_err());
+        assert!(viewer_listener_candidates(lan_c, lan_c, false).is_err());
+    }
+
+    /// Seat client whose `CommitScreenViewer` succeeds without a `ViewerSessionGrant`.
+    #[derive(Debug)]
+    struct GrantlessSeatClient;
+
+    impl SeatClient for GrantlessSeatClient {
+        fn request(&self, req: &SeatRequest) -> Result<SeatResponse, SeatClientError> {
+            match req {
+                SeatRequest::CommitScreenViewer { .. } => Ok(SeatResponse::ScreenCommitted {
+                    connected: true,
+                    message: "legacy commit".into(),
+                    viewer_grant: None,
+                }),
+                other => Ok(SeatResponse::Error {
+                    code: "unexpected".into(),
+                    message: format!("{other:?}"),
+                }),
+            }
+        }
+    }
+
+    #[test]
+    fn commit_without_viewer_grant_fails_closed() {
+        let fake = fake_client();
+        let mut answer = fake
+            .accept_screen_offer(ScreenShareOffer {
+                protocol_version: SEAT_PROTOCOL_VERSION,
+                session_id: "scr-grantless".into(),
+                pin_scheme: PinScheme::CertDerSha256V1,
+                direction: ScreenDialDirection::ViewerDialsHost,
+                viewer_node_id: "aa".repeat(32),
+                viewer_media_node_id: Some("bb".repeat(32)),
+                viewer_label: "viewer".into(),
+                source_mode: "display".into(),
+                permissions: ScreenPermission::ViewOnly,
+                allow_input: false,
+                control_candidates: Vec::new(),
+                media_candidates: Vec::new(),
+                candidates: Vec::new(),
+                session_binding_token: "ab".repeat(16),
+                expires_at_unix_s: u64::MAX,
+                ttl_secs: 30,
+            })
+            .expect("fake answer");
+        answer.session_id = "scr-grantless".into();
+        let err = commit_seat_screen_viewer_grant(&GrantlessSeatClient, "scr-grantless", answer)
+            .expect_err("missing grant must fail closed");
+        assert!(err.contains("without a ViewerSessionGrant"), "{err}");
+    }
+
+    mod live {
+        use std::sync::atomic::AtomicUsize;
+
+        use plugged_in_protocol::is_valid_session_binding_token;
+
+        use super::*;
+
+        #[derive(Default)]
+        struct CountingSink {
+            disconnected: AtomicUsize,
+        }
+
+        impl ScreenShareHost for CountingSink {
+            fn on_video_frame(&self, _frame: &VideoFrame, _is_warmup: bool) -> FramePresentation {
+                FramePresentation::default()
+            }
+
+            fn on_peer_disconnected(&self, _listen_addr: SocketAddr) {
+                self.disconnected.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn run_seat_viewer_handoff(direction: ScreenDialDirection, allow_input: bool) {
+            let fake = fake_client();
+            let sid = format!("scr-e2e-{direction:?}").to_lowercase();
+            let prepared = prepare_seat_screen_viewer(
+                &fake,
+                sid.clone(),
+                "maybe".into(),
+                "display".into(),
+                allow_input,
+                direction,
+                LOOPBACK,
+                true,
+            )
+            .expect("prepare seat screen viewer");
+
+            // Distinct VO / VI identities, both pinned in the v2 offer.
+            let (ctrl_peer, media_peer) = prepared.transport.peers();
+            let ctrl_id = ctrl_peer.node_id().to_hex();
+            let media_id = media_peer.node_id().to_hex();
+            assert_ne!(ctrl_id, media_id, "VO and VI must use distinct identities");
+            let offer = prepared.offer.clone();
+            assert_eq!(offer.protocol_version, SEAT_PROTOCOL_VERSION);
+            assert_eq!(offer.session_id, sid);
+            assert_eq!(offer.direction, direction);
+            assert_eq!(offer.viewer_node_id, ctrl_id);
+            assert_eq!(
+                offer.viewer_media_node_id.as_deref(),
+                Some(media_id.as_str())
+            );
+            assert!(
+                offer.candidates.is_empty(),
+                "no legacy single-array candidates"
+            );
+            match direction {
+                ScreenDialDirection::ViewerDialsHost => {
+                    assert!(offer.control_candidates.is_empty());
+                    assert!(offer.media_candidates.is_empty());
+                }
+                ScreenDialDirection::HostDialsViewer => {
+                    let ctrl_addr = ctrl_peer.local_addr().expect("ctrl addr");
+                    let media_addr = media_peer.local_addr().expect("media addr");
+                    assert_ne!(ctrl_addr.port(), media_addr.port());
+                    assert_eq!(offer.control_candidates.len(), 1);
+                    assert_eq!(offer.media_candidates.len(), 1);
+                    assert_eq!(offer.control_candidates[0].addr, ctrl_addr);
+                    assert_eq!(offer.media_candidates[0].addr, media_addr);
+                }
+            }
+            assert!(fake.recorded_requests().iter().any(|req| matches!(
+                req,
+                SeatRequest::PrepareScreenViewer {
+                    viewer_node_id: Some(_),
+                    viewer_media_node_id: Some(_),
+                    ..
+                }
+            )));
+
+            let answer = fake.accept_screen_offer(offer).expect("host answer");
+            let sink = Arc::new(CountingSink::default());
+            let (grant, handle) = commit_and_attach_seat_screen_viewer(
+                &fake,
+                prepared,
+                answer,
+                Arc::clone(&sink) as Arc<dyn ScreenShareHost>,
+            )
+            .expect("commit and attach");
+
+            assert_eq!(grant.session_id, sid);
+            assert_eq!(grant.direction, direction);
+            assert!(is_valid_session_binding_token(&grant.session_binding_token));
+            assert_eq!(grant.host_node_id, "33".repeat(32));
+            assert_eq!(
+                grant.host_media_node_id.as_deref(),
+                Some("44".repeat(32).as_str())
+            );
+            let expected_perm = if allow_input {
+                ScreenPermission::Interactive
+            } else {
+                ScreenPermission::ViewOnly
+            };
+            assert_eq!(grant.permissions, expected_perm);
+            assert_eq!(handle.allow_input(), allow_input);
+
+            // Clean shutdown: dropping the last handle joins the viewer thread.
+            handle.shutdown();
+            drop(handle);
+            assert!(
+                sink.disconnected.load(Ordering::SeqCst) >= 1,
+                "viewer must report disconnect on shutdown"
+            );
+        }
+
+        #[test]
+        fn seat_viewer_handoff_viewer_dials_host_interactive() {
+            run_seat_viewer_handoff(ScreenDialDirection::ViewerDialsHost, true);
+        }
+
+        #[test]
+        fn seat_viewer_handoff_host_dials_viewer_view_only() {
+            run_seat_viewer_handoff(ScreenDialDirection::HostDialsViewer, false);
         }
     }
 }
