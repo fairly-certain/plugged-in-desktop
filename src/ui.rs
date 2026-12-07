@@ -4,13 +4,13 @@
 //!   overlay that never resizes video + hardware cursor overlay)
 //! - Multi-Monitor Topology Canvas (proportional local+remote display layout, drag/seam
 //!   selector, Sidecar Virtual Display toggle)
-//! - Peers & Link Control (embedded `plugged-in-core` `EngineSnapshot`, live ABR/FEC, focus &
-//!   keyframe triggers, Host Stream source selector)
-//! - Progressive macOS TCC & Linux Wayland Portal Permissions Onboarding.
+//! - Peers & Link Control (pure `seat.sock` client for single-owner `plugged-in-agent`, live
+//!   active KVM session status, focus toggle, Stop button, ABR/FEC, Host Stream source selector)
+//! - Progressive macOS TCC (`Plugged-In Agent.app` + macOS 27 `Device Control and Data Access`)
+//!   & Linux Wayland Portal Permissions Onboarding.
 
-use plugged_in_core::{FocusOwner, KvmRole};
 use plugged_in_protocol::{
-    Edge, InputKind, PermissionEntry, PermissionKind, PermissionStatus, ScrollPhase,
+    Edge, InputKind, PermissionEntry, PermissionKind, PermissionStatus, ScrollPhase, SeatReadiness,
 };
 use rune::{
     ColorScheme, Cx, Drag, El, GesturePhase, KeyEvent, Phase, PhysicalInput, PhysicalKeyCode,
@@ -82,7 +82,7 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
         TransportBadge::TailscaleDirect => p.info(),
         TransportBadge::DerpRelay => p.warning(),
     };
-    let focus_remote = matches!(state.engine_snapshot.focus, FocusOwner::Remote { .. });
+    let focus_remote = state.focus_is_remote();
     let focus_colors = if focus_remote { p.info() } else { p.success() };
     let focus_label = if focus_remote {
         "FOCUS: REMOTE"
@@ -672,132 +672,30 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
 }
 
 fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
-    let snap = &state.engine_snapshot;
-    let waiting_ax = state.waiting_for_permission == Some(PermissionKind::Accessibility);
     let missing_ax = state.permissions.is_missing(PermissionKind::Accessibility);
-    let kvm_on = state.kvm_enabled || snap.running;
-    let focus_remote = matches!(snap.focus, FocusOwner::Remote { .. });
+    let active = state.active_seat_session();
+    let focus_remote = state.focus_is_remote();
 
-    let (status_label, status_colors) = if waiting_ax {
-        ("WAITING FOR PERMISSION", p.warning())
-    } else if snap.running && snap.peer_connected && focus_remote {
-        ("REMOTE FOCUS", p.info())
-    } else if snap.running && snap.peer_connected {
-        ("KVM LINKED", p.success())
-    } else if kvm_on {
-        ("KVM ACTIVE", p.warning())
+    let (status_label, status_colors) = if !state.seat_agent_connected {
+        ("AGENT OFFLINE", p.warning())
+    } else if let Some(sess) = active {
+        if sess.connected && sess.focus_remote {
+            ("REMOTE FOCUS", p.info())
+        } else if sess.connected {
+            ("KVM LINKED", p.success())
+        } else {
+            ("KVM ARMED", p.warning())
+        }
+    } else if state
+        .seat_descriptor
+        .as_ref()
+        .is_some_and(|d| d.readiness == SeatReadiness::NeedsConsent)
+        || missing_ax
+    {
+        ("NEEDS PERMISSION", p.warning())
     } else {
-        ("KVM OFF", p.info())
+        ("AGENT READY", p.success())
     };
-
-    let mut role_row = row().gap(METRICS.gap_xs).items_center();
-    for role in [KvmRole::Sender, KvmRole::Receiver] {
-        role_row = role_row.child(
-            Button::new(role.label())
-                .variant(if state.kvm_role == role {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .on_press(move |s: &mut ViewerState| {
-                    s.set_kvm_role(role);
-                })
-                .build(p.k)
-                .key(match role {
-                    KvmRole::Sender => "kvm-role-sender",
-                    KvmRole::Receiver => "kvm-role-receiver",
-                }),
-        );
-    }
-
-    let mut edge_row = row().gap(METRICS.gap_xs).items_center();
-    for edge in [Edge::Left, Edge::Right, Edge::Top, Edge::Bottom] {
-        edge_row = edge_row.child(
-            Button::new(format!("{edge:?}"))
-                .variant(if state.kvm_edge == edge {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .on_press(move |s: &mut ViewerState| {
-                    s.kvm_edge = edge;
-                    s.topology.seam_edge = edge;
-                    if s.kvm_enabled {
-                        s.start_kvm_from_input();
-                    }
-                })
-                .build(p.k)
-                .key(match edge {
-                    Edge::Left => "kvm-edge-left",
-                    Edge::Right => "kvm-edge-right",
-                    Edge::Top => "kvm-edge-top",
-                    Edge::Bottom => "kvm-edge-bottom",
-                }),
-        );
-    }
-
-    let addr_placeholder = match state.kvm_role {
-        KvmRole::Sender => "Peer IP:24910 (e.g. 192.168.0.65:24910)",
-        KvmRole::Receiver => "Bind IP:24910 (e.g. 0.0.0.0:24910)",
-    };
-
-    let controls_row = row()
-        .w_full()
-        .gap(METRICS.gap_sm)
-        .items_center()
-        .child(
-            TextInput::new(&state.kvm_addr_input)
-                .label("KVM Endpoint")
-                .placeholder(addr_placeholder)
-                .width(Some(280.0))
-                .on_edit(|s: &mut ViewerState| &mut s.kvm_addr_input)
-                .build(p.k)
-                .key("kvm-addr-input"),
-        )
-        .child(
-            Button::new(if kvm_on {
-                "Disable Mouse Sharing"
-            } else {
-                "Enable Mouse Sharing"
-            })
-            .variant(if kvm_on {
-                ButtonVariant::Contrast
-            } else {
-                ButtonVariant::Neutral
-            })
-            .on_press(|s: &mut ViewerState| {
-                s.toggle_kvm();
-            })
-            .build(p.k)
-            .key("kvm-toggle-btn"),
-        )
-        .child(
-            Button::new(if focus_remote {
-                "Return Focus to Local"
-            } else {
-                "Route Focus to Remote"
-            })
-            .variant(ButtonVariant::Neutral)
-            .disabled(!kvm_on)
-            .on_press(move |s: &mut ViewerState| {
-                let target = if matches!(s.engine_snapshot.focus, FocusOwner::Remote { .. }) {
-                    FocusOwner::Local
-                } else {
-                    FocusOwner::Remote {
-                        edge_normalized: 0.5,
-                    }
-                };
-                if let Some(sess) = &s.session {
-                    sess.send(SessionCommand::RequestFocus(target));
-                } else {
-                    let mut next = (*s.engine_snapshot).clone();
-                    next.focus = target;
-                    s.engine_snapshot = std::sync::Arc::new(next);
-                }
-            })
-            .build(p.k)
-            .key("peers-toggle-focus"),
-        );
 
     let mut card = col()
         .key("kvm-sharing-card")
@@ -813,7 +711,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                 .items_center()
                 .gap(METRICS.gap_sm)
                 .child(
-                    text("Mouse & Keyboard Sharing (KVM — No Video)")
+                    text("Mouse & Keyboard Sharing (Single-Owner Plugged-In Agent)")
                         .font(p.title())
                         .color(p.text())
                         .grow(1.0),
@@ -821,25 +719,90 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                 .child(badge(status_label, status_colors.fg, status_colors.bg, p)),
         );
 
-    if missing_ax || waiting_ax {
+    if !state.seat_agent_connected {
         let warn = p.warning();
-        let ax_title = state
-            .permissions
-            .display_title(PermissionKind::Accessibility);
-        let detail = if waiting_ax {
-            format!(
-                "Waiting for {} in System Settings -> Privacy & Security -> {ax_title}. Toggle it ON and Mouse Sharing will start automatically (no relaunch needed).",
-                state.permissions.responsible_app
-            )
+        let install_hint = if cfg!(target_os = "macos") {
+            "Install & start Plugged-In Agent.app (LaunchAgent) with `bash scripts/install-agent-macos.sh` in the `plugged-in` repo."
         } else {
-            state
-                .permissions
-                .entry(PermissionKind::Accessibility)
-                .map_or_else(
-                    || PermissionKind::Accessibility.reason().to_owned(),
-                    |e| e.detail.clone(),
-                )
+            "Install & start the socket-activated user agent with `bash scripts/install-agent-linux.sh` (`systemctl --user enable --now plugged-in-agent.socket`)."
         };
+        let err_detail = state.seat_agent_error.as_deref().unwrap_or("seat.sock unavailable");
+        card = card
+            .child(
+                row()
+                    .key("seat-agent-offline-banner")
+                    .w_full()
+                    .items_center()
+                    .fill(warn.bg)
+                    .border(1.0, p.border())
+                    .radius(METRICS.radius)
+                    .padding(METRICS.gap_sm)
+                    .gap(METRICS.gap_sm)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .gap(4.0)
+                            .child(
+                                text("Plugged-In Agent is not running — Plugged-In.app operates as a pure seat.sock client and will not spawn a competing CGEventTap/uinput controller.")
+                                    .font(p.body())
+                                    .color(warn.fg)
+                                    .wrap()
+                                    .w_full(),
+                            )
+                            .child(
+                                text(format!(
+                                    "{install_hint} Expected socket: {} ({err_detail})",
+                                    state.seat_socket_path
+                                ))
+                                .font(p.mono_metric())
+                                .color(warn.fg)
+                                .wrap()
+                                .w_full(),
+                            ),
+                    )
+                    .child(
+                        Button::new("Retry Connection")
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(|s: &mut ViewerState| {
+                                s.refresh_seat();
+                            })
+                            .build(p.k)
+                            .key("seat-retry-agent"),
+                    ),
+            );
+        return card;
+    }
+
+    if let Some(ref desc) = state.seat_descriptor {
+        let (tw, th) = desc.topology.bounding_size();
+        card = card.child(
+            text(format!(
+                "Agent: {} ({}) · PID {} gen {} · Readiness: {} · Responsible App: {} · Display: {}x{}",
+                desc.host_name,
+                desc.os,
+                desc.owner_pid,
+                desc.owner_generation,
+                desc.readiness.label(),
+                desc.permissions.responsible_app,
+                tw,
+                th,
+            ))
+            .font(p.mono_metric())
+            .color(p.muted())
+            .wrap()
+            .w_full(),
+        );
+    }
+
+    if missing_ax {
+        let warn = p.warning();
+        let detail = state
+            .permissions
+            .entry(PermissionKind::Accessibility)
+            .map_or_else(
+                || PermissionKind::Accessibility.reason().to_owned(),
+                |e| e.detail.clone(),
+            );
         card = card.child(
             row()
                 .key("kvm-accessibility-banner")
@@ -867,10 +830,10 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                         .key("kvm-grant-accessibility"),
                 )
                 .child(
-                    Button::new("Reveal in Finder")
+                    Button::new("Reveal Agent in Finder")
                         .variant(ButtonVariant::Neutral)
                         .on_press(|s: &mut ViewerState| {
-                            s.reveal_app_in_finder();
+                            s.reveal_agent_in_finder();
                         })
                         .build(p.k)
                         .key("kvm-reveal-finder"),
@@ -878,29 +841,103 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
         );
     }
 
-    card.child(
-        row()
-            .w_full()
-            .items_center()
-            .gap(METRICS.gap_md)
-            .child(role_row)
-            .child(el().grow(1.0))
-            .child(edge_row),
-    )
-    .child(controls_row)
-    .child(
-        text(format!(
-            "Engine: forwarded={} | injected={} | wakeup+send P50={}µs P99={}µs · Hotkeys: Ctrl+Opt+Shift+S (remote) · Ctrl+Opt+Shift+Esc (local)",
-            snap.events_forwarded,
-            snap.events_injected,
-            snap.wakeup_send_p50_us,
-            snap.wakeup_send_p99_us,
-        ))
-        .font(p.mono_metric())
-        .color(p.muted())
-        .wrap()
-        .w_full(),
-    )
+    if let Some(sess) = active {
+        let can_toggle_focus = sess.role == "sender" && sess.connected;
+        let peer_addr = sess.peer_addr.as_deref().unwrap_or("handshaking...");
+        card = card
+            .child(
+                text(format!(
+                    "Active Session {}: role={} | peer={} ({peer_addr}) | edge={:?} | local={}",
+                    sess.session_id, sess.role, sess.peer_label, sess.edge, sess.local_addr,
+                ))
+                .font(p.body())
+                .color(p.text())
+                .wrap()
+                .w_full(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(METRICS.gap_sm)
+                    .items_center()
+                    .child(
+                        Button::new(if focus_remote {
+                            "Return Focus to Local"
+                        } else {
+                            "Route Focus to Remote"
+                        })
+                        .variant(if focus_remote {
+                            ButtonVariant::Contrast
+                        } else {
+                            ButtonVariant::Neutral
+                        })
+                        .disabled(!can_toggle_focus)
+                        .on_press(|s: &mut ViewerState| {
+                            s.toggle_seat_focus();
+                        })
+                        .build(p.k)
+                        .key("peers-toggle-focus"),
+                    )
+                    .child(
+                        Button::new("Stop Session")
+                            .variant(ButtonVariant::Contrast)
+                            .on_press(|s: &mut ViewerState| {
+                                s.stop_seat_session();
+                            })
+                            .build(p.k)
+                            .key("seat-stop-session"),
+                    )
+                    .child(
+                        Button::new("Refresh Seat")
+                            .variant(ButtonVariant::Neutral)
+                            .on_press(|s: &mut ViewerState| {
+                                s.refresh_seat();
+                            })
+                            .build(p.k)
+                            .key("seat-refresh"),
+                    ),
+            )
+            .child(
+                text(format!(
+                    "Metrics: forwarded={} | injected={} | clipboard={} | wakeup+send P50={}µs P99={}µs | return-dead P50={}µs · Hotkeys: Ctrl+Opt+Shift+S (remote) · Ctrl+Opt+Shift+Esc (local)",
+                    sess.events_forwarded,
+                    sess.events_injected,
+                    sess.clipboard_offers,
+                    sess.wakeup_send_p50_us,
+                    sess.wakeup_send_p99_us,
+                    sess.return_dead_p50_us,
+                ))
+                .font(p.mono_metric())
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+            );
+    } else {
+        card = card.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(METRICS.gap_sm)
+                .child(
+                    text("No active KVM session on this seat. Initiate 1-click Mouse & Keyboard Sharing from Somewhere (swd) or any local seat.sock controller.")
+                        .font(p.mono_metric())
+                        .color(p.muted())
+                        .wrap()
+                        .grow(1.0),
+                )
+                .child(
+                    Button::new("Refresh Seat")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut ViewerState| {
+                            s.refresh_seat();
+                        })
+                        .build(p.k)
+                        .key("seat-refresh"),
+                ),
+        );
+    }
+
+    card
 }
 
 fn peers_view(state: &ViewerState, p: Paint) -> El {
@@ -1064,10 +1101,26 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
             report.responsible_app, missing_count
         )
     };
-    let bundle_line = report.app_bundle_path.as_deref().map_or_else(
-        || "Running from CLI / developer build (grant permissions to your parent terminal or install Plugged-In.app).".to_owned(),
-        |path| format!("App bundle: {path}"),
-    );
+    let bundle_line = if let Some(ref desc) = state.seat_descriptor {
+        let path = report
+            .app_bundle_path
+            .as_deref()
+            .unwrap_or("(CLI / user service)");
+        format!(
+            "Single-owner agent connected (PID {}, gen {}) · Bundle: {path}",
+            desc.owner_pid, desc.owner_generation
+        )
+    } else {
+        format!(
+            "Plugged-In Agent offline ({}) — showing local probe. Install Plugged-In Agent.app so one permanent TCC identity owns mouse & keyboard control.",
+            state.seat_socket_path
+        )
+    };
+    let reveal_label = if state.seat_agent_connected {
+        "Reveal Agent in Finder"
+    } else {
+        "Reveal App in Finder"
+    };
 
     let mut view_col = col()
         .key("onboarding-view")
@@ -1108,16 +1161,16 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
                             Button::new("Refresh Status")
                                 .variant(ButtonVariant::Contrast)
                                 .on_press(|s: &mut ViewerState| {
-                                    s.refresh_permissions();
+                                    s.refresh_seat();
                                 })
                                 .build(p.k)
                                 .key("onboarding-refresh"),
                         )
                         .child(
-                            Button::new("Reveal App in Finder")
+                            Button::new(reveal_label)
                                 .variant(ButtonVariant::Neutral)
                                 .on_press(|s: &mut ViewerState| {
-                                    s.reveal_app_in_finder();
+                                    s.reveal_agent_in_finder();
                                 })
                                 .build(p.k)
                                 .key("onboarding-reveal-finder"),
@@ -1302,7 +1355,7 @@ mod tests {
     }
 
     #[test]
-    fn kvm_sharing_toggle_validates_addr_and_switches_roles() {
+    fn seat_client_controls_toggle_focus_stop_session_and_show_offline_guidance() {
         let mut rt = Runtime::new(
             ViewerState::scene_peers(),
             view,
@@ -1311,6 +1364,9 @@ mod tests {
         );
         let _ = rt.frame(0.0);
         assert!(rt.find("kvm-sharing-card").is_some());
+        assert!(rt.find("peers-toggle-focus").is_some());
+        assert!(rt.find("seat-stop-session").is_some());
+        assert!(rt.state.focus_is_remote());
 
         let click = |rt: &mut Runtime<ViewerState>, key: &str| {
             let (x, y) = rt.find(key).expect("expected element key");
@@ -1319,17 +1375,26 @@ mod tests {
             let _ = rt.frame(0.0);
         };
 
-        // Switch role to Receiver -> default address updates to 0.0.0.0:24910.
-        click(&mut rt, "kvm-role-receiver");
-        assert_eq!(rt.state.kvm_role, KvmRole::Receiver);
-        assert_eq!(rt.state.kvm_addr_input.text, "0.0.0.0:24910");
+        // Toggle focus from Remote -> Local -> Remote via seat.sock controls.
+        click(&mut rt, "peers-toggle-focus");
+        assert!(!rt.state.focus_is_remote());
+        click(&mut rt, "peers-toggle-focus");
+        assert!(rt.state.focus_is_remote());
 
-        // Enable/disable toggle cleanly updates state.
-        click(&mut rt, "kvm-toggle-btn");
-        assert!(!rt.state.kvm_enabled);
-        click(&mut rt, "kvm-toggle-btn");
-        assert!(rt.state.kvm_enabled);
-        assert!(rt.state.engine_snapshot.running);
+        // Stop active session via seat.sock Stop button.
+        click(&mut rt, "seat-stop-session");
+        assert!(rt.state.active_seat_session().is_none());
+        assert!(rt.find("seat-refresh").is_some());
+
+        // Offline agent state surfaces clear guidance banner without spawning local capture.
+        let mut offline = ViewerState::scene_peers();
+        offline.seat_agent_connected = false;
+        offline.seat_descriptor = None;
+        offline.seat_agent_error = Some("No such file or directory".into());
+        let mut rt_offline = Runtime::new(offline, view, (1280.0, 780.0), Env::new(true, 2.0));
+        let _ = rt_offline.frame(0.0);
+        assert!(rt_offline.find("seat-agent-offline-banner").is_some());
+        assert!(rt_offline.find("seat-retry-agent").is_some());
     }
 
     #[test]
@@ -1341,6 +1406,13 @@ mod tests {
             Env::new(true, 2.0),
         );
         let _ = rt.frame(0.0);
+        assert_eq!(rt.state.permissions.responsible_app, "Plugged-In Agent.app");
+        assert_eq!(
+            rt.state
+                .permissions
+                .display_title(PermissionKind::Accessibility),
+            "Device Control and Data Access (Accessibility)"
+        );
         for kind in PermissionKind::ALL {
             assert!(
                 rt.find(&format!("perm-row-{}", kind.key())).is_some(),
@@ -1367,11 +1439,16 @@ mod tests {
 
         // Missing Accessibility surfaces inline banner inside KVM card.
         let mut peers = ViewerState::scene_peers();
-        peers.permissions = crate::state::fixture_permission_report(
+        let perms = crate::state::fixture_permission_report(
             PermissionStatus::Missing,
             PermissionStatus::Granted,
             PermissionStatus::Missing,
         );
+        peers.permissions = perms.clone();
+        if let Some(desc) = peers.seat_descriptor.as_mut() {
+            desc.permissions = perms;
+            desc.readiness = SeatReadiness::NeedsConsent;
+        }
         let mut rt_peers = Runtime::new(peers, view, (1280.0, 780.0), Env::new(true, 2.0));
         let _ = rt_peers.frame(0.0);
         assert!(rt_peers.find("kvm-accessibility-banner").is_some());

@@ -1,20 +1,19 @@
-//! Thin Rune adapter over the UI-agnostic `plugged-in-session` library.
+//! Thin Rune adapter over `plugged-in-session` (video viewer) and `plugged-in-seat-client`
+//! (`UnixSeatClient` over `seat.sock`).
 //!
-//! All QUIC transport, hardware capture/encode/decode, `LiveVideoAbr`, `PICR` cursor polling,
-//! and host-side `InputInjector` logic lives inside `plugged-in-session` (zero Rune deps).
-//! This module only bridges decoded `VideoFrame`s into `RuneVideoBridge` -> `NativeSurface`
-//! and folds coalesced session callbacks into `AppHandle<ViewerState>`.
+//! `Plugged-In.app` is a pure `seat.sock` client for Mouse & Keyboard Sharing (KVM): it NEVER
+//! spawns an in-process `KvmController`, `CGEventTap`, or `/dev/uinput` device that could collide
+//! with the single-owner `plugged-in-agent`.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use plugged_in_core::{CoalescingHost, EngineHost, KvmController, KvmRole};
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_media::VideoFrame;
-use plugged_in_platform::ModifierPolicy;
-use plugged_in_protocol::{PermissionKind, PermissionStatus};
+use plugged_in_protocol::{PermissionKind, PermissionStatus, SeatDescriptor};
+use plugged_in_seat_client::{SeatClient, UnixSeatClient};
 use plugged_in_session::{
     CursorUpdate, FramePresentation, HostSourceMode, ScreenShareHandle, ScreenShareHost,
     SessionConfig, SessionLinkStatus, SessionStats, SessionTransportKind,
@@ -24,6 +23,9 @@ use rune::{AppHandle, NativeSurface};
 use crate::state::{
     ConnectionStatus, SessionCommand, SessionHandle, TransportBadge, ViewerState,
 };
+
+const SEAT_POLL_INTERVAL: Duration = Duration::from_millis(750);
+const SEAT_IO_TIMEOUT: Duration = Duration::from_millis(1500);
 
 struct RuneScreenShareHost {
     surface: NativeSurface,
@@ -70,26 +72,20 @@ impl ScreenShareHost for RuneScreenShareHost {
         let peer_str = peer_addr.to_string();
         self.handle.update(move |st, _tx| {
             st.status = ConnectionStatus::Live;
+            st.video_peer_connected = true;
             st.telemetry.peer_label = peer_str;
-            let mut snap = (*st.engine_snapshot).clone();
-            snap.running = true;
-            snap.peer_connected = true;
-            st.engine_snapshot = Arc::new(snap);
         });
     }
 
     fn on_peer_disconnected(&self, listen_addr: SocketAddr) {
         self.handle.update(move |st, _tx| {
             st.status = ConnectionStatus::Waiting;
+            st.video_peer_connected = false;
             st.cursor.visible = false;
             st.telemetry.fps = 0.0;
             st.telemetry.bitrate_mbps = 0.0;
             st.telemetry.rtt_ms = 0.0;
             st.telemetry.peer_label = format!("listening on {listen_addr}");
-            let mut snap = (*st.engine_snapshot).clone();
-            snap.peer_connected = false;
-            snap.focus = plugged_in_core::FocusOwner::Local;
-            st.engine_snapshot = Arc::new(snap);
         });
     }
 
@@ -164,9 +160,7 @@ impl ScreenShareHost for RuneScreenShareHost {
 
     fn on_host_injected_count(&self, count: u64) {
         self.handle.update(move |st, _tx| {
-            let mut snap = (*st.engine_snapshot).clone();
-            snap.events_injected = count;
-            st.engine_snapshot = Arc::new(snap);
+            st.video_host_injected = count;
         });
     }
 
@@ -184,43 +178,92 @@ impl ScreenShareHost for RuneScreenShareHost {
     }
 }
 
-type RuneKvmHost = CoalescingHost<Box<dyn Fn() + Send + Sync>>;
-
-fn make_kvm_host(handle: AppHandle<ViewerState>) -> Arc<RuneKvmHost> {
-    let slot: Arc<OnceLock<Weak<RuneKvmHost>>> = Arc::new(OnceLock::new());
-    let slot_cb = Arc::clone(&slot);
-    let notify: Box<dyn Fn() + Send + Sync> = Box::new(move || {
-        let Some(host) = slot_cb.get().and_then(Weak::upgrade) else {
-            return;
-        };
-        let pending = host.pending_flag();
-        let snap_cell = host.snapshot_cell();
-        let log_ring = host.log_ring();
-        handle.update(move |st, _tx| {
-            let _ = pending.swap(false, Ordering::SeqCst);
-            let snap = snap_cell.load_full();
-            let logs: Vec<String> = log_ring
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .iter()
-                .cloned()
-                .collect();
-            if let Some(last) = logs.last()
-                && last.contains("failed:")
-            {
-                st.notice = Some(last.clone());
-            }
-            st.kvm_enabled = snap.running;
-            st.engine_snapshot = snap;
-            st.kvm_logs = logs;
-        });
-    });
-    let host = Arc::new(CoalescingHost::new(40, notify));
-    let _ = slot.set(Arc::downgrade(&host));
-    host
+fn apply_seat_descriptor(st: &mut ViewerState, desc: SeatDescriptor) {
+    st.seat_agent_connected = true;
+    st.seat_agent_error = None;
+    st.permissions = desc.permissions.clone();
+    if !desc.host_name.is_empty() {
+        st.topology.local_name = desc.host_name.clone();
+    }
+    if !desc.topology.displays.is_empty() {
+        st.topology.local_topology = desc.topology.clone();
+    }
+    if let Some(ref active) = desc.active_session
+        && !active.peer_label.is_empty()
+    {
+        st.topology.remote_name = active.peer_label.clone();
+        st.topology.seam_edge = active.edge;
+    }
+    st.seat_descriptor = Some(desc);
 }
 
-/// Spawn the headless `plugged-in-session` + `plugged-in-core::KvmController` runtimes wired to
+fn spawn_seat_poller(
+    seat_client: Option<UnixSeatClient>,
+    handle: AppHandle<ViewerState>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("plugged-in-seat-poll".into())
+        .spawn(move || {
+            let mut last_connected: Option<bool> = None;
+            let mut last_desc: Option<SeatDescriptor> = None;
+            let mut last_err: Option<String> = None;
+
+            while !shutdown.load(Ordering::Relaxed) {
+                match seat_client.as_ref() {
+                    Some(client) => match client.status() {
+                        Ok(desc) => {
+                            let changed = last_connected != Some(true)
+                                || last_desc.as_ref() != Some(&desc);
+                            if changed {
+                                last_connected = Some(true);
+                                last_err = None;
+                                last_desc = Some(desc.clone());
+                                handle.update(move |st, _tx| {
+                                    apply_seat_descriptor(st, desc);
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let changed = last_connected != Some(false)
+                                || last_err.as_deref() != Some(msg.as_str());
+                            if changed {
+                                last_connected = Some(false);
+                                last_desc = None;
+                                last_err = Some(msg.clone());
+                                let local_perms = plugged_in_platform::probe_permissions();
+                                handle.update(move |st, _tx| {
+                                    st.seat_agent_connected = false;
+                                    st.seat_agent_error = Some(msg);
+                                    st.seat_descriptor = None;
+                                    st.permissions = local_perms;
+                                });
+                            }
+                        }
+                    },
+                    None => {
+                        let msg =
+                            "Could not resolve user-private seat.sock path (set HOME or XDG_RUNTIME_DIR)"
+                                .to_owned();
+                        if last_connected != Some(false) {
+                            last_connected = Some(false);
+                            let local_perms = plugged_in_platform::probe_permissions();
+                            handle.update(move |st, _tx| {
+                                st.seat_agent_connected = false;
+                                st.seat_agent_error = Some(msg);
+                                st.seat_descriptor = None;
+                                st.permissions = local_perms;
+                            });
+                        }
+                    }
+                }
+                std::thread::sleep(SEAT_POLL_INTERVAL);
+            }
+        });
+}
+
+/// Spawn the headless `plugged-in-session` video runtime and pure `seat.sock` poller wired to
 /// Rune's `NativeSurface` and `AppHandle`.
 pub(crate) fn spawn_session(
     cfg: SessionConfig,
@@ -248,18 +291,18 @@ pub(crate) fn spawn_session(
         handle: handle.clone(),
     });
     let session = ScreenShareHandle::spawn(cfg, host);
-    let kvm_host: Arc<dyn EngineHost> = make_kvm_host(handle.clone());
-    let kvm = KvmController::spawn(kvm_host);
-    SessionHandle::new(session, kvm, handle)
+    let seat_client = UnixSeatClient::default_user().map(|c| c.with_timeout(SEAT_IO_TIMEOUT));
+    let poll_shutdown = Arc::new(AtomicBool::new(false));
+    spawn_seat_poller(seat_client.clone(), handle.clone(), Arc::clone(&poll_shutdown));
+    SessionHandle::new(session, seat_client, handle, poll_shutdown)
 }
 
-/// Dispatch a UI-originated `SessionCommand` into `plugged-in-session`, `KvmController`,
-/// or `plugged-in-platform::permissions`.
+/// Dispatch a UI-originated `SessionCommand` into `plugged-in-session` or `plugged-in-agent`
+/// over `seat.sock`.
 pub(crate) fn dispatch_command(
     session: &ScreenShareHandle,
-    kvm: &KvmController,
+    seat_client: Option<&UnixSeatClient>,
     handle: &AppHandle<ViewerState>,
-    watch_gen: &Arc<AtomicU64>,
     cmd: SessionCommand,
 ) {
     match cmd {
@@ -278,87 +321,161 @@ pub(crate) fn dispatch_command(
         SessionCommand::StopHost => {
             session.stop_host();
         }
-        SessionCommand::StartKvm { role, addr, edge } => {
-            watch_gen.fetch_add(1, Ordering::SeqCst);
-            match role {
-                KvmRole::Sender => kvm.start_sender(addr, edge),
-                KvmRole::Receiver => kvm.start_receiver(addr, edge, ModifierPolicy::Physical),
-            }
-        }
-        SessionCommand::WatchPermissionForKvm {
-            kind,
-            role,
-            addr,
-            edge,
-        } => {
-            let my_gen = watch_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-            let gen_ref = Arc::clone(watch_gen);
-            let h = handle.clone();
-            let kvm = kvm.clone();
-            let _ = std::thread::Builder::new()
-                .name("plugged-in-perms-watch".into())
-                .spawn(move || {
-                    if let Err(err) = plugged_in_platform::request_and_open_settings(kind) {
-                        let msg = format!("Could not open {} settings: {err}", kind.title());
-                        h.update(move |st, _tx| {
-                            st.notice = Some(msg);
-                        });
-                    }
-                    // Poll every 500 ms for up to 120 s so toggling Accessibility ON starts KVM instantly.
-                    for _ in 0..240 {
-                        if gen_ref.load(Ordering::SeqCst) != my_gen {
-                            return;
-                        }
-                        if plugged_in_platform::check_permission(kind) == PermissionStatus::Granted
-                        {
-                            let fresh = plugged_in_platform::probe_permissions();
-                            h.update(move |st, _tx| {
-                                st.permissions = fresh;
-                                st.waiting_for_permission = None;
-                                st.kvm_enabled = true;
-                                st.notice = Some(format!(
-                                    "{} granted! Starting Mouse & Keyboard Sharing -> {addr}...",
-                                    kind.title()
-                                ));
-                            });
-                            match role {
-                                KvmRole::Sender => kvm.start_sender(addr, edge),
-                                KvmRole::Receiver => {
-                                    kvm.start_receiver(addr, edge, ModifierPolicy::Physical);
-                                }
-                            }
-                            return;
-                        }
-                        std::thread::sleep(Duration::from_millis(500));
-                    }
-                    if gen_ref.load(Ordering::SeqCst) == my_gen {
-                        let fresh = plugged_in_platform::probe_permissions();
-                        h.update(move |st, _tx| {
-                            st.permissions = fresh;
-                            if st.waiting_for_permission == Some(kind) {
-                                st.waiting_for_permission = None;
-                            }
-                        });
-                    }
-                });
-        }
-        SessionCommand::StopKvm => {
-            watch_gen.fetch_add(1, Ordering::SeqCst);
-            kvm.stop();
-        }
         SessionCommand::SetVirtualDisplay(active) => {
             session.send(plugged_in_session::SessionCommand::SetVirtualDisplay(
                 active,
             ));
         }
-        SessionCommand::RequestFocus(owner) => {
-            kvm.request_focus(owner);
+        SessionCommand::RequestSeatFocus(remote) => {
+            let client = seat_client.cloned();
+            let h = handle.clone();
+            let _ = std::thread::Builder::new()
+                .name("plugged-in-seat-focus".into())
+                .spawn(move || {
+                    let Some(client) = client else {
+                        h.update(|st, _tx| {
+                            st.notice = Some("seat.sock path unavailable on this platform.".into());
+                        });
+                        return;
+                    };
+                    match client.request_focus(remote) {
+                        Ok(msg) => {
+                            let refreshed = client.status().ok();
+                            h.update(move |st, _tx| {
+                                if let Some(desc) = refreshed {
+                                    apply_seat_descriptor(st, desc);
+                                }
+                                st.notice = Some(msg);
+                            });
+                        }
+                        Err(err) => {
+                            let msg = format!("Seat focus request failed: {err}");
+                            h.update(move |st, _tx| {
+                                st.notice = Some(msg);
+                            });
+                        }
+                    }
+                });
+        }
+        SessionCommand::StopSeatSession(session_id) => {
+            let client = seat_client.cloned();
+            let h = handle.clone();
+            let _ = std::thread::Builder::new()
+                .name("plugged-in-seat-stop".into())
+                .spawn(move || {
+                    let Some(client) = client else {
+                        h.update(|st, _tx| {
+                            st.notice = Some("seat.sock path unavailable on this platform.".into());
+                        });
+                        return;
+                    };
+                    match client.stop_session(session_id) {
+                        Ok(msg) => {
+                            let refreshed = client.status().ok();
+                            h.update(move |st, _tx| {
+                                if let Some(desc) = refreshed {
+                                    apply_seat_descriptor(st, desc);
+                                }
+                                st.notice = Some(msg);
+                            });
+                        }
+                        Err(err) => {
+                            let msg = format!("Could not stop seat session: {err}");
+                            h.update(move |st, _tx| {
+                                st.notice = Some(msg);
+                            });
+                        }
+                    }
+                });
+        }
+        SessionCommand::RefreshSeat => {
+            let client = seat_client.cloned();
+            let h = handle.clone();
+            let _ = std::thread::Builder::new()
+                .name("plugged-in-seat-refresh".into())
+                .spawn(move || match client.as_ref().map(SeatClient::status) {
+                    Some(Ok(desc)) => {
+                        h.update(move |st, _tx| {
+                            apply_seat_descriptor(st, desc);
+                            st.notice = Some("Refreshed live status from plugged-in-agent.".into());
+                        });
+                    }
+                    Some(Err(err)) => {
+                        let msg = err.to_string();
+                        let fresh = plugged_in_platform::probe_permissions();
+                        h.update(move |st, _tx| {
+                            st.seat_agent_connected = false;
+                            st.seat_agent_error = Some(msg.clone());
+                            st.seat_descriptor = None;
+                            st.permissions = fresh;
+                            st.notice = Some(format!(
+                                "plugged-in-agent not reachable ({msg}); showing local probe."
+                            ));
+                        });
+                    }
+                    None => {
+                        let fresh = plugged_in_platform::probe_permissions();
+                        h.update(move |st, _tx| {
+                            st.permissions = fresh;
+                            st.notice = Some("Refreshed local OS permission statuses.".into());
+                        });
+                    }
+                });
         }
         SessionCommand::RequestPermission(kind) => {
+            let client = seat_client.cloned();
             let h = handle.clone();
             let _ = std::thread::Builder::new()
                 .name("plugged-in-perms-request".into())
                 .spawn(move || {
+                    if let Some(ref client) = client {
+                        match client.request_permission(kind) {
+                            Ok(desc) => {
+                                let perm_title = desc.permissions.display_title(kind).to_owned();
+                                let app_name = desc.permissions.responsible_app.clone();
+                                h.update(move |st, _tx| {
+                                    apply_seat_descriptor(st, desc);
+                                    st.notice = Some(format!(
+                                        "Requested {perm_title} for {app_name} via plugged-in-agent."
+                                    ));
+                                });
+                                // Poll agent status for 60 s so live Accessibility toggle turns green automatically.
+                                if cfg!(target_os = "macos") && kind == PermissionKind::Accessibility
+                                {
+                                    for _ in 0..120 {
+                                        std::thread::sleep(Duration::from_millis(500));
+                                        if let Ok(fresh_desc) = client.status()
+                                            && fresh_desc.permissions.status(kind)
+                                                == PermissionStatus::Granted
+                                        {
+                                            let title = fresh_desc
+                                                .permissions
+                                                .display_title(kind)
+                                                .to_owned();
+                                            h.update(move |st, _tx| {
+                                                apply_seat_descriptor(st, fresh_desc);
+                                                st.notice = Some(format!(
+                                                    "{title} granted! Plugged-In Agent is ready."
+                                                ));
+                                            });
+                                            break;
+                                        }
+                                    }
+                                }
+                                return;
+                            }
+                            Err(err) => {
+                                let msg = format!(
+                                    "plugged-in-agent permission request failed ({err}); falling back to local settings."
+                                );
+                                h.update(move |st, _tx| {
+                                    st.notice = Some(msg);
+                                });
+                            }
+                        }
+                    }
+
+                    // Fallback when plugged-in-agent is not yet running.
                     let req_err = plugged_in_platform::request_and_open_settings(kind).err();
                     let fresh = plugged_in_platform::probe_permissions();
                     let err_msg = req_err.map(|e| format!("{}: {e}", kind.title()));
@@ -368,34 +485,24 @@ pub(crate) fn dispatch_command(
                             st.notice = Some(msg);
                         }
                     });
-                    // For live-toggling Accessibility on macOS, poll for 60 s so the UI pill turns green automatically.
-                    if cfg!(target_os = "macos") && kind == PermissionKind::Accessibility {
-                        for _ in 0..120 {
-                            std::thread::sleep(Duration::from_millis(500));
-                            if plugged_in_platform::check_permission(kind)
-                                == PermissionStatus::Granted
-                            {
-                                let fresh = plugged_in_platform::probe_permissions();
-                                h.update(move |st, _tx| {
-                                    st.permissions = fresh;
-                                    st.notice = Some(
-                                        "Accessibility granted! Mouse & Keyboard Sharing is ready."
-                                            .into(),
-                                    );
-                                });
-                                break;
-                            }
-                        }
-                    }
                 });
         }
-        SessionCommand::RevealAppInFinder => {
+        SessionCommand::RevealAgentInFinder => {
+            let client = seat_client.cloned();
             let h = handle.clone();
             let _ = std::thread::Builder::new()
                 .name("plugged-in-reveal-finder".into())
                 .spawn(move || {
+                    if let Some(ref client) = client
+                        && let Ok(msg) = client.reveal_agent_in_finder()
+                    {
+                        h.update(move |st, _tx| {
+                            st.notice = Some(msg);
+                        });
+                        return;
+                    }
                     let msg = match plugged_in_platform::reveal_current_app_in_finder() {
-                        Ok(()) => "Revealed app in Finder (drag it into System Settings if needed)."
+                        Ok(()) => "Revealed Plugged-In.app in Finder (install Plugged-In Agent.app for single-owner seat control)."
                             .into(),
                         Err(err) => format!("Could not reveal app in Finder: {err}"),
                     };
@@ -415,18 +522,6 @@ pub(crate) fn dispatch_command(
                             st.notice = Some(msg);
                         });
                     }
-                });
-        }
-        SessionCommand::RefreshPermissions => {
-            let h = handle.clone();
-            let _ = std::thread::Builder::new()
-                .name("plugged-in-perms-refresh".into())
-                .spawn(move || {
-                    let fresh = plugged_in_platform::probe_permissions();
-                    h.update(move |st, _tx| {
-                        st.permissions = fresh;
-                        st.notice = Some("Refreshed OS permission statuses.".into());
-                    });
                 });
         }
     }

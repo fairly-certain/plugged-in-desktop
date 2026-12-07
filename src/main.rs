@@ -1,5 +1,5 @@
 //! Plugged-In Desktop — native Rune GPU video viewer, multi-monitor topology canvas,
-//! embedded `plugged-in-core` peer manager, and live display/virtual-display streamer.
+//! pure `seat.sock` client for single-owner `plugged-in-agent`, and live display streamer.
 //!
 //! Run live receiver window:
 //!   `cargo run --release -- --listen 0.0.0.0:24940`

@@ -186,15 +186,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "arc-swap"
-version = "1.9.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
-dependencies = [
- "rustversion",
-]
-
-[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2524,28 +2515,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
-name = "plugged-in-core"
-version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=950c9642d97cbc678b47819c55310fd7e532035a#950c9642d97cbc678b47819c55310fd7e532035a"
-dependencies = [
- "arc-swap",
- "plugged-in-platform",
- "plugged-in-protocol",
- "plugged-in-transport",
- "rtrb",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
 name = "plugged-in-desktop"
 version = "0.1.0"
 dependencies = [
- "plugged-in-core",
  "plugged-in-desktop-surface",
  "plugged-in-media",
  "plugged-in-platform",
  "plugged-in-protocol",
+ "plugged-in-seat-client",
  "plugged-in-session",
  "rune",
  "rune-kit",
@@ -2566,7 +2543,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-media"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=950c9642d97cbc678b47819c55310fd7e532035a#950c9642d97cbc678b47819c55310fd7e532035a"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=856d27c7253379ca67320c8181e1cd7c0aea2fe7#856d27c7253379ca67320c8181e1cd7c0aea2fe7"
 dependencies = [
  "block2 0.6.2",
  "bytes",
@@ -2579,7 +2556,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-platform"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=950c9642d97cbc678b47819c55310fd7e532035a#950c9642d97cbc678b47819c55310fd7e532035a"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=856d27c7253379ca67320c8181e1cd7c0aea2fe7#856d27c7253379ca67320c8181e1cd7c0aea2fe7"
 dependencies = [
  "ashpd",
  "futures-util",
@@ -2587,6 +2564,8 @@ dependencies = [
  "plugged-in-protocol",
  "reis",
  "rtrb",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -2594,16 +2573,26 @@ dependencies = [
 [[package]]
 name = "plugged-in-protocol"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=950c9642d97cbc678b47819c55310fd7e532035a#950c9642d97cbc678b47819c55310fd7e532035a"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=856d27c7253379ca67320c8181e1cd7c0aea2fe7#856d27c7253379ca67320c8181e1cd7c0aea2fe7"
 dependencies = [
  "postcard",
  "serde",
 ]
 
 [[package]]
+name = "plugged-in-seat-client"
+version = "0.1.0"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=856d27c7253379ca67320c8181e1cd7c0aea2fe7#856d27c7253379ca67320c8181e1cd7c0aea2fe7"
+dependencies = [
+ "plugged-in-protocol",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "plugged-in-session"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=950c9642d97cbc678b47819c55310fd7e532035a#950c9642d97cbc678b47819c55310fd7e532035a"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=856d27c7253379ca67320c8181e1cd7c0aea2fe7#856d27c7253379ca67320c8181e1cd7c0aea2fe7"
 dependencies = [
  "bytes",
  "plugged-in-media",
@@ -2616,7 +2605,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-transport"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=950c9642d97cbc678b47819c55310fd7e532035a#950c9642d97cbc678b47819c55310fd7e532035a"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=856d27c7253379ca67320c8181e1cd7c0aea2fe7#856d27c7253379ca67320c8181e1cd7c0aea2fe7"
 dependencies = [
  "bytes",
  "plugged-in-platform",
@@ -2638,7 +2627,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-wgpu"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=950c9642d97cbc678b47819c55310fd7e532035a#950c9642d97cbc678b47819c55310fd7e532035a"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=856d27c7253379ca67320c8181e1cd7c0aea2fe7#856d27c7253379ca67320c8181e1cd7c0aea2fe7"
 dependencies = [
  "ash",
  "libc",
