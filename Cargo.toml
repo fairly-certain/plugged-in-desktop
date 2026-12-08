@@ -35,13 +35,19 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune.git", rev = "3382
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
 accesskit_macos = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
 
+[features]
+default = []
+# Opt-in Apple `sendmsg_x`/`recvmsg_x` batched UDP datapath (`WX-01`) for Developer-ID notarized
+# macOS builds only. Strictly disabled by default and compile-time forbidden on iOS / App Store.
+macos-fast-udp = ["plugged-in-session/macos-fast-udp"]
+
 [dependencies]
 plugged-in-desktop-surface = { path = "crates/plugged-in-desktop-surface" }
-plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "84b99cac7167da06edce70ac698c7d3979e8185d" }
-plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "84b99cac7167da06edce70ac698c7d3979e8185d" }
-plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "84b99cac7167da06edce70ac698c7d3979e8185d" }
-plugged-in-seat-client = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "84b99cac7167da06edce70ac698c7d3979e8185d" }
-plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "84b99cac7167da06edce70ac698c7d3979e8185d" }
+plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "ee54f2a811c00ecc26e9eeb7e7d889378a0a81f7" }
+plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "ee54f2a811c00ecc26e9eeb7e7d889378a0a81f7" }
+plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "ee54f2a811c00ecc26e9eeb7e7d889378a0a81f7" }
+plugged-in-seat-client = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "ee54f2a811c00ecc26e9eeb7e7d889378a0a81f7" }
+plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "ee54f2a811c00ecc26e9eeb7e7d889378a0a81f7" }
 rune = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "metal-backend", "svg", "tooling", "wayland-csd-title"] }
 rune-kit = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5", default-features = false }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune.git", rev = "3382bbbe6231369089c7bd5a1a9e678748bfe7a5" }
