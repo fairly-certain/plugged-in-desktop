@@ -65,6 +65,7 @@ pub(crate) fn local_to_stream_norm(
 }
 
 /// Maps normalized `[0.0, 1.0]` cursor coordinates back into element-local pixels inside `FitRect`.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn norm_to_local(
     norm_x: f32,

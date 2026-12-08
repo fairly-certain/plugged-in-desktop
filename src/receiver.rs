@@ -377,7 +377,7 @@ pub(crate) fn prepare_seat_screen_viewer<C: SeatClient>(
             source_mode,
             allow_input,
             permissions: Some(permissions),
-            pin_scheme: PinScheme::CertDerSha256V1,
+            pin_scheme: PinScheme::SpkiDerSha256V2,
             viewer_node_id: Some(advert.control_node_id.to_hex()),
             viewer_media_node_id: Some(advert.media_node_id.to_hex()),
             direction,
@@ -1059,7 +1059,7 @@ mod tests {
             .accept_screen_offer(ScreenShareOffer {
                 protocol_version: SEAT_PROTOCOL_VERSION,
                 session_id: "scr-grantless".into(),
-                pin_scheme: PinScheme::CertDerSha256V1,
+                pin_scheme: PinScheme::SpkiDerSha256V2,
                 direction: ScreenDialDirection::ViewerDialsHost,
                 viewer_node_id: "aa".repeat(32),
                 viewer_media_node_id: Some("bb".repeat(32)),

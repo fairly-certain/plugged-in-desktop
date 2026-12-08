@@ -16,10 +16,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_protocol::{
-    ActiveSeatSession, DisplayRect, DisplayTopology, Edge, FormFactor, InputEvent, PermissionEntry,
-    PermissionKind, PermissionReport, PermissionStatus, SEAT_PROTOCOL_VERSION, ScreenDialDirection,
-    ScreenPermission, ScreenShareAnswer, SeatDescriptor, SeatReadiness, SeatRole,
-    ViewerSessionGrant,
+    ActiveSeatSession, CursorOwner, CursorShape, DisplayRect, DisplayTopology, Edge, FormFactor,
+    InputEvent, PermissionEntry, PermissionKind, PermissionReport, PermissionStatus,
+    SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission, ScreenShareAnswer,
+    SeatDescriptor, SeatReadiness, SeatRole, ViewerSessionGrant,
 };
 use plugged_in_seat_client::{UnixSeatClient, default_seat_socket_path};
 pub(crate) use plugged_in_session::HostSourceMode;
@@ -118,6 +118,11 @@ pub(crate) struct CursorOverlayState {
     pub(crate) norm_x: f32,
     pub(crate) norm_y: f32,
     pub(crate) shape_id: u32,
+    pub(crate) shape: CursorShape,
+    pub(crate) hotspot_x: f32,
+    pub(crate) hotspot_y: f32,
+    pub(crate) scale: f32,
+    pub(crate) owner: CursorOwner,
     pub(crate) seq: u32,
     /// Monotonic timestamp (us) until which local pointer movement owns cursor position.
     pub(crate) local_override_until_us: u64,
@@ -134,6 +139,11 @@ impl Default for CursorOverlayState {
             norm_x: 0.5,
             norm_y: 0.5,
             shape_id: 1,
+            shape: CursorShape::Arrow,
+            hotspot_x: 0.0,
+            hotspot_y: 0.0,
+            scale: 1.0,
+            owner: CursorOwner::PicrOverlay,
             seq: 0,
             local_override_until_us: 0,
             remote_visible: false,
@@ -154,6 +164,9 @@ impl CursorOverlayState {
     /// position authority (`LOCAL_CURSOR_AUTHORITY_US`) so stale incoming `PICR` echoes cannot
     /// overwrite the cursor backwards. Returns `true` if quantized display state changed.
     pub(crate) fn apply_local_pointer(&mut self, norm_x: f32, norm_y: f32, now_us: u64) -> bool {
+        if !self.owner.picr_renders_overlay() {
+            return false;
+        }
         self.local_override_until_us = now_us.saturating_add(LOCAL_CURSOR_AUTHORITY_US);
         let changed = !self.visible
             || Self::quantize_norm(self.norm_x) != Self::quantize_norm(norm_x)
@@ -165,7 +178,8 @@ impl CursorOverlayState {
     }
 
     /// Apply a remote `PICR` cursor update. Rejects out-of-order sequences, respects active local
-    /// pointer authority for position (while still applying shape changes immediately), and returns
+    /// pointer authority for position (while still applying shape/hotspot/scale/owner changes
+    /// immediately), enforces single-owner suppression when `EmbeddedInVideo`, and returns
     /// `true` ONLY when visible cursor state changed so Rune skips redundant relayouts.
     pub(crate) fn apply_remote(&mut self, cursor: CursorUpdate, now_us: u64) -> bool {
         if cursor.seq != 0
@@ -175,25 +189,50 @@ impl CursorOverlayState {
             return false;
         }
 
+        let effective_visible =
+            cursor.visible && cursor.owner.picr_renders_overlay() && cursor.shape != CursorShape::Hidden;
+
         self.seq = cursor.seq;
-        self.remote_visible = cursor.visible;
+        self.remote_visible = effective_visible;
         self.remote_norm_x = cursor.norm_x;
         self.remote_norm_y = cursor.norm_y;
 
-        let shape_changed = self.shape_id != cursor.shape_id;
+        let next_scale = if cursor.scale.is_finite() && cursor.scale > 0.0 {
+            cursor.scale
+        } else {
+            1.0
+        };
+        let meta_changed = self.shape_id != cursor.shape_id
+            || self.shape != cursor.shape
+            || (self.hotspot_x - cursor.hotspot_x).abs() > 0.05
+            || (self.hotspot_y - cursor.hotspot_y).abs() > 0.05
+            || (self.scale - next_scale).abs() > 0.003
+            || self.owner != cursor.owner;
         self.shape_id = cursor.shape_id;
+        self.shape = cursor.shape;
+        self.hotspot_x = cursor.hotspot_x;
+        self.hotspot_y = cursor.hotspot_y;
+        self.scale = next_scale;
+        self.owner = cursor.owner;
 
-        if now_us < self.local_override_until_us {
-            return shape_changed;
+        if !cursor.owner.picr_renders_overlay() {
+            let was_vis = self.visible;
+            self.visible = false;
+            self.local_override_until_us = 0;
+            return was_vis || meta_changed;
         }
 
-        let vis_changed = self.visible != cursor.visible;
+        if now_us < self.local_override_until_us {
+            return meta_changed;
+        }
+
+        let vis_changed = self.visible != effective_visible;
         let pos_changed = Self::quantize_norm(self.norm_x) != Self::quantize_norm(cursor.norm_x)
             || Self::quantize_norm(self.norm_y) != Self::quantize_norm(cursor.norm_y);
-        self.visible = cursor.visible;
+        self.visible = effective_visible;
         self.norm_x = cursor.norm_x;
         self.norm_y = cursor.norm_y;
-        vis_changed || pos_changed || shape_changed
+        vis_changed || pos_changed || meta_changed
     }
 
     /// Reset cursor overlay cleanly when the remote peer disconnects.
@@ -201,6 +240,7 @@ impl CursorOverlayState {
         self.visible = false;
         self.remote_visible = false;
         self.local_override_until_us = 0;
+        self.owner = CursorOwner::PicrOverlay;
         self.seq = 0;
     }
 }
@@ -1192,6 +1232,7 @@ mod tests {
             norm_y: 0.40,
             shape_id: 1,
             seq: 10,
+            ..CursorUpdate::default()
         };
         assert!(!cursor.apply_remote(stale_remote, t0 + 10_000));
         assert!((cursor.norm_x - 0.75).abs() < 1e-6);
@@ -1203,10 +1244,17 @@ mod tests {
             norm_x: 0.42,
             norm_y: 0.42,
             shape_id: 2,
+            shape: CursorShape::IBeam,
+            hotspot_x: 4.0,
+            hotspot_y: 9.0,
+            scale: 2.0,
             seq: 11,
+            ..CursorUpdate::default()
         };
         assert!(cursor.apply_remote(shape_change, t0 + 20_000));
         assert_eq!(cursor.shape_id, 2);
+        assert_eq!(cursor.shape, CursorShape::IBeam);
+        assert!((cursor.scale - 2.0).abs() < 1e-6);
         assert!((cursor.norm_x - 0.75).abs() < 1e-6);
 
         // Once local authority expires (>= 150 ms), remote PICR regains position authority.
@@ -1215,7 +1263,12 @@ mod tests {
             norm_x: 0.80,
             norm_y: 0.30,
             shape_id: 2,
+            shape: CursorShape::IBeam,
+            hotspot_x: 4.0,
+            hotspot_y: 9.0,
+            scale: 2.0,
             seq: 12,
+            ..CursorUpdate::default()
         };
         assert!(cursor.apply_remote(after_expiry, t0 + LOCAL_CURSOR_AUTHORITY_US + 1));
         assert!((cursor.norm_x - 0.80).abs() < 1e-6);
@@ -1231,6 +1284,7 @@ mod tests {
             norm_y: 0.50,
             shape_id: 1,
             seq: 20,
+            ..CursorUpdate::default()
         };
         assert!(cursor.apply_remote(first, 1_000));
 
@@ -1241,6 +1295,7 @@ mod tests {
             norm_y: 0.499_99,
             shape_id: 1,
             seq: 21,
+            ..CursorUpdate::default()
         };
         assert!(!cursor.apply_remote(subpixel, 2_000));
 
@@ -1251,10 +1306,18 @@ mod tests {
             norm_y: 0.10,
             shape_id: 3,
             seq: 19,
+            ..CursorUpdate::default()
         };
         assert!(!cursor.apply_remote(out_of_order, 3_000));
         assert_eq!(cursor.shape_id, 1);
         assert!((cursor.norm_x - 0.50).abs() < 1e-3);
+
+        // EmbeddedInVideo single-owner rule hides local PICR overlay & blocks local prediction.
+        let embedded = CursorUpdate::embedded_in_video(22);
+        assert!(cursor.apply_remote(embedded, 4_000));
+        assert!(!cursor.visible);
+        assert_eq!(cursor.owner, CursorOwner::EmbeddedInVideo);
+        assert!(!cursor.apply_local_pointer(0.30, 0.30, 4_500));
     }
 
     #[test]

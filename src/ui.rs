@@ -10,7 +10,8 @@
 //!   & Linux Wayland Portal Permissions Onboarding.
 
 use plugged_in_protocol::{
-    Edge, InputKind, PermissionEntry, PermissionKind, PermissionStatus, ScrollPhase, SeatReadiness,
+    CursorShape, Edge, InputKind, PermissionEntry, PermissionKind, PermissionStatus, ScrollPhase,
+    SeatReadiness, cursor_overlay_top_left_px,
 };
 use rune::{
     ColorScheme, Cx, Drag, El, GesturePhase, KeyEvent, Phase, PhysicalInput, PhysicalKeyCode,
@@ -18,7 +19,7 @@ use rune::{
 };
 use rune_kit::{Button, ButtonVariant, TextInput};
 
-use crate::geometry::{local_to_stream_norm, norm_to_local};
+use crate::geometry::{fit_rect, local_to_stream_norm};
 use crate::keymap::keycode_to_hid;
 use crate::state::{
     ConnectionStatus, HostSourceMode, SessionCommand, ShellTab, TransportBadge, ViewerState,
@@ -199,24 +200,54 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
 }
 
 fn hardware_cursor_overlay(state: &ViewerState, p: Paint) -> Option<El> {
-    if !state.cursor.visible || state.status == ConnectionStatus::Waiting {
+    if !state.cursor.visible
+        || !state.cursor.owner.picr_renders_overlay()
+        || state.cursor.shape == CursorShape::Hidden
+        || state.status == ConnectionStatus::Waiting
+    {
         return None;
     }
-    let (lx, ly) = norm_to_local(
+    let vw = state.viewport_size[0];
+    let vh = state.viewport_size[1];
+    let r = fit_rect(vw, vh, state.telemetry.width, state.telemetry.height);
+    let (canvas_x, canvas_y, canvas_w, canvas_h) = if r.w > 1.0 && r.h > 1.0 {
+        (r.x, r.y, r.w, r.h)
+    } else {
+        (0.0, 0.0, vw, vh)
+    };
+    let (w, h, radius, accent, fallback_hx, fallback_hy) = match state.cursor.shape {
+        CursorShape::IBeam => (4.0, 18.0, 2.0, p.info().fg, 2.0, 9.0),
+        CursorShape::ResizeLeftRight => (18.0, 6.0, 3.0, p.info().fg, 9.0, 3.0),
+        CursorShape::ResizeUpDown => (6.0, 18.0, 3.0, p.info().fg, 3.0, 9.0),
+        CursorShape::Crosshair => (16.0, 16.0, 3.0, p.success().fg, 8.0, 8.0),
+        CursorShape::NotAllowed => (14.0, 14.0, 7.0, p.k.c.danger.fg, 7.0, 7.0),
+        CursorShape::Wait => (14.0, 14.0, 7.0, p.warning().fg, 7.0, 7.0),
+        CursorShape::PointingHand | CursorShape::OpenHand | CursorShape::ClosedHand => {
+            (14.0, 14.0, 5.0, p.info().fg, 5.0, 2.0)
+        }
+        _ => (14.0, 14.0, 7.0, p.success().fg, 7.0, 7.0),
+    };
+    let (hx, hy) = if state.cursor.hotspot_x.abs() > 0.01 || state.cursor.hotspot_y.abs() > 0.01 {
+        (state.cursor.hotspot_x, state.cursor.hotspot_y)
+    } else {
+        (fallback_hx, fallback_hy)
+    };
+    let (rel_x, rel_y) = cursor_overlay_top_left_px(
         state.cursor.norm_x,
         state.cursor.norm_y,
-        state.viewport_size[0],
-        state.viewport_size[1],
-        state.telemetry.width,
-        state.telemetry.height,
+        hx,
+        hy,
+        state.cursor.scale,
+        state.telemetry.width as f32,
+        state.telemetry.height as f32,
+        canvas_w,
+        canvas_h,
     );
-    let accent = p.success().fg;
-    let radius = 7.0;
     Some(
         el().key("hardware-cursor-overlay")
             .inert()
-            .absolute((lx - radius).max(0.0), (ly - radius).max(0.0))
-            .size(radius * 2.0, radius * 2.0)
+            .absolute((canvas_x + rel_x).max(0.0), (canvas_y + rel_y).max(0.0))
+            .size(w, h)
             .radius(radius)
             .fill(accent)
             .border(2.0, p.bg_panel()),
