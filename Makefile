@@ -1,6 +1,6 @@
 # Plugged-In Desktop (Rune) — macOS & Linux client.
 
-.PHONY: run build check clippy test install install-dev open clean
+.PHONY: run build check codesign clippy test install install-dev open clean
 
 CARGO ?= cargo
 INSTALL_DIR ?= /Applications
@@ -17,7 +17,10 @@ clippy:
 test:
 	$(CARGO) test --workspace
 
-check: clippy test
+codesign:
+	python3 scripts/check-codesign.py
+
+check: codesign clippy test
 
 install:
 	bash scripts/install-macos.sh --profile release --dir "$(INSTALL_DIR)"
