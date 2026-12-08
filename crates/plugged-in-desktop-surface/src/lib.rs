@@ -69,11 +69,13 @@ impl std::fmt::Debug for RuneVideoBridge {
 }
 
 impl RuneVideoBridge {
-    /// Create a bridge backed by `plugged-in-wgpu::HeadlessVideoRenderer` (`Nv12Renderer`).
+    /// Create a bridge backed by `plugged-in-wgpu::HeadlessVideoRenderer` (`Nv12Renderer`)
+    /// rendering directly into native `Bgra8Unorm` so Linux DMA-BUF / 10-bit GPU readback
+    /// feeds Rune's `Format::Bgra` surface with zero CPU channel swap.
     pub async fn new() -> Result<Self, String> {
-        let renderer = HeadlessVideoRenderer::new()
+        let renderer = HeadlessVideoRenderer::new_bgra()
             .await
-            .map_err(|e| format!("init plugged-in-wgpu HeadlessVideoRenderer: {e}"))?;
+            .map_err(|e| format!("init plugged-in-wgpu HeadlessVideoRenderer (BGRA8): {e}"))?;
         Ok(Self {
             wgpu_renderer: Some(renderer),
         })
@@ -101,12 +103,9 @@ impl RuneVideoBridge {
         let timing = renderer
             .render_frame(frame)
             .map_err(|e| format!("plugged-in-wgpu render_frame: {e}"))?;
-        let mut bgra = renderer
-            .readback_rgba()
+        let bgra = renderer
+            .readback_bytes()
             .map_err(|e| format!("plugged-in-wgpu readback: {e}"))?;
-        for px in bgra.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
-        }
         let bf = ByteFrame {
             width: frame.width,
             height: frame.height,
