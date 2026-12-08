@@ -408,6 +408,9 @@ fn main() {
     );
     spec.min_size = Some((840.0, 520.0));
     spec.on_key = Some(ui::handle_shortcut);
+    spec.setup = Some(|s, waker| {
+        s.surface.set_waker(waker);
+    });
     spec.fonts = rune_theme_opencode::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
     spec.scenes = &[
