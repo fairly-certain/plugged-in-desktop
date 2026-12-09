@@ -27,16 +27,18 @@ use plugged_in_seat_client::{PrepareScreenViewerParams, SeatClient, UnixSeatClie
 use plugged_in_session::{
     CursorUpdate, FramePresentation, HostSourceMode, PinnedViewerConfig, PinnedViewerHandle,
     PinnedViewerTransport, ScreenShareHandle, ScreenShareHost, SessionConfig, SessionLinkStatus,
-    SessionStats, SessionTransportKind, spawn_pinned_viewer,
+    SessionStats, SessionTransportKind, TelemetryHub, spawn_pinned_viewer,
 };
 use rune::{AppHandle, NativeSurface};
 
 use crate::link_hud::LinkRoute;
-use crate::state::{ConnectionStatus, SessionCommand, SessionHandle, ViewerState, monotonic_ms};
+use crate::state::{ConnectionStatus, SessionCommand, SessionHandle, ViewerState};
 
 const SEAT_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(750);
 const SEAT_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(2000);
 const SEAT_IO_TIMEOUT: Duration = Duration::from_secs(4);
+/// 10 Hz WAN HUD tick: live `CarrierTier` / `NetworkPath` poll plus one waterfall bin.
+const WAN_HUD_TICK: Duration = Duration::from_millis(100);
 
 /// Shared zero-copy presentation sink (`RuneVideoBridge` -> Rune `NativeSurface`) used by the
 /// authorized seat pinned viewer and, when explicitly enabled, the CLI harness session.
@@ -76,6 +78,7 @@ impl ScreenShareHost for RuneScreenShareHost {
     fn on_transport_discovered(&self, kind: SessionTransportKind, label: String) {
         let route = LinkRoute::from_session_kind(kind);
         self.handle.update(move |st, _tx| {
+            // The 10 Hz tick overrides this with the live pinned viewer's `CarrierTier`.
             st.telemetry.route = route;
             st.telemetry.transport_label = label;
         });
@@ -98,7 +101,6 @@ impl ScreenShareHost for RuneScreenShareHost {
             st.telemetry.fps = 0.0;
             st.telemetry.bitrate_mbps = 0.0;
             st.telemetry.rtt_ms = 0.0;
-            st.waterfall.clear();
             st.telemetry.peer_label = if st.listen_addr.is_some() {
                 format!("listening on {listen_addr}")
             } else {
@@ -130,7 +132,6 @@ impl ScreenShareHost for RuneScreenShareHost {
             st.telemetry.frames_rendered = stats.frames_rendered;
             st.telemetry.fec_recovered = stats.fec_recovered;
             st.telemetry.needs_keyframe = stats.needs_keyframe;
-            let _ = st.record_waterfall_sample(monotonic_ms());
         });
     }
 
@@ -420,13 +421,15 @@ pub(crate) fn commit_seat_screen_viewer_grant<C: SeatClient>(
 }
 
 /// Spawn the dual-channel pinned viewer described by `grant` on the caller-bound `transport`,
-/// presenting into `host`.
+/// presenting into `host` and recording into `telemetry` (a private hub when `None`).
 pub(crate) fn spawn_seat_pinned_viewer(
     grant: &ViewerSessionGrant,
     transport: PinnedViewerTransport,
     host: Arc<dyn ScreenShareHost>,
+    telemetry: Option<Arc<TelemetryHub>>,
 ) -> Result<PinnedViewerHandle, String> {
-    let cfg = PinnedViewerConfig::from_grant(grant, transport)?;
+    let mut cfg = PinnedViewerConfig::from_grant(grant, transport)?;
+    cfg.telemetry = telemetry;
     Ok(spawn_pinned_viewer(cfg, host))
 }
 
@@ -440,6 +443,7 @@ pub(crate) fn commit_and_attach_seat_screen_viewer<C: SeatClient>(
     prepared: PreparedSeatScreenViewer,
     answer: ScreenShareAnswer,
     host: Arc<dyn ScreenShareHost>,
+    telemetry: Option<Arc<TelemetryHub>>,
 ) -> Result<(ViewerSessionGrant, PinnedViewerHandle), String> {
     let PreparedSeatScreenViewer {
         session_id,
@@ -447,7 +451,7 @@ pub(crate) fn commit_and_attach_seat_screen_viewer<C: SeatClient>(
         ..
     } = prepared;
     let grant = commit_seat_screen_viewer_grant(client, &session_id, answer)?;
-    match spawn_seat_pinned_viewer(&grant, transport, host) {
+    match spawn_seat_pinned_viewer(&grant, transport, host, telemetry) {
         Ok(handle) => Ok((grant, handle)),
         Err(err) => {
             let _ = client.stop_screen_session(Some(session_id));
@@ -531,6 +535,52 @@ fn spawn_seat_poller(
         });
 }
 
+/// 10 Hz WAN HUD ticker: polls the live pinned viewer's `(carrier_tier, network_path)` and
+/// records one waterfall bin per tick. Sleeps without touching the UI while no viewer or
+/// harness session exists.
+fn spawn_wan_hud_ticker(
+    pinned_viewer: Arc<Mutex<Option<PinnedViewerHandle>>>,
+    has_harness: bool,
+    handle: AppHandle<ViewerState>,
+    shutdown: Arc<AtomicBool>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("plugged-in-wan-hud".into())
+        .spawn(move || {
+            while !shutdown.load(Ordering::Relaxed) {
+                std::thread::sleep(WAN_HUD_TICK);
+                let link = pinned_viewer
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .as_ref()
+                    .map(|v| (v.carrier_tier(), v.network_path()));
+                if link.is_none() && !has_harness {
+                    continue;
+                }
+                let now_us = plugged_in_media::now_monotonic_us();
+                handle.update_if(move |st, _tx| st.on_wan_tick(link, now_us));
+            }
+        });
+}
+
+/// Write the flight-recorder bundle JSON (with the viewer trace drained from `telemetry`).
+fn write_flight_bundle(
+    path: &std::path::Path,
+    snapshot: &crate::link_hud::FlightBundleSnapshot,
+    telemetry: &TelemetryHub,
+) -> Result<usize, String> {
+    telemetry.flush_and_drain();
+    let events = telemetry
+        .flight_recorder()
+        .to_trace_events("desktop_export");
+    let ts_unix_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let json = snapshot.to_json(&events, ts_unix_s);
+    std::fs::write(path, &json).map_err(|e| e.to_string())?;
+    Ok(events.len())
+}
+
 /// Spawn the shared zero-copy presentation host, the pure `seat.sock` poller and, ONLY when the
 /// user explicitly passed CLI harness flags, the legacy `plugged-in-session` harness.
 ///
@@ -584,7 +634,21 @@ pub(crate) fn spawn_session(
         handle.clone(),
         Arc::clone(&poll_shutdown),
     );
-    SessionHandle::new(host, harness_session, seat_client, handle, poll_shutdown)
+    let has_harness = harness_session.is_some();
+    let session = SessionHandle::new(
+        host,
+        harness_session,
+        seat_client,
+        handle.clone(),
+        Arc::clone(&poll_shutdown),
+    );
+    spawn_wan_hud_ticker(
+        Arc::clone(&session.pinned_viewer),
+        has_harness,
+        handle,
+        poll_shutdown,
+    );
+    session
 }
 
 fn post_notice(handle: &AppHandle<ViewerState>, msg: String) {
@@ -659,6 +723,43 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
             if let Some(harness) = harness_or_notice(session, "Flight recorder dump") {
                 harness.dump_flight_recorder(path, reason);
             }
+        }
+        SessionCommand::Stress(directive) => {
+            if let Some(viewer) = session.active_pinned_viewer() {
+                if !viewer.send_stress_directive(&directive) {
+                    post_notice(
+                        handle,
+                        "Stress directive not sent: the pinned VO control leg is not up yet."
+                            .into(),
+                    );
+                }
+            } else {
+                post_notice(
+                    handle,
+                    "Stress armed locally only: no authorized pinned viewer session to send STRS to."
+                        .into(),
+                );
+            }
+        }
+        SessionCommand::ExportFlightBundle { path, snapshot } => {
+            let telemetry = Arc::clone(&session.viewer_telemetry);
+            let h = handle.clone();
+            let _ = std::thread::Builder::new()
+                .name("plugged-in-flight-bundle".into())
+                .spawn(move || {
+                    let msg = match write_flight_bundle(&path, &snapshot, &telemetry) {
+                        Ok(events) => format!(
+                            "Flight-recorder bundle written to {} ({} waterfall bins, {events} trace events).",
+                            path.display(),
+                            snapshot.waterfall.len()
+                        ),
+                        Err(err) => format!(
+                            "Flight-recorder bundle export to {} failed: {err}",
+                            path.display()
+                        ),
+                    };
+                    post_notice(&h, msg);
+                });
         }
         SessionCommand::AttachViewerGrant { grant, transport } => {
             if let Err(err) = session.attach_pinned_viewer(*grant, *transport) {
@@ -1165,8 +1266,15 @@ mod tests {
                 prepared,
                 answer,
                 Arc::clone(&sink) as Arc<dyn ScreenShareHost>,
+                Some(Arc::new(TelemetryHub::in_memory())),
             )
             .expect("commit and attach");
+
+            // Wave 6: the live handle reports a carrier tier and accepts stress directives
+            // without panicking before the `VO` leg is up.
+            let _ = handle.carrier_tier();
+            let _ = handle.network_path();
+            let _ = handle.send_stress_directive(&plugged_in_protocol::StressDirective::Stop);
 
             assert_eq!(grant.session_id, sid);
             assert_eq!(grant.direction, direction);

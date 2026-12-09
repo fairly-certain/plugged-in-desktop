@@ -21,14 +21,16 @@ use plugged_in_protocol::{
     SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission, ScreenShareAnswer,
     SeatDescriptor, SeatReadiness, SeatRole, ViewerSessionGrant,
 };
+use plugged_in_protocol::{CarrierTier, NetworkPath, StressDirective, StressPreset};
 use plugged_in_seat_client::{UnixSeatClient, default_seat_socket_path};
 pub(crate) use plugged_in_session::HostSourceMode;
 use plugged_in_session::{
     CursorUpdate, PinnedViewerHandle, PinnedViewerTransport, ScreenShareHandle, ScreenShareHost,
+    TelemetryHub, WaterfallSnapshot,
 };
 use rune::{AppHandle, ColorScheme, NativeSurface, TextEdit};
 
-use crate::link_hud::{CarrierTier, LinkRoute, WaterfallHud, WaterfallSample};
+use crate::link_hud::{FlightBundleSnapshot, LinkRoute, WaterfallHud};
 use crate::receiver::{PreparedSeatScreenViewer, RuneScreenShareHost};
 
 /// Top-level workspace tab in `plugged-in-desktop`.
@@ -224,14 +226,6 @@ impl CursorOverlayState {
         self.owner = CursorOwner::PicrOverlay;
         self.seq = 0;
     }
-}
-
-/// Milliseconds since the first call in this process (monotonic; for waterfall bins only).
-#[must_use]
-pub(crate) fn monotonic_ms() -> u64 {
-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    let start = START.get_or_init(std::time::Instant::now);
-    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Idle peer label in production seat mode (no direct listener is bound).
@@ -437,6 +431,14 @@ pub(crate) enum SessionCommand {
         path: PathBuf,
         reason: String,
     },
+    /// Send an authorized `STRS` stress directive to the host over the pinned `VO` leg
+    /// (applied host-side only with the `diagnostics_stress` / owner permission).
+    Stress(StressDirective),
+    /// Write the `SCHEMA.md` flight-recorder bundle (10 Hz waterfall + stress + viewer trace).
+    ExportFlightBundle {
+        path: PathBuf,
+        snapshot: Box<FlightBundleSnapshot>,
+    },
     /// Present an authorized `ViewerSessionGrant` dual-channel (`VO` + `VI`) pinned viewer on
     /// caller-bound endpoints (replacing any previous pinned viewer).
     #[allow(
@@ -474,6 +476,9 @@ pub(crate) struct SessionHandle {
     pub(crate) harness_session: Option<Arc<ScreenShareHandle>>,
     /// Active agent-authorized dual-channel (`VO` + `VI`) pinned viewer.
     pub(crate) pinned_viewer: Arc<Mutex<Option<PinnedViewerHandle>>>,
+    /// In-memory flight recorder shared by every pinned viewer this app presents, so the
+    /// bundle export carries the viewer trace across reconnects.
+    pub(crate) viewer_telemetry: Arc<TelemetryHub>,
     pub(crate) seat_client: Option<UnixSeatClient>,
     pub(crate) app: AppHandle<ViewerState>,
     _poll_guard: Arc<SeatPollGuard>,
@@ -506,6 +511,7 @@ impl SessionHandle {
             host,
             harness_session,
             pinned_viewer: Arc::new(Mutex::new(None)),
+            viewer_telemetry: Arc::new(TelemetryHub::in_memory()),
             seat_client,
             app,
             _poll_guard: Arc::new(SeatPollGuard {
@@ -585,6 +591,7 @@ impl SessionHandle {
             prepared,
             answer,
             Arc::clone(&self.host) as Arc<dyn ScreenShareHost>,
+            Some(Arc::clone(&self.viewer_telemetry)),
         )?;
         self.install_pinned_viewer(&grant, handle);
         Ok(grant)
@@ -604,6 +611,7 @@ impl SessionHandle {
             &grant,
             transport,
             Arc::clone(&self.host) as Arc<dyn ScreenShareHost>,
+            Some(Arc::clone(&self.viewer_telemetry)),
         )?;
         self.install_pinned_viewer(&grant, handle);
         Ok(())
@@ -1102,7 +1110,7 @@ impl ViewerState {
             telemetry: StreamTelemetry {
                 peer_label: "maybe (192.168.0.65)".into(),
                 transport_label: "Wi-Fi 6 Direct LAN (QUIC Media)".into(),
-                route: LinkRoute::default(),
+                route: LinkRoute::live(CarrierTier::DirectLan, NetworkPath::DirectLan),
                 codec_label: "HEVC 4:2:0 HW".into(),
                 gpu_label: "Zero-Copy IOSurface / DMA-BUF + Nv12Renderer".into(),
                 width: 1920,
@@ -1155,7 +1163,8 @@ impl ViewerState {
     pub(crate) fn scene_viewer_degraded() -> Self {
         let mut s = Self::scene_viewer_live();
         s.status = ConnectionStatus::Degraded;
-        s.telemetry.route = LinkRoute::new(CarrierTier::TailnetDirect, false);
+        s.telemetry.route =
+            LinkRoute::live(CarrierTier::TailscaleDirect, NetworkPath::TailscaleDirect);
         s.telemetry.transport_label = "Tailscale Direct P2P (FEC 12.5%)".into();
         s.telemetry.fps = 60.0;
         s.telemetry.bitrate_mbps = 9.2;
@@ -1165,51 +1174,149 @@ impl ViewerState {
         s
     }
 
-    /// Relayed session in default-on `CappedRecovery` with the waterfall HUD open (ADR-006).
+    /// `Iroh Relay` session in default-on `CappedRecovery` with the waterfall HUD open and a
+    /// `netem_loss_2pct` stress run armed (ADR-006).
     #[must_use]
     pub(crate) fn scene_viewer_relayed() -> Self {
         let mut s = Self::scene_viewer_live();
-        s.telemetry.route = LinkRoute::new(CarrierTier::IrohRelay, true);
+        s.telemetry.route = LinkRoute::live(
+            CarrierTier::IrohRelay {
+                capped_recovery: false,
+            },
+            NetworkPath::Unavailable,
+        );
         s.telemetry.transport_label = "Iroh Relay (sovereign, SPKI-pinned)".into();
         s.telemetry.fps = 30.0;
         s.telemetry.bitrate_mbps = 1.42;
         s.telemetry.abr_target_kbps = 1_500;
         s.telemetry.rtt_ms = 48.0;
         s.waterfall.visible = true;
-        for i in 0..40_u64 {
+        let _ = s.waterfall.start_stress(StressPreset::NetemLoss2Pct, 0);
+        for i in 0..40_u32 {
             let idle = i % 10 >= 7;
-            let _ = s.waterfall.record(WaterfallSample {
-                at_ms: i * 100,
+            let _ = s.waterfall.record(WaterfallSnapshot {
+                ts_us: u64::from(i) * 100_000,
+                wire_rtt_us: 44_000 + (i % 6) * 1000,
+                decode_us: 2_400,
+                present_to_vsync_us: 400,
+                total_to_vsync_us: 2_400 + 22_000 + 400,
+                bitrate_kbps: if idle { 0 } else { 1_100 + (i % 4) * 100 },
                 fps: if idle { 0.0 } else { 30.0 },
-                bitrate_mbps: if idle {
-                    0.0
-                } else {
-                    1.1 + (i % 4) as f64 * 0.1
-                },
-                rtt_ms: 44.0 + (i % 6) as f64,
-                decode_ms: 2.4,
-                gpu_ms: 0.4,
-                fec_recovered: i / 8,
-                capped: true,
+                carrier_tier: s.telemetry.route.tier,
+                relayed_low_bandwidth: true,
+                ..WaterfallSnapshot::default()
             });
         }
         s
     }
 
-    /// Record one waterfall bin from the current telemetry (kept at most once per 100 ms).
-    pub(crate) fn record_waterfall_sample(&mut self, at_ms: u64) -> bool {
+    /// Record one 10 Hz waterfall bin from the current telemetry and route (the recorder keeps
+    /// at most one sample per 100 ms). `ts_us` is `plugged_in_media::now_monotonic_us`.
+    pub(crate) fn record_waterfall_sample(&mut self, ts_us: u64) -> bool {
         let t = &self.telemetry;
-        let sample = WaterfallSample {
-            at_ms,
-            fps: t.fps,
-            bitrate_mbps: t.bitrate_mbps,
-            rtt_ms: t.rtt_ms,
-            decode_ms: t.decode_ms,
-            gpu_ms: t.gpu_ms,
-            fec_recovered: t.fec_recovered,
-            capped: t.route.capped_recovery(),
+        let us = |ms: f64| (ms * 1000.0).clamp(0.0, f64::from(u32::MAX)) as u32;
+        let decode_us = us(t.decode_ms);
+        let wire_rtt_us = us(t.rtt_ms);
+        let present_to_vsync_us = us(t.gpu_ms);
+        let sample = WaterfallSnapshot {
+            ts_us,
+            encode_us: 0,
+            wire_rtt_us,
+            decode_us,
+            present_to_vsync_us,
+            total_to_vsync_us: decode_us
+                .saturating_add(wire_rtt_us / 2)
+                .saturating_add(present_to_vsync_us),
+            bitrate_kbps: us(t.bitrate_mbps),
+            fps: t.fps as f32,
+            dropped_frames: 0,
+            picr_cursor_hz: 0.0,
+            carrier_tier: t.route.tier,
+            relayed_low_bandwidth: t.route.relayed_low_bandwidth,
+            active_stress_stage: self.waterfall.stress_stage(),
         };
         self.waterfall.record(sample)
+    }
+
+    /// 10 Hz viewer tick: apply the live pinned viewer's `(carrier_tier, network_path)` (when
+    /// a pinned viewer is attached) and record a waterfall bin while media is flowing.
+    /// Returns `true` only when something visible changed, so Rune skips idle relayouts.
+    pub(crate) fn on_wan_tick(
+        &mut self,
+        link: Option<(CarrierTier, NetworkPath)>,
+        now_us: u64,
+    ) -> bool {
+        let mut changed = false;
+        if let Some((tier, path)) = link {
+            let route = LinkRoute::live(tier, path);
+            if route != self.telemetry.route {
+                self.telemetry.route = route;
+                changed = true;
+            }
+        }
+        if self.status == ConnectionStatus::Waiting {
+            return changed;
+        }
+        let recorded = self.record_waterfall_sample(now_us);
+        changed || (recorded && self.waterfall.visible)
+    }
+
+    /// Start a stress preset: armed locally (HUD stage) and sent to the host as `STRS`.
+    pub(crate) fn start_stress(&mut self, preset: StressPreset) {
+        let directive = self
+            .waterfall
+            .start_stress(preset, plugged_in_media::now_monotonic_us());
+        self.notice = Some(format!(
+            "Stress preset {} armed (host applies it only with diagnostics_stress).",
+            preset.as_str()
+        ));
+        if let Some(sess) = &self.session {
+            sess.send(SessionCommand::Stress(directive));
+        }
+    }
+
+    /// Stop any stress run locally and on the host.
+    pub(crate) fn stop_stress(&mut self) {
+        let directive = self.waterfall.stop_stress();
+        self.notice = Some("Stress run stopped.".into());
+        if let Some(sess) = &self.session {
+            sess.send(SessionCommand::Stress(directive));
+        }
+    }
+
+    /// Export the flight-recorder bundle (`--flight-out` with a `.bundle.json` extension if
+    /// configured, otherwise `/tmp/plugged-in-flight-bundle-<epoch_secs>.json`).
+    pub(crate) fn export_flight_bundle(&mut self) -> PathBuf {
+        let path = self.flight_out_path.as_ref().map_or_else(
+            || {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                PathBuf::from(format!("/tmp/plugged-in-flight-bundle-{ts}.json"))
+            },
+            |p| p.with_extension("bundle.json"),
+        );
+        let session_id = self.seat_viewer.as_ref().map(|v| v.session_id.clone());
+        let snapshot = self
+            .waterfall
+            .bundle_snapshot(&self.telemetry.route, session_id);
+        let bins = snapshot.waterfall.len();
+        if let Some(sess) = &self.session {
+            self.notice = Some(format!(
+                "Exporting flight-recorder bundle ({bins} waterfall bins) to {}...",
+                path.display()
+            ));
+            sess.send(SessionCommand::ExportFlightBundle {
+                path: path.clone(),
+                snapshot: Box::new(snapshot),
+            });
+        } else {
+            self.notice = Some(format!(
+                "Flight-recorder bundle export requested -> {} ({bins} bins, fixture mode)",
+                path.display()
+            ));
+        }
+        path
     }
 
     #[must_use]
@@ -1380,5 +1487,77 @@ mod tests {
         let custom = PathBuf::from("/tmp/custom-flight-test.jsonl");
         st.flight_out_path = Some(custom.clone());
         assert_eq!(st.dump_flight_recorder("hotkey"), custom);
+    }
+
+    #[test]
+    fn wan_tick_applies_live_carrier_tier_and_records_at_10hz() {
+        let mut st = ViewerState::scene_viewer_live();
+        // Live pinned viewer reports an `iroh` HTTPS relay: route flips to capped recovery.
+        let relay = Some((
+            CarrierTier::IrohRelay {
+                capped_recovery: false,
+            },
+            NetworkPath::Unavailable,
+        ));
+        assert!(st.on_wan_tick(relay.clone(), 1_000_000));
+        assert!(st.telemetry.route.capped_recovery());
+        assert_eq!(
+            st.telemetry.route.tier,
+            CarrierTier::IrohRelay {
+                capped_recovery: true
+            }
+        );
+        assert_eq!(st.waterfall.recorded_len(), 1);
+        // Same route inside the same 100 ms bin with the HUD hidden: no relayout.
+        assert!(!st.on_wan_tick(relay.clone(), 1_050_000));
+        assert_eq!(st.waterfall.recorded_len(), 1);
+        // Next bin with the HUD visible: recorded and redrawn.
+        st.waterfall.visible = true;
+        assert!(st.on_wan_tick(relay, 1_100_000));
+        assert_eq!(st.waterfall.recorded_len(), 2);
+        assert!(
+            st.waterfall
+                .samples()
+                .iter()
+                .all(|s| s.relayed_low_bandwidth)
+        );
+
+        // Back on a direct path the pill disappears.
+        assert!(st.on_wan_tick(
+            Some((CarrierTier::IrohDirect, NetworkPath::Unavailable)),
+            1_200_000
+        ));
+        assert!(!st.telemetry.route.capped_recovery());
+
+        // No media while waiting: route still tracked, no waterfall bins.
+        st.status = ConnectionStatus::Waiting;
+        let before = st.waterfall.recorded_len();
+        let _ = st.on_wan_tick(None, 9_000_000);
+        assert_eq!(st.waterfall.recorded_len(), before);
+    }
+
+    #[test]
+    fn stress_and_bundle_export_work_in_fixture_mode() {
+        let mut st = ViewerState::scene_viewer_live();
+        st.start_stress(StressPreset::PathRoam);
+        assert_eq!(
+            st.waterfall.stress_stage(),
+            plugged_in_session::StressStage::PathRoam
+        );
+        st.stop_stress();
+        assert_eq!(
+            st.waterfall.stress_stage(),
+            plugged_in_session::StressStage::Idle
+        );
+
+        let path = st.export_flight_bundle();
+        let path_str = path.to_string_lossy();
+        assert!(path_str.starts_with("/tmp/plugged-in-flight-bundle-"));
+        assert!(path_str.ends_with(".json"));
+        st.flight_out_path = Some(PathBuf::from("/tmp/viewer.flight.jsonl"));
+        assert_eq!(
+            st.export_flight_bundle(),
+            PathBuf::from("/tmp/viewer.flight.bundle.json")
+        );
     }
 }

@@ -84,6 +84,17 @@ impl Paint {
         self.k.c.info
     }
 
+    /// Muted badge colours for inactive states (idle carrier, idle stress).
+    #[must_use]
+    pub(crate) fn neutral(self) -> StateColors {
+        StateColors {
+            bg: self.bg_subtle(),
+            fg: self.muted(),
+            border: self.border(),
+            icon: self.muted(),
+        }
+    }
+
     #[must_use]
     pub(crate) fn title(self) -> TextStyle {
         TextStyle {

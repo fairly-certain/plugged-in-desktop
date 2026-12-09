@@ -21,9 +21,10 @@ use rune_kit::{Button, ButtonVariant, TextInput};
 
 use crate::geometry::{fit_rect, local_to_stream_norm};
 use crate::keymap::keycode_to_hid;
-use crate::link_hud::{
-    CAPPED_RECOVERY_MAX_FPS, CAPPED_RECOVERY_MAX_MBPS, CarrierTier, LinkRoute, WaterfallSample,
-};
+use plugged_in_protocol::{CarrierTier, StressPreset};
+use plugged_in_session::{StressStage, WaterfallSnapshot};
+
+use crate::link_hud::{CAPPED_RECOVERY_MAX_FPS, CAPPED_RECOVERY_MAX_MBPS, LinkRoute, breaches_cap};
 use crate::state::{ConnectionStatus, HostSourceMode, SessionCommand, ShellTab, ViewerState};
 use crate::theme::{METRICS, Paint};
 
@@ -67,6 +68,13 @@ pub(crate) fn handle_shortcut(state: &mut ViewerState, ev: &KeyEvent, tx: &mut T
         state.waterfall.toggle();
         return true;
     }
+    if ev.mods.shift
+        && let Some(action) = ['r', 'n', 'k', 'x', 'e']
+            .into_iter()
+            .find(|c| ev.is_command(*c))
+    {
+        return apply_stress_hotkey(state, action);
+    }
     if ev.is_command('t') {
         state.appearance = match state.appearance {
             ColorScheme::Dark => ColorScheme::Light,
@@ -75,6 +83,22 @@ pub(crate) fn handle_shortcut(state: &mut ViewerState, ev: &KeyEvent, tx: &mut T
         return true;
     }
     false
+}
+
+/// `Cmd/Ctrl+Shift+R|N|K` start the `path_roam` / `netem_loss_2pct` / `abr_keyframe_sweep`
+/// stress presets, `+X` stops the run, `+E` exports the flight-recorder bundle.
+fn apply_stress_hotkey(state: &mut ViewerState, key: char) -> bool {
+    match key {
+        'r' => state.start_stress(StressPreset::PathRoam),
+        'n' => state.start_stress(StressPreset::NetemLoss2Pct),
+        'k' => state.start_stress(StressPreset::AbrKeyframeSweep),
+        'x' => state.stop_stress(),
+        'e' => {
+            let _ = state.export_flight_bundle();
+        }
+        _ => return false,
+    }
+    true
 }
 
 fn badge(label: &str, fg: rune::Color, bg: rune::Color, p: Paint) -> El {
@@ -126,8 +150,8 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
         .child(text("Plugged-In").font(p.title()).color(p.text()))
         .child(tabs)
         .child(el().grow(1.0))
-        .child(carrier_badge(t.route, p))
-        .children(relayed_pill(t.route, p))
+        .child(carrier_badge(&t.route, p))
+        .children(relayed_pill(&t.route, p))
         .child(badge(
             &format!("RTT {:.1}ms", t.rtt_ms),
             p.text(),
@@ -137,18 +161,20 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
         .child(badge(focus_label, focus_colors.fg, focus_colors.bg, p))
 }
 
-/// Carrier tier badge (`Direct LAN` / `Tailnet Direct` / `Iroh P2P` / `Iroh Relay`).
-fn carrier_badge(route: LinkRoute, p: Paint) -> El {
+/// Live carrier tier badge (`Direct LAN` / `Tailscale Direct` / `Tailscale Relay` /
+/// `Iroh Direct` / `Iroh Relay` / `Unavailable`).
+fn carrier_badge(route: &LinkRoute, p: Paint) -> El {
     let colors = match route.tier {
         CarrierTier::DirectLan => p.success(),
-        CarrierTier::TailnetDirect | CarrierTier::IrohDirect => p.info(),
-        CarrierTier::IrohRelay => p.warning(),
+        CarrierTier::TailscaleDirect | CarrierTier::IrohDirect => p.info(),
+        CarrierTier::TailscaleRelay | CarrierTier::IrohRelay { .. } => p.warning(),
+        CarrierTier::Idle | CarrierTier::Unavailable => p.neutral(),
     };
-    badge(route.tier.label(), colors.fg, colors.bg, p).key("carrier-tier-badge")
+    badge(route.label(), colors.fg, colors.bg, p).key("carrier-tier-badge")
 }
 
 /// `Relayed · Low-Bandwidth` pill, present only while `CappedRecovery` is active.
-fn relayed_pill(route: LinkRoute, p: Paint) -> Option<El> {
+fn relayed_pill(route: &LinkRoute, p: Paint) -> Option<El> {
     let label = route.recovery_pill()?;
     let colors = p.warning();
     Some(
@@ -173,8 +199,8 @@ fn waterfall_bar_height(value: f64, full_scale: f64, max_px: f32) -> f32 {
 fn waterfall_lane(
     title: &str,
     key: &'static str,
-    samples: &[WaterfallSample],
-    metric: fn(&WaterfallSample) -> f64,
+    samples: &[WaterfallSnapshot],
+    metric: fn(&WaterfallSnapshot) -> f64,
     full_scale: f64,
     color: rune::Color,
     p: Paint,
@@ -182,8 +208,10 @@ fn waterfall_lane(
     const LANE_PX: f32 = 28.0;
     let mut bars = row().gap(1.0).items_end().h(LANE_PX);
     for sample in samples {
-        let fill = if sample.breaches_cap() {
+        let fill = if breaches_cap(sample) {
             p.warning().fg
+        } else if sample.active_stress_stage != StressStage::Idle {
+            p.k.c.danger.fg
         } else {
             color
         };
@@ -202,11 +230,63 @@ fn waterfall_lane(
         .child(bars)
 }
 
+/// Stress preset buttons + stop + flight-recorder bundle export.
+fn stress_controls(stage: StressStage, p: Paint) -> El {
+    let preset_button = |label: &'static str, key: &'static str, preset: StressPreset| {
+        let active = stage.as_str() == preset.as_str();
+        Button::new(label)
+            .variant(if active {
+                ButtonVariant::Contrast
+            } else {
+                ButtonVariant::Neutral
+            })
+            .on_press(move |s: &mut ViewerState| s.start_stress(preset))
+            .build(p.k)
+            .key(key)
+    };
+    row()
+        .key("stress-controls")
+        .gap(METRICS.gap_sm)
+        .items_center()
+        .child(preset_button(
+            "Path roam",
+            "stress-path-roam",
+            StressPreset::PathRoam,
+        ))
+        .child(preset_button(
+            "Netem 2%",
+            "stress-netem-loss-2pct",
+            StressPreset::NetemLoss2Pct,
+        ))
+        .child(preset_button(
+            "ABR sweep",
+            "stress-abr-keyframe-sweep",
+            StressPreset::AbrKeyframeSweep,
+        ))
+        .child(
+            Button::new("Stop")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut ViewerState| s.stop_stress())
+                .build(p.k)
+                .key("stress-stop"),
+        )
+        .child(
+            Button::new("Export bundle")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut ViewerState| {
+                    let _ = s.export_flight_bundle();
+                })
+                .build(p.k)
+                .key("flight-bundle-export"),
+        )
+}
+
 /// Toggleable 10 Hz waterfall diagnostics / stress HUD (Cmd/Ctrl+Shift+L).
 fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
-    let samples: Vec<WaterfallSample> = state.waterfall.samples().copied().collect();
+    let samples = state.waterfall.samples();
     let summary = state.waterfall.summary();
-    let route = state.telemetry.route;
+    let stress = state.waterfall.stress_snapshot();
+    let route = &state.telemetry.route;
     let (bitrate_scale, fps_scale) = if route.capped_recovery() {
         (
             CAPPED_RECOVERY_MAX_MBPS * 1.5,
@@ -223,11 +303,12 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
             "CappedRecovery ON: <= {CAPPED_RECOVERY_MAX_MBPS:.1} Mbps, <= {CAPPED_RECOVERY_MAX_FPS:.0} fps, idle skip 0.0 Mbps, clipboard HardNoRelay"
         )
     } else {
-        "CappedRecovery off (direct carrier)".to_owned()
+        format!("CappedRecovery off ({})", route.tier.slug())
     };
-    let stress_line = format!(
-        "{} bins @ 10 Hz | fps avg {:.1} | peak {:.2} Mbps | RTT p50 {:.1} / p99 {:.1} ms | idle bins {} | cap breaches {}",
+    let summary_line = format!(
+        "{} bins @ 10 Hz ({} held) | fps avg {:.1} | peak {:.2} Mbps | RTT p50 {:.1} / p99 {:.1} ms | idle bins {} | cap breaches {}",
         summary.samples,
+        state.waterfall.recorded_len(),
         summary.fps_mean,
         summary.bitrate_peak_mbps,
         summary.rtt_p50_ms,
@@ -235,15 +316,28 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
         summary.idle_bins,
         summary.cap_breaches,
     );
+    let stress_line = format!(
+        "stress {} | dropped {} delayed {} passed {} | tier switches {} | keyframes {} | Cmd/Ctrl+Shift+R/N/K start, X stop, E export",
+        stress.stage.as_str(),
+        stress.dropped,
+        stress.delayed,
+        stress.passed,
+        stress.tier_switches,
+        stress.keyframe_requests,
+    );
     let breach_colors = if summary.cap_breaches == 0 {
         p.success()
     } else {
         p.warning()
     };
+    let stage_colors = if stress.stage == StressStage::Idle {
+        p.neutral()
+    } else {
+        p.k.c.danger
+    };
 
     col()
         .key("waterfall-hud")
-        .inert()
         .absolute(20.0, 124.0)
         .fill(p.bg_panel())
         .border(1.0, p.border())
@@ -266,14 +360,23 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
                     breach_colors.fg,
                     breach_colors.bg,
                     p,
-                )),
+                ))
+                .child(
+                    badge(
+                        &format!("STRESS {}", stress.stage.as_str()),
+                        stage_colors.fg,
+                        stage_colors.bg,
+                        p,
+                    )
+                    .key("stress-stage-badge"),
+                ),
         )
         .child(text(caps_line).font(p.mono_metric()).color(p.muted()))
         .child(waterfall_lane(
             "bitrate Mbps",
             "waterfall-lane-bitrate",
             &samples,
-            |s| s.bitrate_mbps,
+            |s| f64::from(s.bitrate_kbps) / 1000.0,
             bitrate_scale,
             p.info().fg,
             p,
@@ -282,7 +385,7 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
             "fps",
             "waterfall-lane-fps",
             &samples,
-            |s| s.fps,
+            |s| f64::from(s.fps),
             fps_scale,
             p.success().fg,
             p,
@@ -291,12 +394,23 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
             "RTT ms",
             "waterfall-lane-rtt",
             &samples,
-            |s| s.rtt_ms,
+            |s| f64::from(s.wire_rtt_us) / 1000.0,
             200.0,
             p.muted(),
             p,
         ))
-        .child(text(stress_line).font(p.mono_metric()).color(p.text()))
+        .child(waterfall_lane(
+            "total-to-vsync ms",
+            "waterfall-lane-total",
+            &samples,
+            |s| f64::from(s.total_to_vsync_us) / 1000.0,
+            100.0,
+            p.text(),
+            p,
+        ))
+        .child(text(summary_line).font(p.mono_metric()).color(p.text()))
+        .child(text(stress_line).font(p.mono_metric()).color(p.muted()))
+        .child(stress_controls(stress.stage, p))
 }
 
 fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
@@ -349,8 +463,8 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
             p,
         ))
         .child(badge(zc_label, zc_colors.fg, zc_colors.bg, p))
-        .child(carrier_badge(t.route, p))
-        .children(relayed_pill(t.route, p))
+        .child(carrier_badge(&t.route, p))
+        .children(relayed_pill(&t.route, p))
         .child(
             col()
                 .gap(2.0)
@@ -444,6 +558,22 @@ fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx:
                     state.waterfall.toggle();
                 }
                 return true;
+            }
+            if *pressed && local_hud_mod && mods.shift {
+                let stress_key = match key {
+                    PhysicalKeyCode::KeyR => Some('r'),
+                    PhysicalKeyCode::KeyN => Some('n'),
+                    PhysicalKeyCode::KeyK => Some('k'),
+                    PhysicalKeyCode::KeyX => Some('x'),
+                    PhysicalKeyCode::KeyE => Some('e'),
+                    _ => None,
+                };
+                if let Some(c) = stress_key {
+                    if !tx.key_repeat() {
+                        let _ = apply_stress_hotkey(state, c);
+                    }
+                    return true;
+                }
             }
             if *pressed && local_hud_mod && mods.shift && *key == PhysicalKeyCode::KeyD {
                 if !tx.key_repeat() {
@@ -1657,6 +1787,22 @@ mod tests {
             assert!(rt.find(key).is_some(), "missing {key}");
         }
         assert_eq!(rt.state.waterfall.summary().cap_breaches, 0);
+        for key in [
+            "waterfall-lane-total",
+            "stress-stage-badge",
+            "stress-controls",
+            "stress-path-roam",
+            "stress-netem-loss-2pct",
+            "stress-abr-keyframe-sweep",
+            "stress-stop",
+            "flight-bundle-export",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        assert_eq!(
+            rt.state.waterfall.stress_stage(),
+            StressStage::NetemLoss2Pct
+        );
     }
 
     #[test]
@@ -1674,7 +1820,8 @@ mod tests {
 
         rt.state.waterfall.toggle();
         assert!(rt.state.record_waterfall_sample(0));
-        assert!(!rt.state.record_waterfall_sample(50));
+        assert!(!rt.state.record_waterfall_sample(50_000));
+        assert!(rt.state.record_waterfall_sample(100_000));
         let _ = rt.frame(0.0);
         assert!(rt.find("waterfall-hud").is_some());
     }

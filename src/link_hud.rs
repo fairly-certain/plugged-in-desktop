@@ -1,113 +1,100 @@
-//! Carrier tier badge, `Relayed · Low-Bandwidth` capped-recovery pill and the toggleable
-//! 10 Hz Waterfall Diagnostics / Stress HUD (ADR-006).
+//! Carrier tier badge, `Relayed · Low-Bandwidth` capped-recovery pill, the toggleable
+//! 10 Hz Waterfall Diagnostics / Stress HUD and the flight-recorder bundle export (ADR-006).
 //!
-//! Pure state only: no I/O, no clocks. The viewer feeds it the transport kind reported by
-//! `plugged-in-session` (or a canonical [`NetworkPath`]) and periodic stats snapshots.
+//! Thin state over the canonical `plugged-in` Wave 6 types: [`CarrierTier`] /
+//! [`is_https_relayed`] from `plugged-in-protocol`, and [`WaterfallRecorder`] /
+//! [`StressController`] / [`export_flight_recorder_bundle_json`] from `plugged-in-session`.
+//! No I/O and no clocks: the viewer loop feeds it the live pinned viewer's
+//! `(carrier_tier, network_path)` plus a monotonic timestamp every 100 ms.
 
-use std::collections::VecDeque;
+use std::sync::Arc;
 
-use plugged_in_protocol::NetworkPath;
-use plugged_in_session::SessionTransportKind;
+use plugged_in_protocol::{
+    CarrierTier, NetworkPath, RELAYED_LOW_BANDWIDTH_LABEL, RELAYED_MAX_BITRATE_BPS,
+    RELAYED_MAX_FPS, RelayFallbackPolicy, StressDirective, StressPreset, is_https_relayed,
+};
+use plugged_in_session::telemetry::TraceEvent;
+use plugged_in_session::{
+    FlightBundleInput, SessionTransportKind, StressController, StressSnapshot, StressStage,
+    WaterfallRecorder, WaterfallSnapshot, export_flight_recorder_bundle_json,
+};
 
-/// `CappedRecovery` video bitrate ceiling while media is relayed (ADR-006 §5).
-pub(crate) const CAPPED_RECOVERY_MAX_MBPS: f64 = 1.5;
-/// `CappedRecovery` frame-rate ceiling while media is relayed (ADR-006 §5).
-pub(crate) const CAPPED_RECOVERY_MAX_FPS: f64 = 30.0;
-/// Exact HUD pill text every viewer shows while capped (U+00B7 middle dot).
-pub(crate) const RELAYED_LOW_BANDWIDTH_LABEL: &str = "Relayed · Low-Bandwidth";
-/// Waterfall bin width: one sample per 100 ms (10 Hz).
-pub(crate) const WATERFALL_SAMPLE_INTERVAL_MS: u64 = 100;
-/// Waterfall history depth: 5 s at 10 Hz.
-pub(crate) const WATERFALL_CAPACITY: usize = 50;
-/// Floating-point slack when checking a sample against the caps.
-const CAP_EPSILON: f64 = 0.05;
+/// `CappedRecovery` video bitrate ceiling while media is relayed over HTTPS/TCP.
+pub(crate) const CAPPED_RECOVERY_MAX_MBPS: f64 = RELAYED_MAX_BITRATE_BPS as f64 / 1_000_000.0;
+/// `CappedRecovery` frame-rate ceiling while media is relayed over HTTPS/TCP.
+pub(crate) const CAPPED_RECOVERY_MAX_FPS: f64 = RELAYED_MAX_FPS as f64;
+/// Waterfall bars drawn in the HUD: the last 5 s at 10 Hz. The recorder itself keeps 60 s
+/// (`plugged_in_session::stress::WATERFALL_CAPACITY`) for the bundle export.
+pub(crate) const WATERFALL_VIEW_BINS: usize = 50;
+/// Slack (kbps) when checking a sample against the bitrate cap.
+const CAP_KBPS_EPSILON: u32 = 50;
+/// Slack (fps) when checking a sample against the frame-rate cap.
+const CAP_FPS_EPSILON: f32 = 0.05;
+/// Relay fallback policy this viewer runs (Locked Decision 3 default).
+const RELAY_POLICY: RelayFallbackPolicy = RelayFallbackPolicy::CappedRecovery;
 
-/// Media carrier tier (ADR-006 §4). Additive to the frozen 6-state [`NetworkPath`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub(crate) enum CarrierTier {
-    #[default]
-    DirectLan,
-    TailnetDirect,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "reported once the Stage 2 plugged-in pin exposes iroh carriers"
-        )
-    )]
-    IrohDirect,
-    IrohRelay,
-}
-
-impl CarrierTier {
-    #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::DirectLan => "Direct LAN",
-            Self::TailnetDirect => "Tailnet Direct",
-            Self::IrohDirect => "Iroh P2P",
-            Self::IrohRelay => "Iroh Relay",
-        }
-    }
-}
-
-/// Carrier tier plus whether the media path is relayed (DERP, peer relay or `iroh` relay).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Live media route: carrier tier, canonical network path, and whether `CappedRecovery`
+/// (`Relayed · Low-Bandwidth`) is active.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LinkRoute {
     pub(crate) tier: CarrierTier,
-    pub(crate) relayed: bool,
+    pub(crate) path: NetworkPath,
+    pub(crate) relayed_low_bandwidth: bool,
+}
+
+impl Default for LinkRoute {
+    fn default() -> Self {
+        Self::live(CarrierTier::Unavailable, NetworkPath::Unavailable)
+    }
 }
 
 impl LinkRoute {
+    /// Route reported by the live pinned viewer (`PinnedViewerHandle::carrier_tier` +
+    /// `network_path`). `IrohRelay` carries `capped_recovery` while clamped.
     #[must_use]
-    pub(crate) const fn new(tier: CarrierTier, relayed: bool) -> Self {
+    pub(crate) fn live(tier: CarrierTier, path: NetworkPath) -> Self {
+        let relayed_low_bandwidth =
+            RELAY_POLICY == RelayFallbackPolicy::CappedRecovery && is_https_relayed(tier, &path);
         Self {
-            tier,
-            relayed: relayed || matches!(tier, CarrierTier::IrohRelay),
+            tier: tier.with_capped_recovery(relayed_low_bandwidth),
+            path,
+            relayed_low_bandwidth,
         }
     }
 
-    /// Map the transport kind `plugged-in-session` reports today.
+    /// Fallback for the CLI harness session, which only reports a [`SessionTransportKind`].
     #[must_use]
-    pub(crate) const fn from_session_kind(kind: SessionTransportKind) -> Self {
-        match kind {
-            SessionTransportKind::DirectLan => Self::new(CarrierTier::DirectLan, false),
-            SessionTransportKind::TailscaleDirect => Self::new(CarrierTier::TailnetDirect, false),
-            SessionTransportKind::DerpRelay => Self::new(CarrierTier::TailnetDirect, true),
+    pub(crate) fn from_session_kind(kind: SessionTransportKind) -> Self {
+        let path = match kind {
+            SessionTransportKind::DirectLan => NetworkPath::DirectLan,
+            SessionTransportKind::TailscaleDirect => NetworkPath::TailscaleDirect,
+            SessionTransportKind::DerpRelay => NetworkPath::TailscaleDerp {
+                region: String::new(),
+            },
+        };
+        Self::live(CarrierTier::from_network_path(&path), path)
+    }
+
+    /// Badge label (`Direct LAN` / `Tailscale Direct` / `Tailscale Relay` / `Iroh Direct` /
+    /// `Iroh Relay`). The capped state is shown by the separate pill, not the badge.
+    #[must_use]
+    pub(crate) const fn label(&self) -> &'static str {
+        match self.tier {
+            CarrierTier::IrohRelay { .. } => "Iroh Relay",
+            other => other.display_label(),
         }
     }
 
-    /// Map a canonical `NetworkPath` (Tailscale-observed route). `Idle` / `Unavailable` carry
-    /// no media and return `None`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "fed by NetworkPath once the Stage 2 plugged-in pin reports it per session"
-        )
-    )]
+    /// `true` while relayed over HTTPS/TCP and clamped to `<= 1.5 Mbps` / `<= 30 fps`.
     #[must_use]
-    pub(crate) fn from_network_path(path: &NetworkPath) -> Option<Self> {
-        match path {
-            NetworkPath::DirectLan => Some(Self::new(CarrierTier::DirectLan, false)),
-            NetworkPath::TailscaleDirect => Some(Self::new(CarrierTier::TailnetDirect, false)),
-            NetworkPath::TailscalePeerRelay | NetworkPath::TailscaleDerp { .. } => {
-                Some(Self::new(CarrierTier::TailnetDirect, true))
-            }
-            NetworkPath::Idle | NetworkPath::Unavailable => None,
-        }
+    pub(crate) const fn capped_recovery(&self) -> bool {
+        self.relayed_low_bandwidth
     }
 
-    /// Default-on Tier 3B `CappedRecovery` applies whenever media is relayed.
+    /// Pill text shown while capped, `None` otherwise.
     #[must_use]
-    pub(crate) const fn capped_recovery(self) -> bool {
-        self.relayed
-    }
-
-    /// Pill text shown while capped, `None` on direct tiers.
-    #[must_use]
-    pub(crate) const fn recovery_pill(self) -> Option<&'static str> {
-        if self.capped_recovery() {
+    pub(crate) const fn recovery_pill(&self) -> Option<&'static str> {
+        if self.relayed_low_bandwidth {
             Some(RELAYED_LOW_BANDWIDTH_LABEL)
         } else {
             None
@@ -115,30 +102,15 @@ impl LinkRoute {
     }
 }
 
-/// One 100 ms waterfall bin.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
-pub(crate) struct WaterfallSample {
-    pub(crate) at_ms: u64,
-    pub(crate) fps: f64,
-    pub(crate) bitrate_mbps: f64,
-    pub(crate) rtt_ms: f64,
-    pub(crate) decode_ms: f64,
-    pub(crate) gpu_ms: f64,
-    pub(crate) fec_recovered: u64,
-    pub(crate) capped: bool,
+/// `true` when `sample` was taken while capped and exceeds a cap.
+#[must_use]
+pub(crate) fn breaches_cap(sample: &WaterfallSnapshot) -> bool {
+    sample.relayed_low_bandwidth
+        && (sample.bitrate_kbps > RELAYED_MAX_BITRATE_BPS / 1000 + CAP_KBPS_EPSILON
+            || sample.fps > RELAYED_MAX_FPS as f32 + CAP_FPS_EPSILON)
 }
 
-impl WaterfallSample {
-    /// `true` when this sample was taken while capped and exceeds a cap.
-    #[must_use]
-    pub(crate) fn breaches_cap(&self) -> bool {
-        self.capped
-            && (self.bitrate_mbps > CAPPED_RECOVERY_MAX_MBPS + CAP_EPSILON
-                || self.fps > CAPPED_RECOVERY_MAX_FPS + CAP_EPSILON)
-    }
-}
-
-/// Aggregates over the current waterfall window.
+/// Aggregates over the visible waterfall window.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct WaterfallSummary {
     pub(crate) samples: usize,
@@ -150,11 +122,52 @@ pub(crate) struct WaterfallSummary {
     pub(crate) idle_bins: usize,
 }
 
+/// Everything the flight-recorder bundle needs from the UI side, captured at export time.
+#[derive(Debug, Clone)]
+pub(crate) struct FlightBundleSnapshot {
+    pub(crate) session_id: Option<String>,
+    pub(crate) route: LinkRoute,
+    pub(crate) waterfall: Vec<WaterfallSnapshot>,
+    pub(crate) stress: StressSnapshot,
+}
+
+impl FlightBundleSnapshot {
+    /// `SCHEMA.md` `schema_version: 1` bundle JSON with the viewer's trace events attached.
+    #[must_use]
+    pub(crate) fn to_json(&self, trace_events: &[TraceEvent], ts_unix_s: u64) -> String {
+        export_flight_recorder_bundle_json(&FlightBundleInput {
+            experiment_id: "desktop-flight-recorder",
+            session_id: self.session_id.as_deref(),
+            role: "viewer",
+            dial_direction: "viewer_dials_host",
+            network_path: self.route.path.clone(),
+            carrier_tier: self.route.tier,
+            waterfall: &self.waterfall,
+            stress: self.stress,
+            trace_events,
+            stuck_keys: 0,
+            ts_unix_s,
+        })
+    }
+}
+
 /// Toggleable 10 Hz waterfall diagnostics and stress HUD.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug)]
 pub(crate) struct WaterfallHud {
     pub(crate) visible: bool,
-    samples: VecDeque<WaterfallSample>,
+    recorder: WaterfallRecorder,
+    /// Local mirror of the stress run (the host applies the `STRS` directive itself).
+    stress: Arc<StressController>,
+}
+
+impl Default for WaterfallHud {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            recorder: WaterfallRecorder::default(),
+            stress: StressController::new_shared(),
+        }
+    }
 }
 
 impl WaterfallHud {
@@ -162,57 +175,90 @@ impl WaterfallHud {
         self.visible = !self.visible;
     }
 
-    /// Record a sample, keeping at most one per 100 ms bin. Returns `true` when stored.
-    pub(crate) fn record(&mut self, sample: WaterfallSample) -> bool {
-        if let Some(last) = self.samples.back()
-            && sample.at_ms < last.at_ms.saturating_add(WATERFALL_SAMPLE_INTERVAL_MS)
-        {
-            return false;
-        }
-        if self.samples.len() == WATERFALL_CAPACITY {
-            self.samples.pop_front();
-        }
-        self.samples.push_back(sample);
-        true
+    /// Record a sample (10 Hz gated by the recorder). Advances time-driven stress presets and
+    /// stamps the active stress stage. Returns `true` when stored.
+    pub(crate) fn record(&mut self, mut sample: WaterfallSnapshot) -> bool {
+        self.stress.tick(sample.ts_us);
+        sample.active_stress_stage = self.stress.stage();
+        self.recorder.record(sample)
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.samples.clear();
+    /// The last [`WATERFALL_VIEW_BINS`] samples, oldest first.
+    #[must_use]
+    pub(crate) fn samples(&self) -> Vec<WaterfallSnapshot> {
+        let mut all = self.recorder.to_vec();
+        let skip = all.len().saturating_sub(WATERFALL_VIEW_BINS);
+        all.drain(..skip);
+        all
     }
 
-    /// Samples oldest first.
-    pub(crate) fn samples(&self) -> impl Iterator<Item = &WaterfallSample> {
-        self.samples.iter()
+    /// Total samples held for export (up to 60 s).
+    #[must_use]
+    pub(crate) fn recorded_len(&self) -> usize {
+        self.recorder.len()
     }
 
     #[must_use]
     pub(crate) fn summary(&self) -> WaterfallSummary {
-        let n = self.samples.len();
+        let samples = self.samples();
+        let n = samples.len();
         if n == 0 {
             return WaterfallSummary::default();
         }
-        let mut rtts: Vec<f64> = self.samples.iter().map(|s| s.rtt_ms).collect();
-        rtts.sort_by(f64::total_cmp);
+        let mut rtts: Vec<u32> = samples.iter().map(|s| s.wire_rtt_us).collect();
+        rtts.sort_unstable();
         let pct = |q: f64| -> f64 {
             let idx = ((n - 1) as f64 * q).round() as usize;
-            rtts[idx.min(n - 1)]
+            f64::from(rtts[idx.min(n - 1)]) / 1000.0
         };
         WaterfallSummary {
             samples: n,
-            fps_mean: self.samples.iter().map(|s| s.fps).sum::<f64>() / n as f64,
-            bitrate_peak_mbps: self
-                .samples
+            fps_mean: samples.iter().map(|s| f64::from(s.fps)).sum::<f64>() / n as f64,
+            bitrate_peak_mbps: samples
                 .iter()
-                .map(|s| s.bitrate_mbps)
+                .map(|s| f64::from(s.bitrate_kbps) / 1000.0)
                 .fold(0.0, f64::max),
             rtt_p50_ms: pct(0.50),
             rtt_p99_ms: pct(0.99),
-            cap_breaches: self.samples.iter().filter(|s| s.breaches_cap()).count(),
-            idle_bins: self
-                .samples
-                .iter()
-                .filter(|s| s.bitrate_mbps <= f64::EPSILON)
-                .count(),
+            cap_breaches: samples.iter().filter(|s| breaches_cap(s)).count(),
+            idle_bins: samples.iter().filter(|s| s.bitrate_kbps == 0).count(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn stress_stage(&self) -> StressStage {
+        self.stress.stage()
+    }
+
+    #[must_use]
+    pub(crate) fn stress_snapshot(&self) -> StressSnapshot {
+        self.stress.snapshot()
+    }
+
+    /// Arm `preset` locally and return the `STRS` directive to send to the host.
+    pub(crate) fn start_stress(&self, preset: StressPreset, now_us: u64) -> StressDirective {
+        self.stress.start_preset(preset, now_us);
+        StressDirective::Start { preset }
+    }
+
+    /// Stop any local stress run and return the `STRS` stop directive for the host.
+    pub(crate) fn stop_stress(&self) -> StressDirective {
+        self.stress.stop();
+        StressDirective::Stop
+    }
+
+    /// Capture the bundle inputs (full 60 s waterfall, stress state, live route).
+    #[must_use]
+    pub(crate) fn bundle_snapshot(
+        &self,
+        route: &LinkRoute,
+        session_id: Option<String>,
+    ) -> FlightBundleSnapshot {
+        FlightBundleSnapshot {
+            session_id,
+            route: route.clone(),
+            waterfall: self.recorder.to_vec(),
+            stress: self.stress.snapshot(),
         }
     }
 }
@@ -221,91 +267,85 @@ impl WaterfallHud {
 mod tests {
     use super::*;
 
-    fn sample(at_ms: u64, bitrate: f64, fps: f64, capped: bool) -> WaterfallSample {
-        WaterfallSample {
-            at_ms,
+    fn sample(ts_ms: u64, kbps: u32, fps: f32, relayed: bool) -> WaterfallSnapshot {
+        WaterfallSnapshot {
+            ts_us: ts_ms * 1000,
+            wire_rtt_us: u32::try_from(ts_ms * 10).unwrap_or(u32::MAX),
+            bitrate_kbps: kbps,
             fps,
-            bitrate_mbps: bitrate,
-            rtt_ms: at_ms as f64 / 100.0,
-            capped,
-            ..WaterfallSample::default()
+            relayed_low_bandwidth: relayed,
+            ..WaterfallSnapshot::default()
         }
     }
 
     #[test]
-    fn relayed_routes_enter_capped_recovery_with_exact_pill_text() {
-        let derp = LinkRoute::from_session_kind(SessionTransportKind::DerpRelay);
-        assert_eq!(derp.tier, CarrierTier::TailnetDirect);
-        assert!(derp.capped_recovery());
-        assert_eq!(derp.recovery_pill(), Some("Relayed · Low-Bandwidth"));
-
-        let iroh_relay = LinkRoute::new(CarrierTier::IrohRelay, false);
+    fn https_relayed_routes_enter_capped_recovery_with_exact_pill_text() {
+        let iroh_relay = LinkRoute::live(
+            CarrierTier::IrohRelay {
+                capped_recovery: false,
+            },
+            NetworkPath::Unavailable,
+        );
         assert!(iroh_relay.capped_recovery());
+        assert_eq!(
+            iroh_relay.tier,
+            CarrierTier::IrohRelay {
+                capped_recovery: true
+            }
+        );
+        assert_eq!(iroh_relay.recovery_pill(), Some("Relayed · Low-Bandwidth"));
+        assert_eq!(iroh_relay.label(), "Iroh Relay");
 
-        for kind in [
-            SessionTransportKind::DirectLan,
-            SessionTransportKind::TailscaleDirect,
+        let derp = LinkRoute::from_session_kind(SessionTransportKind::DerpRelay);
+        assert_eq!(derp.tier, CarrierTier::TailscaleRelay);
+        assert!(derp.capped_recovery());
+
+        // UDP peer relay and every direct tier stay uncapped.
+        for (tier, path) in [
+            (CarrierTier::TailscaleRelay, NetworkPath::TailscalePeerRelay),
+            (CarrierTier::DirectLan, NetworkPath::DirectLan),
+            (CarrierTier::TailscaleDirect, NetworkPath::TailscaleDirect),
+            (CarrierTier::IrohDirect, NetworkPath::Unavailable),
         ] {
-            let route = LinkRoute::from_session_kind(kind);
-            assert!(!route.capped_recovery());
+            let route = LinkRoute::live(tier, path);
+            assert!(!route.capped_recovery(), "{tier:?}");
             assert_eq!(route.recovery_pill(), None);
         }
-        assert!(!LinkRoute::new(CarrierTier::IrohDirect, false).capped_recovery());
     }
 
     #[test]
-    fn network_path_maps_to_carrier_and_relay_flag() {
-        let derp = NetworkPath::TailscaleDerp {
-            region: "lhr".into(),
-        };
-        assert_eq!(
-            LinkRoute::from_network_path(&derp),
-            Some(LinkRoute::new(CarrierTier::TailnetDirect, true))
-        );
-        assert!(
-            LinkRoute::from_network_path(&NetworkPath::TailscalePeerRelay)
-                .is_some_and(LinkRoute::capped_recovery)
-        );
-        assert_eq!(
-            LinkRoute::from_network_path(&NetworkPath::DirectLan),
-            Some(LinkRoute::new(CarrierTier::DirectLan, false))
-        );
-        assert_eq!(LinkRoute::from_network_path(&NetworkPath::Idle), None);
-        assert_eq!(
-            LinkRoute::from_network_path(&NetworkPath::Unavailable),
-            None
-        );
+    fn carrier_labels_come_from_protocol() {
+        let label = |tier| LinkRoute::live(tier, NetworkPath::Unavailable).label();
+        assert_eq!(label(CarrierTier::DirectLan), "Direct LAN");
+        assert_eq!(label(CarrierTier::TailscaleDirect), "Tailscale Direct");
+        assert_eq!(label(CarrierTier::TailscaleRelay), "Tailscale Relay");
+        assert_eq!(label(CarrierTier::IrohDirect), "Iroh Direct");
+        assert_eq!(label(CarrierTier::Unavailable), "Unavailable");
     }
 
     #[test]
-    fn carrier_labels_match_adr_006() {
-        assert_eq!(CarrierTier::DirectLan.label(), "Direct LAN");
-        assert_eq!(CarrierTier::TailnetDirect.label(), "Tailnet Direct");
-        assert_eq!(CarrierTier::IrohDirect.label(), "Iroh P2P");
-        assert_eq!(CarrierTier::IrohRelay.label(), "Iroh Relay");
-    }
-
-    #[test]
-    fn waterfall_keeps_one_sample_per_100ms_bin_and_caps_history() {
+    fn waterfall_records_at_10hz_and_shows_last_5s() {
         let mut hud = WaterfallHud::default();
-        assert!(hud.record(sample(0, 1.0, 30.0, true)));
-        assert!(!hud.record(sample(40, 1.0, 30.0, true)));
-        assert!(hud.record(sample(100, 1.0, 30.0, true)));
-        for i in 2..(WATERFALL_CAPACITY as u64 + 10) {
-            hud.record(sample(i * 100, 1.0, 30.0, true));
+        assert!(hud.record(sample(0, 1000, 30.0, true)));
+        assert!(!hud.record(sample(40, 1000, 30.0, true)));
+        assert!(hud.record(sample(100, 1000, 30.0, true)));
+        for i in 2..(WATERFALL_VIEW_BINS as u64 + 10) {
+            hud.record(sample(i * 100, 1000, 30.0, true));
         }
-        assert_eq!(hud.samples().count(), WATERFALL_CAPACITY);
-        assert_eq!(hud.samples().next().map(|s| s.at_ms), Some(1_000));
+        let view = hud.samples();
+        assert_eq!(view.len(), WATERFALL_VIEW_BINS);
+        assert_eq!(view.first().map(|s| s.ts_us), Some(1_000_000));
+        assert_eq!(hud.recorded_len(), WATERFALL_VIEW_BINS + 10);
     }
 
     #[test]
     fn waterfall_summary_counts_cap_breaches_and_idle_bins() {
         let mut hud = WaterfallHud::default();
-        hud.record(sample(0, 1.4, 30.0, true));
-        hud.record(sample(100, 2.4, 30.0, true));
-        hud.record(sample(200, 1.0, 60.0, true));
-        hud.record(sample(300, 0.0, 0.0, true));
-        hud.record(sample(400, 18.0, 120.0, false));
+        hud.record(sample(0, 1400, 30.0, true));
+        hud.record(sample(100, 2400, 30.0, true));
+        hud.record(sample(200, 1000, 60.0, true));
+        hud.record(sample(300, 0, 0.0, true));
+        hud.record(sample(400, 18_000, 120.0, false));
         let s = hud.summary();
         assert_eq!(s.samples, 5);
         assert_eq!(s.cap_breaches, 2);
@@ -315,13 +355,47 @@ mod tests {
     }
 
     #[test]
-    fn toggle_and_clear() {
+    fn stress_presets_stamp_samples_and_stop() {
         let mut hud = WaterfallHud::default();
-        assert!(!hud.visible);
-        hud.toggle();
-        assert!(hud.visible);
-        hud.record(sample(0, 1.0, 30.0, false));
-        hud.clear();
-        assert_eq!(hud.summary(), WaterfallSummary::default());
+        assert_eq!(
+            hud.start_stress(StressPreset::NetemLoss2Pct, 0),
+            StressDirective::Start {
+                preset: StressPreset::NetemLoss2Pct
+            }
+        );
+        assert_eq!(hud.stress_stage(), StressStage::NetemLoss2Pct);
+        assert!(hud.record(sample(0, 1000, 60.0, false)));
+        assert_eq!(
+            hud.samples().last().map(|s| s.active_stress_stage),
+            Some(StressStage::NetemLoss2Pct)
+        );
+        assert_eq!(hud.stop_stress(), StressDirective::Stop);
+        assert_eq!(hud.stress_stage(), StressStage::Idle);
+        assert!(!hud.stress_snapshot().armed);
+    }
+
+    #[test]
+    fn bundle_export_is_schema_v1_with_tier_and_waterfall() {
+        let mut hud = WaterfallHud::default();
+        for i in 0..20 {
+            hud.record(sample(i * 100, 1200, 30.0, true));
+        }
+        let route = LinkRoute::live(
+            CarrierTier::IrohRelay {
+                capped_recovery: false,
+            },
+            NetworkPath::Unavailable,
+        );
+        let json = hud
+            .bundle_snapshot(&route, Some("scr-1".into()))
+            .to_json(&[], 42);
+        let v: serde_json::Value = serde_json::from_str(&json).expect("bundle json");
+        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["role"], "viewer");
+        assert_eq!(v["session_id"], "scr-1");
+        assert_eq!(v["carrier_tier_slug"], "iroh_relay");
+        assert_eq!(v["carrier_tier"]["capped_recovery"], true);
+        assert_eq!(v["waterfall"].as_array().map(Vec::len), Some(20));
+        assert_eq!(v["metrics"]["relayed_low_bandwidth_samples"], 20);
     }
 }
