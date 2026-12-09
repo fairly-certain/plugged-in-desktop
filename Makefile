@@ -1,6 +1,6 @@
 # Plugged-In Desktop (Rune) — macOS & Linux client.
 
-.PHONY: run build check codesign clippy test install install-dev open clean
+.PHONY: run build check pins fmt codesign clippy test install install-dev open clean
 
 CARGO ?= cargo
 INSTALL_DIR ?= /Applications
@@ -11,6 +11,12 @@ run:
 build:
 	$(CARGO) build --release
 
+pins:
+	python3 scripts/check-pins.py
+
+fmt:
+	$(CARGO) fmt --all -- --check
+
 clippy:
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
 
@@ -20,7 +26,7 @@ test:
 codesign:
 	python3 scripts/check-codesign.py
 
-check: codesign clippy test
+check: pins fmt codesign clippy test
 
 install:
 	bash scripts/install-macos.sh --profile release --dir "$(INSTALL_DIR)"
