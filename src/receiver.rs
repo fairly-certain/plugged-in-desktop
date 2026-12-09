@@ -1070,6 +1070,7 @@ mod tests {
                 session_binding_token: "ab".repeat(16),
                 expires_at_unix_s: u64::MAX,
                 ttl_secs: 30,
+                ..ScreenShareOffer::default()
             })
             .expect("fake answer");
         answer.session_id = "scr-grantless".into();
