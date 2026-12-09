@@ -3798,6 +3798,7 @@ dependencies = [
  "rune",
  "rune-kit",
  "rune-theme-opencode",
+ "serde_json",
  "tokio",
 ]
 
