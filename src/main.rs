@@ -24,6 +24,7 @@
 
 mod geometry;
 mod keymap;
+mod link_hud;
 mod receiver;
 mod state;
 mod theme;
@@ -417,6 +418,7 @@ fn main() {
         ("viewer-live", |s| *s = ViewerState::scene_viewer_live()),
         ("viewer-idle", |s| *s = ViewerState::scene_viewer_idle()),
         ("viewer-degraded", |s| *s = ViewerState::scene_viewer_degraded()),
+        ("viewer-relayed", |s| *s = ViewerState::scene_viewer_relayed()),
         ("topology", |s| *s = ViewerState::scene_topology()),
         ("peers", |s| *s = ViewerState::scene_peers()),
         ("onboarding", |s| *s = ViewerState::scene_onboarding()),

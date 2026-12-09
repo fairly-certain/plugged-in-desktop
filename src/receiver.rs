@@ -31,9 +31,8 @@ use plugged_in_session::{
 };
 use rune::{AppHandle, NativeSurface};
 
-use crate::state::{
-    ConnectionStatus, SessionCommand, SessionHandle, TransportBadge, ViewerState,
-};
+use crate::link_hud::LinkRoute;
+use crate::state::{ConnectionStatus, SessionCommand, SessionHandle, ViewerState, monotonic_ms};
 
 const SEAT_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(750);
 const SEAT_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(2000);
@@ -75,13 +74,9 @@ impl ScreenShareHost for RuneScreenShareHost {
     }
 
     fn on_transport_discovered(&self, kind: SessionTransportKind, label: String) {
-        let badge = match kind {
-            SessionTransportKind::DirectLan => TransportBadge::DirectLan,
-            SessionTransportKind::TailscaleDirect => TransportBadge::TailscaleDirect,
-            SessionTransportKind::DerpRelay => TransportBadge::DerpRelay,
-        };
+        let route = LinkRoute::from_session_kind(kind);
         self.handle.update(move |st, _tx| {
-            st.telemetry.transport_badge = badge;
+            st.telemetry.route = route;
             st.telemetry.transport_label = label;
         });
     }
@@ -103,6 +98,7 @@ impl ScreenShareHost for RuneScreenShareHost {
             st.telemetry.fps = 0.0;
             st.telemetry.bitrate_mbps = 0.0;
             st.telemetry.rtt_ms = 0.0;
+            st.waterfall.clear();
             st.telemetry.peer_label = if st.listen_addr.is_some() {
                 format!("listening on {listen_addr}")
             } else {
@@ -134,6 +130,7 @@ impl ScreenShareHost for RuneScreenShareHost {
             st.telemetry.frames_rendered = stats.frames_rendered;
             st.telemetry.fec_recovered = stats.fec_recovered;
             st.telemetry.needs_keyframe = stats.needs_keyframe;
+            let _ = st.record_waterfall_sample(monotonic_ms());
         });
     }
 

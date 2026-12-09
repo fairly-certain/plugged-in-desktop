@@ -22,7 +22,10 @@ use rune_kit::{Button, ButtonVariant, TextInput};
 use crate::geometry::{fit_rect, local_to_stream_norm};
 use crate::keymap::keycode_to_hid;
 use crate::state::{
-    ConnectionStatus, HostSourceMode, SessionCommand, ShellTab, TransportBadge, ViewerState,
+    ConnectionStatus, HostSourceMode, SessionCommand, ShellTab, ViewerState,
+};
+use crate::link_hud::{
+    CAPPED_RECOVERY_MAX_FPS, CAPPED_RECOVERY_MAX_MBPS, CarrierTier, LinkRoute, WaterfallSample,
 };
 use crate::theme::{METRICS, Paint};
 
@@ -62,6 +65,10 @@ pub(crate) fn handle_shortcut(state: &mut ViewerState, ev: &KeyEvent, tx: &mut T
         let _ = state.dump_flight_recorder("manual_hotkey");
         return true;
     }
+    if ev.is_command('l') && ev.mods.shift {
+        state.waterfall.toggle();
+        return true;
+    }
     if ev.is_command('t') {
         state.appearance = match state.appearance {
             ColorScheme::Dark => ColorScheme::Light,
@@ -82,11 +89,6 @@ fn badge(label: &str, fg: rune::Color, bg: rune::Color, p: Paint) -> El {
 
 fn top_bar(state: &ViewerState, p: Paint) -> El {
     let t = &state.telemetry;
-    let transport_colors = match t.transport_badge {
-        TransportBadge::DirectLan => p.success(),
-        TransportBadge::TailscaleDirect => p.info(),
-        TransportBadge::DerpRelay => p.warning(),
-    };
     let focus_remote = state.focus_is_remote();
     let focus_colors = if focus_remote { p.info() } else { p.success() };
     let focus_label = if focus_remote {
@@ -126,12 +128,8 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
         .child(text("Plugged-In").font(p.title()).color(p.text()))
         .child(tabs)
         .child(el().grow(1.0))
-        .child(badge(
-            t.transport_badge.label(),
-            transport_colors.fg,
-            transport_colors.bg,
-            p,
-        ))
+        .child(carrier_badge(t.route, p))
+        .children(relayed_pill(t.route, p))
         .child(badge(
             &format!("RTT {:.1}ms", t.rtt_ms),
             p.text(),
@@ -139,6 +137,159 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
             p,
         ))
         .child(badge(focus_label, focus_colors.fg, focus_colors.bg, p))
+}
+
+/// Carrier tier badge (`Direct LAN` / `Tailnet Direct` / `Iroh P2P` / `Iroh Relay`).
+fn carrier_badge(route: LinkRoute, p: Paint) -> El {
+    let colors = match route.tier {
+        CarrierTier::DirectLan => p.success(),
+        CarrierTier::TailnetDirect | CarrierTier::IrohDirect => p.info(),
+        CarrierTier::IrohRelay => p.warning(),
+    };
+    badge(route.tier.label(), colors.fg, colors.bg, p).key("carrier-tier-badge")
+}
+
+/// `Relayed · Low-Bandwidth` pill, present only while `CappedRecovery` is active.
+fn relayed_pill(route: LinkRoute, p: Paint) -> Option<El> {
+    let label = route.recovery_pill()?;
+    let colors = p.warning();
+    Some(
+        el().fill(colors.bg)
+            .border(1.0, colors.fg)
+            .radius(999.0)
+            .px(9.0)
+            .py(3.0)
+            .child(text(label).font(p.mono_metric()).color(colors.fg))
+            .key("relayed-low-bandwidth-pill"),
+    )
+}
+
+/// Bar height (px) for one waterfall metric, normalised against `full_scale`.
+fn waterfall_bar_height(value: f64, full_scale: f64, max_px: f32) -> f32 {
+    if !value.is_finite() || full_scale <= 0.0 {
+        return 1.0;
+    }
+    ((value / full_scale).clamp(0.0, 1.0) as f32 * max_px).max(1.0)
+}
+
+fn waterfall_lane(
+    title: &str,
+    key: &'static str,
+    samples: &[WaterfallSample],
+    metric: fn(&WaterfallSample) -> f64,
+    full_scale: f64,
+    color: rune::Color,
+    p: Paint,
+) -> El {
+    const LANE_PX: f32 = 28.0;
+    let mut bars = row().gap(1.0).items_end().h(LANE_PX);
+    for sample in samples {
+        let fill = if sample.breaches_cap() {
+            p.warning().fg
+        } else {
+            color
+        };
+        bars = bars.child(
+            el().size(4.0, waterfall_bar_height(metric(sample), full_scale, LANE_PX))
+                .fill(fill),
+        );
+    }
+    col()
+        .key(key)
+        .gap(2.0)
+        .child(text(title).font(p.mono_metric()).color(p.muted()))
+        .child(bars)
+}
+
+/// Toggleable 10 Hz waterfall diagnostics / stress HUD (Cmd/Ctrl+Shift+L).
+fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
+    let samples: Vec<WaterfallSample> = state.waterfall.samples().copied().collect();
+    let summary = state.waterfall.summary();
+    let route = state.telemetry.route;
+    let (bitrate_scale, fps_scale) = if route.capped_recovery() {
+        (CAPPED_RECOVERY_MAX_MBPS * 1.5, CAPPED_RECOVERY_MAX_FPS * 1.5)
+    } else {
+        (f64::from(state.telemetry.abr_target_kbps.max(1)) / 1000.0, 120.0)
+    };
+    let caps_line = if route.capped_recovery() {
+        format!(
+            "CappedRecovery ON: <= {CAPPED_RECOVERY_MAX_MBPS:.1} Mbps, <= {CAPPED_RECOVERY_MAX_FPS:.0} fps, idle skip 0.0 Mbps, clipboard HardNoRelay"
+        )
+    } else {
+        "CappedRecovery off (direct carrier)".to_owned()
+    };
+    let stress_line = format!(
+        "{} bins @ 10 Hz | fps avg {:.1} | peak {:.2} Mbps | RTT p50 {:.1} / p99 {:.1} ms | idle bins {} | cap breaches {}",
+        summary.samples,
+        summary.fps_mean,
+        summary.bitrate_peak_mbps,
+        summary.rtt_p50_ms,
+        summary.rtt_p99_ms,
+        summary.idle_bins,
+        summary.cap_breaches,
+    );
+    let breach_colors = if summary.cap_breaches == 0 {
+        p.success()
+    } else {
+        p.warning()
+    };
+
+    col()
+        .key("waterfall-hud")
+        .inert()
+        .absolute(20.0, 124.0)
+        .fill(p.bg_panel())
+        .border(1.0, p.border())
+        .radius(METRICS.radius)
+        .padding(12.0)
+        .gap(METRICS.gap_sm)
+        .child(
+            row()
+                .gap(METRICS.gap_sm)
+                .items_center()
+                .child(text("Waterfall & Stress").font(p.title()).color(p.text()))
+                .child(carrier_badge(route, p))
+                .children(relayed_pill(route, p))
+                .child(badge(
+                    if summary.cap_breaches == 0 {
+                        "CAPS HELD"
+                    } else {
+                        "CAP BREACH"
+                    },
+                    breach_colors.fg,
+                    breach_colors.bg,
+                    p,
+                )),
+        )
+        .child(text(caps_line).font(p.mono_metric()).color(p.muted()))
+        .child(waterfall_lane(
+            "bitrate Mbps",
+            "waterfall-lane-bitrate",
+            &samples,
+            |s| s.bitrate_mbps,
+            bitrate_scale,
+            p.info().fg,
+            p,
+        ))
+        .child(waterfall_lane(
+            "fps",
+            "waterfall-lane-fps",
+            &samples,
+            |s| s.fps,
+            fps_scale,
+            p.success().fg,
+            p,
+        ))
+        .child(waterfall_lane(
+            "RTT ms",
+            "waterfall-lane-rtt",
+            &samples,
+            |s| s.rtt_ms,
+            200.0,
+            p.muted(),
+            p,
+        ))
+        .child(text(stress_line).font(p.mono_metric()).color(p.text()))
 }
 
 fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
@@ -187,6 +338,8 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
             p,
         ))
         .child(badge(zc_label, zc_colors.fg, zc_colors.bg, p))
+        .child(carrier_badge(t.route, p))
+        .children(relayed_pill(t.route, p))
         .child(
             col()
                 .gap(2.0)
@@ -279,6 +432,12 @@ fn handle_viewer_physical_input(
                 }
                 return true;
             }
+            if *pressed && local_hud_mod && mods.shift && *key == PhysicalKeyCode::KeyL {
+                if !tx.key_repeat() {
+                    state.waterfall.toggle();
+                }
+                return true;
+            }
             if *pressed && local_hud_mod && mods.shift && *key == PhysicalKeyCode::KeyD {
                 if !tx.key_repeat() {
                     let _ = state.dump_flight_recorder("manual_hotkey");
@@ -331,6 +490,9 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
     if state.show_hud && state.status != ConnectionStatus::Waiting {
         overlays.push(floating_hud_overlay(state, p));
     }
+    if state.waterfall.visible && state.status != ConnectionStatus::Waiting {
+        overlays.push(waterfall_overlay(state, p));
+    }
 
     if state.status == ConnectionStatus::Waiting {
         return col()
@@ -356,7 +518,7 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
             )
             .child(share_host_controls_card(state, p))
             .child(
-                text("Zero-copy IOSurface (macOS) & Vulkan DMA-BUF + Nv12Renderer (Linux) armed. Press Cmd/Ctrl+1..4 to switch views, Cmd/Ctrl+I for HUD, Cmd/Ctrl+Shift+D to dump flight recorder.")
+                text("Zero-copy IOSurface (macOS) & Vulkan DMA-BUF + Nv12Renderer (Linux) armed. Press Cmd/Ctrl+1..4 to switch views, Cmd/Ctrl+I for HUD, Cmd/Ctrl+Shift+L for the waterfall & stress HUD, Cmd/Ctrl+Shift+D to dump flight recorder.")
                     .font(p.mono_metric())
                     .color(p.muted())
                     .wrap()
@@ -1373,10 +1535,11 @@ mod tests {
 
     #[test]
     fn viewer_scenes_render_cleanly_in_rune_runtime() {
-        let scenes: [SceneCase; 7] = [
+        let scenes: [SceneCase; 8] = [
             ("viewer-live", ViewerState::scene_viewer_live, "native-video-surface"),
             ("viewer-idle", ViewerState::scene_viewer_idle, "hud-bar"),
             ("viewer-degraded", ViewerState::scene_viewer_degraded, "hud-bar"),
+            ("viewer-relayed", ViewerState::scene_viewer_relayed, "waterfall-hud"),
             ("topology", ViewerState::scene_topology, "topology-canvas"),
             ("peers", ViewerState::scene_peers, "peers-view"),
             ("onboarding", ViewerState::scene_onboarding, "onboarding-view"),
@@ -1397,6 +1560,53 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn relayed_scene_shows_capped_pill_carrier_badge_and_waterfall_lanes() {
+        let mut rt = Runtime::new(
+            ViewerState::scene_viewer_relayed(),
+            view,
+            (1280.0, 780.0),
+            Env::new(true, 2.0),
+        );
+        let _ = rt.frame(0.0);
+        assert!(rt.state.telemetry.route.capped_recovery());
+        assert_eq!(
+            rt.state.telemetry.route.recovery_pill(),
+            Some("Relayed · Low-Bandwidth")
+        );
+        for key in [
+            "relayed-low-bandwidth-pill",
+            "carrier-tier-badge",
+            "waterfall-hud",
+            "waterfall-lane-bitrate",
+            "waterfall-lane-fps",
+            "waterfall-lane-rtt",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        assert_eq!(rt.state.waterfall.summary().cap_breaches, 0);
+    }
+
+    #[test]
+    fn direct_scene_hides_relayed_pill_and_waterfall_until_toggled() {
+        let mut rt = Runtime::new(
+            ViewerState::scene_viewer_live(),
+            view,
+            (1280.0, 780.0),
+            Env::new(true, 2.0),
+        );
+        let _ = rt.frame(0.0);
+        assert!(rt.find("carrier-tier-badge").is_some());
+        assert!(rt.find("relayed-low-bandwidth-pill").is_none());
+        assert!(rt.find("waterfall-hud").is_none());
+
+        rt.state.waterfall.toggle();
+        assert!(rt.state.record_waterfall_sample(0));
+        assert!(!rt.state.record_waterfall_sample(50));
+        let _ = rt.frame(0.0);
+        assert!(rt.find("waterfall-hud").is_some());
     }
 
     #[test]

@@ -28,6 +28,7 @@ use plugged_in_session::{
 };
 use rune::{AppHandle, ColorScheme, NativeSurface, TextEdit};
 
+use crate::link_hud::{CarrierTier, LinkRoute, WaterfallHud, WaterfallSample};
 use crate::receiver::{PreparedSeatScreenViewer, RuneScreenShareHost};
 
 /// Top-level workspace tab in `plugged-in-desktop`.
@@ -79,24 +80,6 @@ impl ConnectionStatus {
             Self::Live => "LIVE HARDWARE STREAM",
             Self::IdleSkipping => "IDLE 0.00 MBPS",
             Self::Degraded => "FEC RECOVERY ACTIVE",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TransportBadge {
-    DirectLan,
-    TailscaleDirect,
-    DerpRelay,
-}
-
-impl TransportBadge {
-    #[must_use]
-    pub(crate) const fn label(self) -> &'static str {
-        match self {
-            Self::DirectLan => "DIRECT LAN",
-            Self::TailscaleDirect => "TAILSCALE P2P",
-            Self::DerpRelay => "DERP RELAY",
         }
     }
 }
@@ -245,6 +228,14 @@ impl CursorOverlayState {
     }
 }
 
+/// Milliseconds since the first call in this process (monotonic; for waterfall bins only).
+#[must_use]
+pub(crate) fn monotonic_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Idle peer label in production seat mode (no direct listener is bound).
 pub(crate) const SEAT_MODE_PEER_LABEL: &str = "awaiting authorized seat viewer (seat.sock)";
 
@@ -252,7 +243,7 @@ pub(crate) const SEAT_MODE_PEER_LABEL: &str = "awaiting authorized seat viewer (
 pub(crate) struct StreamTelemetry {
     pub(crate) peer_label: String,
     pub(crate) transport_label: String,
-    pub(crate) transport_badge: TransportBadge,
+    pub(crate) route: LinkRoute,
     pub(crate) codec_label: String,
     pub(crate) gpu_label: String,
     pub(crate) width: u32,
@@ -276,7 +267,7 @@ impl Default for StreamTelemetry {
         Self {
             peer_label: SEAT_MODE_PEER_LABEL.into(),
             transport_label: "QUIC Split Control+Media (WMM VI/VO)".into(),
-            transport_badge: TransportBadge::DirectLan,
+            route: LinkRoute::default(),
             codec_label: "HEVC HW".into(),
             gpu_label: "Rune NativeSurface + plugged-in-wgpu".into(),
             width: 1920,
@@ -713,6 +704,8 @@ pub(crate) struct ViewerState {
     pub(crate) cursor: CursorOverlayState,
     pub(crate) viewport_size: [f32; 2],
     pub(crate) show_hud: bool,
+    /// Toggleable 10 Hz waterfall diagnostics / stress HUD (ADR-006).
+    pub(crate) waterfall: WaterfallHud,
     pub(crate) input_forwarding: bool,
     pub(crate) input_events_sent: u64,
     pub(crate) input_seq: u64,
@@ -759,6 +752,7 @@ impl Default for ViewerState {
             cursor: CursorOverlayState::default(),
             viewport_size: [1280.0, 720.0],
             show_hud: true,
+            waterfall: WaterfallHud::default(),
             input_forwarding: true,
             input_events_sent: 0,
             input_seq: 0,
@@ -1105,7 +1099,7 @@ impl ViewerState {
             telemetry: StreamTelemetry {
                 peer_label: "maybe (192.168.0.65)".into(),
                 transport_label: "Wi-Fi 6 Direct LAN (QUIC Media)".into(),
-                transport_badge: TransportBadge::DirectLan,
+                route: LinkRoute::default(),
                 codec_label: "HEVC 4:2:0 HW".into(),
                 gpu_label: "Zero-Copy IOSurface / DMA-BUF + Nv12Renderer".into(),
                 width: 1920,
@@ -1158,7 +1152,7 @@ impl ViewerState {
     pub(crate) fn scene_viewer_degraded() -> Self {
         let mut s = Self::scene_viewer_live();
         s.status = ConnectionStatus::Degraded;
-        s.telemetry.transport_badge = TransportBadge::TailscaleDirect;
+        s.telemetry.route = LinkRoute::new(CarrierTier::TailnetDirect, false);
         s.telemetry.transport_label = "Tailscale Direct P2P (FEC 12.5%)".into();
         s.telemetry.fps = 60.0;
         s.telemetry.bitrate_mbps = 9.2;
@@ -1166,6 +1160,49 @@ impl ViewerState {
         s.telemetry.rtt_ms = 24.5;
         s.telemetry.fec_recovered = 14;
         s
+    }
+
+    /// Relayed session in default-on `CappedRecovery` with the waterfall HUD open (ADR-006).
+    #[must_use]
+    pub(crate) fn scene_viewer_relayed() -> Self {
+        let mut s = Self::scene_viewer_live();
+        s.telemetry.route = LinkRoute::new(CarrierTier::IrohRelay, true);
+        s.telemetry.transport_label = "Iroh Relay (sovereign, SPKI-pinned)".into();
+        s.telemetry.fps = 30.0;
+        s.telemetry.bitrate_mbps = 1.42;
+        s.telemetry.abr_target_kbps = 1_500;
+        s.telemetry.rtt_ms = 48.0;
+        s.waterfall.visible = true;
+        for i in 0..40_u64 {
+            let idle = i % 10 >= 7;
+            let _ = s.waterfall.record(WaterfallSample {
+                at_ms: i * 100,
+                fps: if idle { 0.0 } else { 30.0 },
+                bitrate_mbps: if idle { 0.0 } else { 1.1 + (i % 4) as f64 * 0.1 },
+                rtt_ms: 44.0 + (i % 6) as f64,
+                decode_ms: 2.4,
+                gpu_ms: 0.4,
+                fec_recovered: i / 8,
+                capped: true,
+            });
+        }
+        s
+    }
+
+    /// Record one waterfall bin from the current telemetry (kept at most once per 100 ms).
+    pub(crate) fn record_waterfall_sample(&mut self, at_ms: u64) -> bool {
+        let t = &self.telemetry;
+        let sample = WaterfallSample {
+            at_ms,
+            fps: t.fps,
+            bitrate_mbps: t.bitrate_mbps,
+            rtt_ms: t.rtt_ms,
+            decode_ms: t.decode_ms,
+            gpu_ms: t.gpu_ms,
+            fec_recovered: t.fec_recovered,
+            capped: t.route.capped_recovery(),
+        };
+        self.waterfall.record(sample)
     }
 
     #[must_use]
