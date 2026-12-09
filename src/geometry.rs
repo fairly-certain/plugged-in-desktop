@@ -13,7 +13,12 @@ pub(crate) struct FitRect {
 /// Computes the exact letterboxed content rectangle for `SurfaceFit::Fit` inside a container
 /// of size `(container_w, container_h)` showing a stream of `(stream_w, stream_h)`.
 #[must_use]
-pub(crate) fn fit_rect(container_w: f32, container_h: f32, stream_w: u32, stream_h: u32) -> FitRect {
+pub(crate) fn fit_rect(
+    container_w: f32,
+    container_h: f32,
+    stream_w: u32,
+    stream_h: u32,
+) -> FitRect {
     if !container_w.is_finite()
         || !container_h.is_finite()
         || container_w <= 0.0
@@ -103,8 +108,8 @@ mod tests {
         assert!((r.y - 0.0).abs() < 0.01);
 
         // Center of container maps to exact center (0.5, 0.5) / (~32768, ~32768).
-        let (nx, ny, ax, ay) = local_to_stream_norm(1000.0, 500.0, 2000.0, 1000.0, 1920, 1080)
-            .expect("valid norm");
+        let (nx, ny, ax, ay) =
+            local_to_stream_norm(1000.0, 500.0, 2000.0, 1000.0, 1920, 1080).expect("valid norm");
         assert!((nx - 0.5).abs() < 0.001);
         assert!((ny - 0.5).abs() < 0.001);
         assert!(ax.abs_diff(32768) <= 1);
@@ -130,10 +135,7 @@ mod tests {
             local_to_stream_norm(500.0, 500.0, 2000.0, 1000.0, 0, 1080),
             None
         );
-        assert_eq!(
-            local_to_stream_norm(0.5, 0.5, 1.0, 1.0, 1920, 1080),
-            None
-        );
+        assert_eq!(local_to_stream_norm(0.5, 0.5, 1.0, 1.0, 1920, 1080), None);
         assert_eq!(
             local_to_stream_norm(-10.0, -10.0, 2000.0, 1000.0, 1920, 1080),
             None

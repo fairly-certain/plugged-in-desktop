@@ -417,8 +417,12 @@ fn main() {
     spec.scenes = &[
         ("viewer-live", |s| *s = ViewerState::scene_viewer_live()),
         ("viewer-idle", |s| *s = ViewerState::scene_viewer_idle()),
-        ("viewer-degraded", |s| *s = ViewerState::scene_viewer_degraded()),
-        ("viewer-relayed", |s| *s = ViewerState::scene_viewer_relayed()),
+        ("viewer-degraded", |s| {
+            *s = ViewerState::scene_viewer_degraded()
+        }),
+        ("viewer-relayed", |s| {
+            *s = ViewerState::scene_viewer_relayed()
+        }),
         ("topology", |s| *s = ViewerState::scene_topology()),
         ("peers", |s| *s = ViewerState::scene_peers()),
         ("onboarding", |s| *s = ViewerState::scene_onboarding()),

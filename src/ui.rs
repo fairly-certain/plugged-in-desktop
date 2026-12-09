@@ -21,12 +21,10 @@ use rune_kit::{Button, ButtonVariant, TextInput};
 
 use crate::geometry::{fit_rect, local_to_stream_norm};
 use crate::keymap::keycode_to_hid;
-use crate::state::{
-    ConnectionStatus, HostSourceMode, SessionCommand, ShellTab, ViewerState,
-};
 use crate::link_hud::{
     CAPPED_RECOVERY_MAX_FPS, CAPPED_RECOVERY_MAX_MBPS, CarrierTier, LinkRoute, WaterfallSample,
 };
+use crate::state::{ConnectionStatus, HostSourceMode, SessionCommand, ShellTab, ViewerState};
 use crate::theme::{METRICS, Paint};
 
 fn is_dark(state: &ViewerState, cx: &Cx<ViewerState>) -> bool {
@@ -190,8 +188,11 @@ fn waterfall_lane(
             color
         };
         bars = bars.child(
-            el().size(4.0, waterfall_bar_height(metric(sample), full_scale, LANE_PX))
-                .fill(fill),
+            el().size(
+                4.0,
+                waterfall_bar_height(metric(sample), full_scale, LANE_PX),
+            )
+            .fill(fill),
         );
     }
     col()
@@ -207,9 +208,15 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
     let summary = state.waterfall.summary();
     let route = state.telemetry.route;
     let (bitrate_scale, fps_scale) = if route.capped_recovery() {
-        (CAPPED_RECOVERY_MAX_MBPS * 1.5, CAPPED_RECOVERY_MAX_FPS * 1.5)
+        (
+            CAPPED_RECOVERY_MAX_MBPS * 1.5,
+            CAPPED_RECOVERY_MAX_FPS * 1.5,
+        )
     } else {
-        (f64::from(state.telemetry.abr_target_kbps.max(1)) / 1000.0, 120.0)
+        (
+            f64::from(state.telemetry.abr_target_kbps.max(1)) / 1000.0,
+            120.0,
+        )
     };
     let caps_line = if route.capped_recovery() {
         format!(
@@ -305,7 +312,11 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
     } else {
         "GPU UPLOAD"
     };
-    let zc_colors = if t.zero_copy { p.success() } else { p.warning() };
+    let zc_colors = if t.zero_copy {
+        p.success()
+    } else {
+        p.warning()
+    };
 
     let metrics_line = format!(
         "{}x{} @ {:.0}fps | {:.2}Mbps (ABR {}k) | dec {:.2}ms | gpu {:.2}ms | FEC {} | in {}",
@@ -344,9 +355,12 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
             col()
                 .gap(2.0)
                 .child(
-                    text(format!("{} · {} · {}", t.peer_label, t.codec_label, t.gpu_label))
-                        .font(p.mono_metric())
-                        .color(p.text()),
+                    text(format!(
+                        "{} · {} · {}",
+                        t.peer_label, t.codec_label, t.gpu_label
+                    ))
+                    .font(p.mono_metric())
+                    .color(p.text()),
                 )
                 .child(text(metrics_line).font(p.mono_metric()).color(p.muted())),
         )
@@ -407,17 +421,10 @@ fn hardware_cursor_overlay(state: &ViewerState, p: Paint) -> Option<El> {
     )
 }
 
-fn handle_viewer_physical_input(
-    state: &mut ViewerState,
-    ev: &PhysicalInput,
-    tx: &mut Tx,
-) -> bool {
+fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx: &mut Tx) -> bool {
     match ev {
         PhysicalInput::Key {
-            key,
-            pressed,
-            mods,
-            ..
+            key, pressed, mods, ..
         } => {
             // Intercept local Cmd+I (macOS) / Ctrl+I (non-macOS) HUD toggle on key-down only
             // so we never strobe on auto-repeat or swallow an unrelated release of `I`.
@@ -554,11 +561,13 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
                 s.send_input_kind(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
             }
         })
-        .on_drag(|s: &mut ViewerState, d: &mut Drag, _tx: &mut Tx| match d.phase {
-            Phase::Down => s.send_input_kind(InputKind::MouseButton, 0, 1, 0),
-            Phase::Up => s.send_input_kind(InputKind::MouseButton, 0, 0, 0),
-            Phase::Move => {}
-        })
+        .on_drag(
+            |s: &mut ViewerState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+                Phase::Down => s.send_input_kind(InputKind::MouseButton, 0, 1, 0),
+                Phase::Up => s.send_input_kind(InputKind::MouseButton, 0, 0, 0),
+                Phase::Move => {}
+            },
+        )
         .on_wheel(|s: &mut ViewerState, w: WheelEvent, _tx: &mut Tx| {
             if w.precise {
                 let phase = match w.phase {
@@ -572,13 +581,21 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
                     ScrollPhase::None as u16
                 };
                 let packed_code = phase | (momentum << 8);
-                let dx = (w.dx * 256.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-                let dy = (w.dy * 256.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+                let dx = (w.dx * 256.0)
+                    .round()
+                    .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+                let dy = (w.dy * 256.0)
+                    .round()
+                    .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
                 s.send_input_kind(InputKind::ScrollContinuous, packed_code, dx, dy);
             } else {
                 // Discrete notched wheel: protocol v120 units (120 = 1 detent).
-                let dx = (w.dx * 120.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-                let dy = (w.dy * 120.0).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+                let dx = (w.dx * 120.0)
+                    .round()
+                    .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
+                let dy = (w.dy * 120.0)
+                    .round()
+                    .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
                 s.send_input_kind(InputKind::ScrollDiscrete, 0, dx, dy);
             }
             true
@@ -603,10 +620,30 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
     let (rw, rh) = topo.remote_topology.bounding_size();
 
     let (local_x, local_y, remote_x, remote_y) = match topo.seam_edge {
-        Edge::Right => (140.0, 90.0, 390.0 + topo.remote_offset_px[0], 96.0 + topo.remote_offset_px[1]),
-        Edge::Left => (390.0, 90.0, 140.0 + topo.remote_offset_px[0], 96.0 + topo.remote_offset_px[1]),
-        Edge::Top => (260.0, 190.0, 260.0 + topo.remote_offset_px[0], 30.0 + topo.remote_offset_px[1]),
-        Edge::Bottom => (260.0, 30.0, 260.0 + topo.remote_offset_px[0], 190.0 + topo.remote_offset_px[1]),
+        Edge::Right => (
+            140.0,
+            90.0,
+            390.0 + topo.remote_offset_px[0],
+            96.0 + topo.remote_offset_px[1],
+        ),
+        Edge::Left => (
+            390.0,
+            90.0,
+            140.0 + topo.remote_offset_px[0],
+            96.0 + topo.remote_offset_px[1],
+        ),
+        Edge::Top => (
+            260.0,
+            190.0,
+            260.0 + topo.remote_offset_px[0],
+            30.0 + topo.remote_offset_px[1],
+        ),
+        Edge::Bottom => (
+            260.0,
+            30.0,
+            260.0 + topo.remote_offset_px[0],
+            190.0 + topo.remote_offset_px[1],
+        ),
     };
 
     let mut seam_controls = row().gap(METRICS.gap_xs).items_center();
@@ -664,8 +701,18 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
         .padding(12.0)
         .gap(4.0)
         .child(text("LOCAL SEAT").font(p.mono_metric()).color(p.info().fg))
-        .child(text(&topo.local_name).font(p.title()).color(p.text()).wrap().w_full())
-        .child(text(format!("{lw}x{lh} logical")).font(p.mono_metric()).color(p.muted()));
+        .child(
+            text(&topo.local_name)
+                .font(p.title())
+                .color(p.text())
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            text(format!("{lw}x{lh} logical"))
+                .font(p.mono_metric())
+                .color(p.muted()),
+        );
 
     let remote_tile = col()
         .key("topology-remote-display")
@@ -676,25 +723,29 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
         .radius(METRICS.radius)
         .padding(12.0)
         .gap(4.0)
-        .on_drag(|s: &mut ViewerState, d: &mut Drag, _tx: &mut Tx| match d.phase {
-            Phase::Move => {
-                s.topology.remote_offset_px[0] = d.dx.clamp(-120.0, 120.0);
-                s.topology.remote_offset_px[1] = d.dy.clamp(-80.0, 80.0);
-            }
-            Phase::Up => {
-                if !d.cancelled() {
-                    let h_pass = d.dx.abs() >= 48.0;
-                    let v_pass = d.dy.abs() >= 40.0;
-                    if h_pass && (!v_pass || d.dx.abs() >= d.dy.abs()) {
-                        s.topology.seam_edge = if d.dx >= 0.0 { Edge::Right } else { Edge::Left };
-                    } else if v_pass {
-                        s.topology.seam_edge = if d.dy >= 0.0 { Edge::Bottom } else { Edge::Top };
-                    }
+        .on_drag(
+            |s: &mut ViewerState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+                Phase::Move => {
+                    s.topology.remote_offset_px[0] = d.dx.clamp(-120.0, 120.0);
+                    s.topology.remote_offset_px[1] = d.dy.clamp(-80.0, 80.0);
                 }
-                s.topology.remote_offset_px = [0.0, 0.0];
-            }
-            Phase::Down => {}
-        })
+                Phase::Up => {
+                    if !d.cancelled() {
+                        let h_pass = d.dx.abs() >= 48.0;
+                        let v_pass = d.dy.abs() >= 40.0;
+                        if h_pass && (!v_pass || d.dx.abs() >= d.dy.abs()) {
+                            s.topology.seam_edge =
+                                if d.dx >= 0.0 { Edge::Right } else { Edge::Left };
+                        } else if v_pass {
+                            s.topology.seam_edge =
+                                if d.dy >= 0.0 { Edge::Bottom } else { Edge::Top };
+                        }
+                    }
+                    s.topology.remote_offset_px = [0.0, 0.0];
+                }
+                Phase::Down => {}
+            },
+        )
         .child(
             text(if vd_active {
                 "REMOTE + VIRTUAL DISPLAY"
@@ -704,7 +755,13 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
             .font(p.mono_metric())
             .color(p.success().fg),
         )
-        .child(text(&topo.remote_name).font(p.title()).color(p.text()).wrap().w_full())
+        .child(
+            text(&topo.remote_name)
+                .font(p.title())
+                .color(p.text())
+                .wrap()
+                .w_full(),
+        )
         .child(
             text(format!("{rw}x{rh} · seam {:?}", topo.seam_edge))
                 .font(p.mono_metric())
@@ -811,10 +868,7 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
         status.clone()
     } else if let Some(ref target) = state.host_target {
         if state.host_streaming {
-            format!(
-                "Sharing {} -> {target}",
-                state.host_source.label()
-            )
+            format!("Sharing {} -> {target}", state.host_source.label())
         } else {
             format!("Host sharing stopped ({target})")
         }
@@ -838,7 +892,9 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
 
     if cfg!(target_os = "macos")
         && state.host_source != HostSourceMode::Synthetic
-        && state.permissions.is_missing(PermissionKind::ScreenRecording)
+        && state
+            .permissions
+            .is_missing(PermissionKind::ScreenRecording)
     {
         let warn = p.warning();
         card = card.child(
@@ -882,15 +938,13 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
         );
     }
 
-    card.child(source_row)
-        .child(connect_row)
-        .child(
-            text(status_line)
-                .font(p.mono_metric())
-                .color(p.muted())
-                .wrap()
-                .w_full(),
-        )
+    card.child(source_row).child(connect_row).child(
+        text(status_line)
+            .font(p.mono_metric())
+            .color(p.muted())
+            .wrap()
+            .w_full(),
+    )
 }
 
 fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
@@ -948,7 +1002,10 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
         } else {
             "Install & start the socket-activated user agent with `bash scripts/install-agent-linux.sh` (`systemctl --user enable --now plugged-in-agent.socket`)."
         };
-        let err_detail = state.seat_agent_error.as_deref().unwrap_or("seat.sock unavailable");
+        let err_detail = state
+            .seat_agent_error
+            .as_deref()
+            .unwrap_or("seat.sock unavailable");
         card = card
             .child(
                 row()
@@ -1036,10 +1093,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                     }
                 )
             } else {
-                format!(
-                    "Viewing {} ({})",
-                    screen.peer_label, screen.source_mode
-                )
+                format!("Viewing {} ({})", screen.peer_label, screen.source_mode)
             };
             card = card.child(
                 row()
@@ -1536,13 +1590,29 @@ mod tests {
     #[test]
     fn viewer_scenes_render_cleanly_in_rune_runtime() {
         let scenes: [SceneCase; 8] = [
-            ("viewer-live", ViewerState::scene_viewer_live, "native-video-surface"),
+            (
+                "viewer-live",
+                ViewerState::scene_viewer_live,
+                "native-video-surface",
+            ),
             ("viewer-idle", ViewerState::scene_viewer_idle, "hud-bar"),
-            ("viewer-degraded", ViewerState::scene_viewer_degraded, "hud-bar"),
-            ("viewer-relayed", ViewerState::scene_viewer_relayed, "waterfall-hud"),
+            (
+                "viewer-degraded",
+                ViewerState::scene_viewer_degraded,
+                "hud-bar",
+            ),
+            (
+                "viewer-relayed",
+                ViewerState::scene_viewer_relayed,
+                "waterfall-hud",
+            ),
             ("topology", ViewerState::scene_topology, "topology-canvas"),
             ("peers", ViewerState::scene_peers, "peers-view"),
-            ("onboarding", ViewerState::scene_onboarding, "onboarding-view"),
+            (
+                "onboarding",
+                ViewerState::scene_onboarding,
+                "onboarding-view",
+            ),
             ("connect", ViewerState::scene_connect, "viewer-waiting"),
         ];
 

@@ -165,15 +165,13 @@ impl CursorOverlayState {
     /// immediately), enforces single-owner suppression when `EmbeddedInVideo`, and returns
     /// `true` ONLY when visible cursor state changed so Rune skips redundant relayouts.
     pub(crate) fn apply_remote(&mut self, cursor: CursorUpdate, now_us: u64) -> bool {
-        if cursor.seq != 0
-            && self.seq != 0
-            && cursor.seq.wrapping_sub(self.seq) > (u32::MAX / 2)
-        {
+        if cursor.seq != 0 && self.seq != 0 && cursor.seq.wrapping_sub(self.seq) > (u32::MAX / 2) {
             return false;
         }
 
-        let effective_visible =
-            cursor.visible && cursor.owner.picr_renders_overlay() && cursor.shape != CursorShape::Hidden;
+        let effective_visible = cursor.visible
+            && cursor.owner.picr_renders_overlay()
+            && cursor.shape != CursorShape::Hidden;
 
         self.seq = cursor.seq;
         self.remote_visible = effective_visible;
@@ -793,9 +791,7 @@ impl ViewerState {
             surface,
             listen_addr: listen_addr.clone(),
             host_target: host_target.clone(),
-            peer_addr_input: TextEdit::new(
-                host_target.as_deref().unwrap_or("192.168.0.65:24940"),
-            ),
+            peer_addr_input: TextEdit::new(host_target.as_deref().unwrap_or("192.168.0.65:24940")),
             host_source,
             host_streaming: host_target.is_some(),
             seat_agent_connected: false,
@@ -935,7 +931,8 @@ impl ViewerState {
             .and_then(|d| d.active_screen_session.as_ref())
             .map(|s| s.session_id.clone());
         if let Some(sess) = &self.session {
-            self.notice = Some("Stopping hosted screen-sharing session via plugged-in-agent...".into());
+            self.notice =
+                Some("Stopping hosted screen-sharing session via plugged-in-agent...".into());
             sess.send(SessionCommand::StopSeatScreenSession(session_id));
         } else if let Some(desc) = self.seat_descriptor.as_mut() {
             desc.active_screen_session = None;
@@ -1006,7 +1003,13 @@ impl ViewerState {
 
     /// Forward an input event when `input_forwarding` is enabled (only incrementing `input_seq`
     /// for events actually dispatched).
-    pub(crate) fn send_input_kind(&mut self, kind: plugged_in_protocol::InputKind, code: u16, val_a: i32, val_b: i32) {
+    pub(crate) fn send_input_kind(
+        &mut self,
+        kind: plugged_in_protocol::InputKind,
+        code: u16,
+        val_a: i32,
+        val_b: i32,
+    ) {
         if !self.input_forwarding {
             return;
         }
@@ -1178,7 +1181,11 @@ impl ViewerState {
             let _ = s.waterfall.record(WaterfallSample {
                 at_ms: i * 100,
                 fps: if idle { 0.0 } else { 30.0 },
-                bitrate_mbps: if idle { 0.0 } else { 1.1 + (i % 4) as f64 * 0.1 },
+                bitrate_mbps: if idle {
+                    0.0
+                } else {
+                    1.1 + (i % 4) as f64 * 0.1
+                },
                 rtt_ms: 44.0 + (i % 6) as f64,
                 decode_ms: 2.4,
                 gpu_ms: 0.4,
