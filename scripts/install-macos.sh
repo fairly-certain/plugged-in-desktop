@@ -94,8 +94,18 @@ fi
 PKG_VERSION="$(
   awk -F'"' '/^version = /{print $2; exit}' "$DESKTOP_DIR/Cargo.toml"
 )"
+if ! [[ "$PKG_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Cargo.toml version '$PKG_VERSION' must be strict MAJOR.MINOR.PATCH for CFBundleShortVersionString." >&2
+  exit 1
+fi
 GIT_SHA="$(git -C "$DESKTOP_DIR" rev-parse --short HEAD 2>/dev/null || echo "dev")"
-BUNDLE_VERSION="${PKG_VERSION:-0.1.0}+${GIT_SHA}"
+# G5 (ADR-006): CFBundleVersion is a monotonic integer build number, never `<semver>+<sha>`.
+# CI sets BUILD_NUMBER; local builds fall back to the commit count. The SHA goes in SWBuildSHA.
+BUILD_NUMBER="${BUILD_NUMBER:-$(git -C "$DESKTOP_DIR" rev-list --count HEAD 2>/dev/null || echo 1)}"
+if ! [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || [[ "$BUILD_NUMBER" -lt 1 ]]; then
+  echo "BUILD_NUMBER '$BUILD_NUMBER' must be a positive integer for CFBundleVersion." >&2
+  exit 1
+fi
 
 mkdir -p "$INSTALL_DIR"
 STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.plugged-in-stage.XXXXXX")"
@@ -127,9 +137,13 @@ cat >"$STAGE_APP/Contents/Info.plist" <<EOF
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>${PKG_VERSION:-0.1.0}</string>
+	<string>${PKG_VERSION}</string>
 	<key>CFBundleVersion</key>
-	<string>${BUNDLE_VERSION}</string>
+	<string>${BUILD_NUMBER}</string>
+	<key>SWBuildSHA</key>
+	<string>${GIT_SHA}</string>
+	<key>PluggedInBuildSHA</key>
+	<string>${GIT_SHA}</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.0</string>
 	<key>NSHighResolutionCapable</key>
@@ -158,10 +172,10 @@ rm -rf "$DEST_APP"
 mv "$STAGE_APP" "$DEST_APP"
 
 if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
-  echo "Installed $DEST_APP ($BUNDLE_VERSION, $BUNDLE_ID, ad-hoc signed)"
+  echo "Installed $DEST_APP ($PKG_VERSION build $BUILD_NUMBER, $GIT_SHA, $BUNDLE_ID, ad-hoc signed)"
   echo "Tip: create a self-signed Code Signing cert named 'Fairly Certain Dev' in Keychain Access so macOS TCC permissions persist across rebuilds."
 else
-  echo "Installed $DEST_APP ($BUNDLE_VERSION, $BUNDLE_ID, signed with '$CODESIGN_IDENTITY')"
+  echo "Installed $DEST_APP ($PKG_VERSION build $BUILD_NUMBER, $GIT_SHA, $BUNDLE_ID, signed with '$CODESIGN_IDENTITY')"
 fi
 
 if [[ "$OPEN_AFTER" -eq 1 ]]; then

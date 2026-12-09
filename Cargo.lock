@@ -2504,7 +2504,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "plugged-in-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "plugged-in-desktop-surface",
  "plugged-in-media",
@@ -2520,7 +2520,7 @@ dependencies = [
 
 [[package]]
 name = "plugged-in-desktop-surface"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "plugged-in-media",
  "plugged-in-wgpu",
