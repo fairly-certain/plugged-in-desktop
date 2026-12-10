@@ -14,7 +14,15 @@ use plugged_in_media::{
 };
 use plugged_in_wgpu::{GpuRenderTiming, HeadlessVideoRenderer};
 use rune_media::NativeSurface;
-use rune_media::native_surface::{ByteFrame, ColorInfo, Format, Matrix, Transfer};
+use rune_media::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Transfer};
+
+/// Colour description of every frame this bridge pushes: BT.709 YCbCr matrix, sRGB transfer and
+/// BT.709/sRGB primaries (Rune's `ColorInfo::gamut`, which Rune `1f013266` made explicit).
+const BT709_SRGB: ColorInfo = ColorInfo {
+    matrix: Matrix::Bt709,
+    transfer: Transfer::Srgb,
+    gamut: ColorGamut::Srgb,
+};
 
 /// Install a compositor/GPU completion observer on a Rune [`NativeSurface`] that invokes
 /// `on_presented(frame_id, present_ts_us)` once per newly completed `frame_id` when Metal/Vulkan
@@ -110,10 +118,7 @@ impl RuneVideoBridge {
             width: frame.width,
             height: frame.height,
             format: Format::Bgra,
-            color: ColorInfo {
-                matrix: Matrix::Bt709,
-                transfer: Transfer::Srgb,
-            },
+            color: BT709_SRGB,
             planes: [bgra, Vec::new()],
         };
         surface.push_bytes(bf, u64::from(frame.frame_id))?;
@@ -191,10 +196,7 @@ impl RuneVideoBridge {
             width: frame.width,
             height: frame.height,
             format: fmt,
-            color: ColorInfo {
-                matrix: Matrix::Bt709,
-                transfer: Transfer::Srgb,
-            },
+            color: BT709_SRGB,
             planes: [y_out, uv_out],
         };
         surface.push_bytes(bf, u64::from(frame.frame_id))?;
