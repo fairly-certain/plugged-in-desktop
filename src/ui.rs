@@ -651,11 +651,14 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
         .border(1.0, p.border())
         .radius(METRICS.radius)
         .focusable(true)
-        .on_layout(|s: &mut ViewerState, rect: [f32; 4]| {
+        .on_layout_tx(|s: &mut ViewerState, rect: [f32; 4], tx: &mut Tx| {
             s.set_viewport_size([rect[2], rect[3]]);
+            tx.live_only();
         })
         .on_physical_input(handle_viewer_physical_input)
-        .on_pointer_move_local(|s: &mut ViewerState, pe: PointerEvent, _tx: &mut Tx| {
+        .on_pointer_move_local(|s: &mut ViewerState, pe: PointerEvent, tx: &mut Tx| {
+            let glyph_before = s.cursor.glyph();
+            let sent_before = s.input_events_sent;
             if let Some((nx, ny, ax, ay)) = local_to_stream_norm(
                 pe.x,
                 pe.y,
@@ -666,10 +669,15 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
             ) {
                 if s.input_forwarding {
                     let now_us = plugged_in_media::now_monotonic_us();
-                    let _ = s.cursor.apply_local_pointer(nx, ny, now_us);
-                    s.sync_cursor_offset();
+                    if s.cursor.apply_local_pointer(nx, ny, now_us) {
+                        s.sync_cursor_offset();
+                    }
                 }
                 s.send_input_kind(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
+            }
+            let hud_unchanged = !s.show_hud || s.input_events_sent == sent_before;
+            if s.cursor.glyph() == glyph_before && hud_unchanged {
+                tx.live_only();
             }
         })
         .on_drag(
@@ -1861,12 +1869,33 @@ mod tests {
         assert!(rt.find("relayed-low-bandwidth-pill").is_none());
         assert!(rt.find("waterfall-hud").is_none());
 
-        rt.state.waterfall.toggle();
-        assert!(rt.state.record_waterfall_sample(0));
-        assert!(!rt.state.record_waterfall_sample(50_000));
-        assert!(rt.state.record_waterfall_sample(100_000));
+        rt.update(|s, _| {
+            s.waterfall.toggle();
+            assert!(s.record_waterfall_sample(0));
+            assert!(!s.record_waterfall_sample(50_000));
+            assert!(s.record_waterfall_sample(100_000));
+        });
         let _ = rt.frame(0.0);
         assert!(rt.find("waterfall-hud").is_some());
+    }
+
+    #[test]
+    fn local_pointer_move_uses_live_only_when_glyph_and_hud_unchanged() {
+        let mut s = ViewerState::scene_viewer_live();
+        s.show_hud = false;
+        let mut rt = Runtime::new(s, view, (1280.0, 780.0), Env::new(true, 2.0));
+        rt.check_live_only(false);
+        let _ = rt.frame(0.0);
+        let _ = rt.frame(1.0 / 60.0);
+        let rebuilds = rt.stats.rebuilds;
+
+        let (cx, cy) = rt.find("viewer-capture").expect("viewer-capture mounted");
+        rt.pointer_move(cx + 25.0, cy + 15.0);
+        let _ = rt.frame(2.0 / 60.0);
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds,
+            "local pointer move with unchanged glyph and hidden HUD must not rebuild the view"
+        );
     }
 
     #[test]

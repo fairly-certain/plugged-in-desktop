@@ -155,11 +155,14 @@ impl CursorOverlayState {
         }
     }
 
-    /// The parts of the cursor the view draws. Position is not one of them: it reaches the
-    /// overlay through `ViewerState::cursor_offset`, so only a change here re-runs the view.
+    /// The effective mounted glyph drawn by the view (`None` when hidden or suppressed).
+    /// Position is not part of this key: it reaches the overlay through
+    /// `ViewerState::cursor_offset`, so only visibility/owner/shape transitions while visible
+    /// re-run the view.
     #[must_use]
-    pub(crate) fn glyph(&self) -> (bool, CursorShape, bool) {
-        (self.visible, self.shape, self.owner.picr_renders_overlay())
+    pub(crate) fn glyph(&self) -> Option<CursorShape> {
+        (self.visible && self.owner.picr_renders_overlay() && self.shape != CursorShape::Hidden)
+            .then_some(self.shape)
     }
 
     #[inline]
@@ -857,12 +860,14 @@ impl ViewerState {
     }
 
     /// Apply a remote `PICR` cursor update and move the overlay through its `Live` binding.
-    /// Returns `true` only when the view must re-run: the glyph appeared, disappeared or changed
-    /// shape. A move alone lands at display rate without rebuilding or laying out the shell.
+    /// Returns `true` only when the view must re-run: the effective mounted glyph appeared,
+    /// disappeared, or changed visible shape. Sub-pixel jitter within the same quantised cell is
+    /// suppressed so it never wakes the renderer.
     pub(crate) fn apply_remote_cursor(&mut self, cursor: CursorUpdate, now_us: u64) -> bool {
         let before = self.cursor.glyph();
-        let _ = self.cursor.apply_remote(cursor, now_us);
-        self.sync_cursor_offset();
+        if self.cursor.apply_remote(cursor, now_us) {
+            self.sync_cursor_offset();
+        }
         self.cursor.glyph() != before
     }
 
@@ -1594,8 +1599,47 @@ mod tests {
             ..ibeam
         };
         assert!(s.apply_remote_cursor(hidden, 3_000), "hiding rebuilds");
+        let hidden_shape_change = CursorUpdate {
+            visible: false,
+            shape: CursorShape::Crosshair,
+            shape_id: 3,
+            seq: 916,
+            ..hidden
+        };
+        assert!(
+            !s.apply_remote_cursor(hidden_shape_change, 3_500),
+            "changing shape while hidden must not rebuild the view"
+        );
         let stale = CursorUpdate { seq: 900, ..moved };
         assert!(!s.apply_remote_cursor(stale, 4_000), "stale seq is ignored");
+    }
+
+    #[test]
+    fn remote_cursor_subpixel_jitter_does_not_publish_live_offset() {
+        let mut s = ViewerState::scene_viewer_live();
+        let base = CursorUpdate {
+            visible: true,
+            norm_x: 0.500_00,
+            norm_y: 0.500_00,
+            shape_id: 1,
+            seq: 950,
+            ..CursorUpdate::default()
+        };
+        assert!(!s.apply_remote_cursor(base, 1_000));
+        let anchored = s.cursor_offset.get();
+        // Sub-pixel jitter well inside one quantised cell (1 / 4096 ~= 0.000244).
+        let jitter = CursorUpdate {
+            norm_x: 0.500_01,
+            norm_y: 0.500_01,
+            seq: 951,
+            ..base
+        };
+        assert!(!s.apply_remote_cursor(jitter, 2_000));
+        assert_eq!(
+            s.cursor_offset.get(),
+            anchored,
+            "sub-pixel jitter within one quantised cell must not publish a new Live offset"
+        );
     }
 
     #[test]

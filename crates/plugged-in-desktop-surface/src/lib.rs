@@ -16,13 +16,30 @@ use plugged_in_wgpu::{GpuRenderTiming, HeadlessVideoRenderer};
 use rune_media::NativeSurface;
 use rune_media::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Transfer};
 
-/// Colour description of every frame this bridge pushes: BT.709 YCbCr matrix, sRGB transfer and
+/// Colour description for untagged/sRGB frames: BT.709 YCbCr matrix, sRGB transfer and
 /// BT.709/sRGB primaries (Rune's `ColorInfo::gamut`, which Rune `1f013266` made explicit).
 const BT709_SRGB: ColorInfo = ColorInfo {
     matrix: Matrix::Bt709,
     transfer: Transfer::Srgb,
     gamut: ColorGamut::Srgb,
 };
+
+/// Colour description for Apple VideoToolbox-decoded 10-bit `P422_10` frames, which are tagged
+/// with BT.709 transfer and converted YUV→BGRA by `plugged-in-wgpu::Nv12Renderer` without
+/// altering the transfer curve.
+const BT709_TRANSFER: ColorInfo = ColorInfo {
+    matrix: Matrix::Bt709,
+    transfer: Transfer::Bt709,
+    gamut: ColorGamut::Srgb,
+};
+
+#[inline]
+const fn color_info_for_frame(frame: &VideoFrame) -> ColorInfo {
+    match frame.pixel_format {
+        PixelFormat::P422_10 => BT709_TRANSFER,
+        _ => BT709_SRGB,
+    }
+}
 
 /// Install a compositor/GPU completion observer on a Rune [`NativeSurface`] that invokes
 /// `on_presented(frame_id, present_ts_us)` once per newly completed `frame_id` when Metal/Vulkan
@@ -118,7 +135,7 @@ impl RuneVideoBridge {
             width: frame.width,
             height: frame.height,
             format: Format::Bgra,
-            color: BT709_SRGB,
+            color: color_info_for_frame(frame),
             planes: [bgra, Vec::new()],
         };
         surface.push_bytes(bf, u64::from(frame.frame_id))?;
@@ -196,7 +213,7 @@ impl RuneVideoBridge {
             width: frame.width,
             height: frame.height,
             format: fmt,
-            color: BT709_SRGB,
+            color: color_info_for_frame(frame),
             planes: [y_out, uv_out],
         };
         surface.push_bytes(bf, u64::from(frame.frame_id))?;
@@ -262,6 +279,27 @@ mod tests {
             .expect("render via Nv12Renderer into NativeSurface");
         assert!(gpu_res.used_nv12_renderer);
         assert!(gpu_res.gpu_timing.is_some());
+    }
+
+    #[test]
+    fn p422_10_frames_preserve_bt709_transfer_while_untagged_nv12_uses_srgb_fallback() {
+        let (nv12, _) = generate_test_card_with_format(320, 240, 1, PixelFormat::Nv12);
+        let nv12_frame = VideoFrame {
+            frame_id: 1,
+            width: 320,
+            height: 240,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(nv12),
+        };
+        assert_eq!(color_info_for_frame(&nv12_frame), BT709_SRGB);
+
+        let mut p422_frame = nv12_frame;
+        p422_frame.pixel_format = PixelFormat::P422_10;
+        assert_eq!(color_info_for_frame(&p422_frame), BT709_TRANSFER);
     }
 
     #[test]
