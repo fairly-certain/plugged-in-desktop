@@ -19,7 +19,7 @@ use plugged_in_protocol::{
     ActiveSeatSession, CursorOwner, CursorShape, DisplayRect, DisplayTopology, Edge, FormFactor,
     InputEvent, PermissionEntry, PermissionKind, PermissionReport, PermissionStatus,
     SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission, ScreenShareAnswer,
-    SeatDescriptor, SeatReadiness, SeatRole, ViewerSessionGrant,
+    SeatDescriptor, SeatReadiness, SeatRole, ViewerSessionGrant, cursor_overlay_top_left_px,
 };
 use plugged_in_protocol::{CarrierTier, NetworkPath, StressDirective, StressPreset};
 use plugged_in_seat_client::{UnixSeatClient, default_seat_socket_path};
@@ -28,8 +28,9 @@ use plugged_in_session::{
     CursorUpdate, PinnedViewerHandle, PinnedViewerTransport, ScreenShareHandle, ScreenShareHost,
     TelemetryHub, WaterfallSnapshot,
 };
-use rune::{AppHandle, ColorScheme, NativeSurface, TextEdit};
+use rune::{AppHandle, ColorScheme, Live, NativeSurface, TextEdit};
 
+use crate::geometry::fit_rect;
 use crate::link_hud::{FlightBundleSnapshot, LinkRoute, WaterfallHud};
 use crate::receiver::{PreparedSeatScreenViewer, RuneScreenShareHost};
 
@@ -139,6 +140,28 @@ impl Default for CursorOverlayState {
 }
 
 impl CursorOverlayState {
+    /// Hotspot (logical px) of the overlay glyph for `shape` when the remote sends none.
+    #[must_use]
+    pub(crate) fn fallback_hotspot(shape: CursorShape) -> (f32, f32) {
+        match shape {
+            CursorShape::IBeam => (2.0, 9.0),
+            CursorShape::ResizeLeftRight => (9.0, 3.0),
+            CursorShape::ResizeUpDown => (3.0, 9.0),
+            CursorShape::Crosshair => (8.0, 8.0),
+            CursorShape::PointingHand | CursorShape::OpenHand | CursorShape::ClosedHand => {
+                (5.0, 2.0)
+            }
+            _ => (7.0, 7.0),
+        }
+    }
+
+    /// The parts of the cursor the view draws. Position is not one of them: it reaches the
+    /// overlay through `ViewerState::cursor_offset`, so only a change here re-runs the view.
+    #[must_use]
+    pub(crate) fn glyph(&self) -> (bool, CursorShape, bool) {
+        (self.visible, self.shape, self.owner.picr_renders_overlay())
+    }
+
     #[inline]
     #[must_use]
     pub(crate) fn quantize_norm(v: f32) -> i32 {
@@ -165,7 +188,9 @@ impl CursorOverlayState {
     /// Apply a remote `PICR` cursor update. Rejects out-of-order sequences, respects active local
     /// pointer authority for position (while still applying shape/hotspot/scale/owner changes
     /// immediately), enforces single-owner suppression when `EmbeddedInVideo`, and returns
-    /// `true` ONLY when visible cursor state changed so Rune skips redundant relayouts.
+    /// `true` ONLY when visible cursor state changed (quantized position, visibility or glyph).
+    /// The app path is [`ViewerState::apply_remote_cursor`], which moves the overlay through a
+    /// `Live` binding and rebuilds the view only for glyph changes.
     pub(crate) fn apply_remote(&mut self, cursor: CursorUpdate, now_us: u64) -> bool {
         if cursor.seq != 0 && self.seq != 0 && cursor.seq.wrapping_sub(self.seq) > (u32::MAX / 2) {
             return false;
@@ -708,6 +733,11 @@ pub(crate) struct ViewerState {
     pub(crate) status: ConnectionStatus,
     pub(crate) telemetry: StreamTelemetry,
     pub(crate) cursor: CursorOverlayState,
+    /// Top-left of the hardware cursor glyph inside `viewer-capture`, in points. Bound with
+    /// `El::live_offset`, so a 120 Hz `PICR` move redraws the overlay without re-running the view.
+    /// Every write to `cursor`, `viewport_size` or the stream size calls
+    /// [`Self::sync_cursor_offset`].
+    pub(crate) cursor_offset: Live<[f32; 2]>,
     pub(crate) viewport_size: [f32; 2],
     pub(crate) show_hud: bool,
     /// Toggleable 10 Hz waterfall diagnostics / stress HUD (ADR-006).
@@ -750,12 +780,13 @@ impl Default for ViewerState {
             || "~/Library/Application Support/plugged-in/run/seat.sock".into(),
             |p| p.display().to_string(),
         );
-        Self {
+        let state = Self {
             tab: ShellTab::Viewer,
             surface: NativeSurface::new(),
             status: ConnectionStatus::Waiting,
             telemetry: StreamTelemetry::default(),
             cursor: CursorOverlayState::default(),
+            cursor_offset: Live::new([0.0, 0.0]),
             viewport_size: [1280.0, 720.0],
             show_hud: true,
             waterfall: WaterfallHud::default(),
@@ -781,11 +812,66 @@ impl Default for ViewerState {
             flight_out_path: None,
             notice: None,
             session: None,
-        }
+        };
+        state.sync_cursor_offset();
+        state
     }
 }
 
 impl ViewerState {
+    /// Top-left (points, inside `viewer-capture`) of the hardware cursor glyph: the cursor's
+    /// stream position mapped into the letterboxed video rect, less its hotspot.
+    #[must_use]
+    pub(crate) fn cursor_overlay_origin(&self) -> [f32; 2] {
+        let [vw, vh] = self.viewport_size;
+        let r = fit_rect(vw, vh, self.telemetry.width, self.telemetry.height);
+        let (canvas_x, canvas_y, canvas_w, canvas_h) = if r.w > 1.0 && r.h > 1.0 {
+            (r.x, r.y, r.w, r.h)
+        } else {
+            (0.0, 0.0, vw, vh)
+        };
+        let c = &self.cursor;
+        let (hx, hy) = if c.hotspot_x.abs() > 0.01 || c.hotspot_y.abs() > 0.01 {
+            (c.hotspot_x, c.hotspot_y)
+        } else {
+            CursorOverlayState::fallback_hotspot(c.shape)
+        };
+        let (rel_x, rel_y) = cursor_overlay_top_left_px(
+            c.norm_x,
+            c.norm_y,
+            hx,
+            hy,
+            c.scale,
+            self.telemetry.width as f32,
+            self.telemetry.height as f32,
+            canvas_w,
+            canvas_h,
+        );
+        [(canvas_x + rel_x).max(0.0), (canvas_y + rel_y).max(0.0)]
+    }
+
+    /// Publish [`Self::cursor_overlay_origin`] to the overlay's `Live` binding. Returns whether
+    /// the glyph moved. Never wakes the window when the position is unchanged.
+    pub(crate) fn sync_cursor_offset(&self) -> bool {
+        self.cursor_offset.set(self.cursor_overlay_origin())
+    }
+
+    /// Apply a remote `PICR` cursor update and move the overlay through its `Live` binding.
+    /// Returns `true` only when the view must re-run: the glyph appeared, disappeared or changed
+    /// shape. A move alone lands at display rate without rebuilding or laying out the shell.
+    pub(crate) fn apply_remote_cursor(&mut self, cursor: CursorUpdate, now_us: u64) -> bool {
+        let before = self.cursor.glyph();
+        let _ = self.cursor.apply_remote(cursor, now_us);
+        self.sync_cursor_offset();
+        self.cursor.glyph() != before
+    }
+
+    /// Record the viewer canvas size from layout and keep the cursor glyph on its stream point.
+    pub(crate) fn set_viewport_size(&mut self, size: [f32; 2]) {
+        self.viewport_size = size;
+        self.sync_cursor_offset();
+    }
+
     #[must_use]
     pub(crate) fn live(
         surface: NativeSurface,
@@ -1103,7 +1189,7 @@ impl ViewerState {
             return_dead_p50_us: 620,
         };
         let seat_descriptor = fixture_seat_descriptor(permissions.clone(), Some(active_session));
-        Self {
+        let s = Self {
             tab: ShellTab::Viewer,
             surface,
             status: ConnectionStatus::Live,
@@ -1147,7 +1233,9 @@ impl ViewerState {
             appearance: ColorScheme::Dark,
             listen_addr: None,
             ..Self::default()
-        }
+        };
+        s.sync_cursor_offset();
+        s
     }
 
     #[must_use]
@@ -1469,6 +1557,88 @@ mod tests {
         assert!(!cursor.visible);
         assert_eq!(cursor.owner, CursorOwner::EmbeddedInVideo);
         assert!(!cursor.apply_local_pointer(0.30, 0.30, 4_500));
+    }
+
+    #[test]
+    fn remote_cursor_moves_publish_live_offset_and_rebuild_only_on_glyph_change() {
+        let mut s = ViewerState::scene_viewer_live();
+        let start = s.cursor_offset.get();
+        let moved = CursorUpdate {
+            visible: true,
+            norm_x: 0.25,
+            norm_y: 0.75,
+            shape_id: 1,
+            seq: 913,
+            ..CursorUpdate::default()
+        };
+        assert!(
+            !s.apply_remote_cursor(moved, 1_000),
+            "a move alone must not re-run the view"
+        );
+        assert_ne!(s.cursor_offset.get(), start);
+        assert_eq!(s.cursor_offset.get(), s.cursor_overlay_origin());
+
+        let ibeam = CursorUpdate {
+            shape: CursorShape::IBeam,
+            shape_id: 2,
+            seq: 914,
+            ..moved
+        };
+        assert!(s.apply_remote_cursor(ibeam, 2_000), "a new shape rebuilds");
+        // The IBeam's fallback hotspot moves the glyph's top-left as well.
+        assert_eq!(s.cursor_offset.get(), s.cursor_overlay_origin());
+
+        let hidden = CursorUpdate {
+            visible: false,
+            seq: 915,
+            ..ibeam
+        };
+        assert!(s.apply_remote_cursor(hidden, 3_000), "hiding rebuilds");
+        let stale = CursorUpdate { seq: 900, ..moved };
+        assert!(!s.apply_remote_cursor(stale, 4_000), "stale seq is ignored");
+    }
+
+    #[test]
+    fn viewport_and_stream_size_changes_keep_cursor_offset_in_sync() {
+        let mut s = ViewerState::scene_viewer_live();
+        let before = s.cursor_offset.get();
+        s.set_viewport_size([2000.0, 900.0]);
+        assert_ne!(s.cursor_offset.get(), before);
+        assert_eq!(s.cursor_offset.get(), s.cursor_overlay_origin());
+
+        s.telemetry.width = 1280;
+        s.telemetry.height = 1024;
+        assert!(s.sync_cursor_offset());
+        assert!(
+            !s.sync_cursor_offset(),
+            "unchanged position publishes nothing"
+        );
+        assert_eq!(s.cursor_offset.get(), s.cursor_overlay_origin());
+    }
+
+    type NamedScene = (&'static str, fn() -> ViewerState);
+
+    #[test]
+    fn every_scene_starts_with_its_cursor_offset_published() {
+        let scenes: [NamedScene; 9] = [
+            ("default", ViewerState::default),
+            ("viewer-live", ViewerState::scene_viewer_live),
+            ("viewer-idle", ViewerState::scene_viewer_idle),
+            ("viewer-degraded", ViewerState::scene_viewer_degraded),
+            ("viewer-relayed", ViewerState::scene_viewer_relayed),
+            ("topology", ViewerState::scene_topology),
+            ("peers", ViewerState::scene_peers),
+            ("onboarding", ViewerState::scene_onboarding),
+            ("connect", ViewerState::scene_connect),
+        ];
+        for (name, build) in scenes {
+            let s = build();
+            assert_eq!(
+                s.cursor_offset.get(),
+                s.cursor_overlay_origin(),
+                "scene {name}"
+            );
+        }
     }
 
     #[test]
