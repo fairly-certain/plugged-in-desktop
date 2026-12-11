@@ -3,22 +3,17 @@
 
 /// Axis-aligned rectangle in logical element-local coordinates.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(crate) struct FitRect {
-    pub(crate) x: f32,
-    pub(crate) y: f32,
-    pub(crate) w: f32,
-    pub(crate) h: f32,
+pub struct FitRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
 }
 
 /// Computes the exact letterboxed content rectangle for `SurfaceFit::Fit` inside a container
 /// of size `(container_w, container_h)` showing a stream of `(stream_w, stream_h)`.
 #[must_use]
-pub(crate) fn fit_rect(
-    container_w: f32,
-    container_h: f32,
-    stream_w: u32,
-    stream_h: u32,
-) -> FitRect {
+pub fn fit_rect(container_w: f32, container_h: f32, stream_w: u32, stream_h: u32) -> FitRect {
     if !container_w.is_finite()
         || !container_h.is_finite()
         || container_w <= 0.0
@@ -44,7 +39,7 @@ pub(crate) fn fit_rect(
 /// Returns `None` for non-finite coordinates, degenerate stream/container dimensions, or pointers
 /// falling inside the letterbox/pillarbox bars outside the fitted video surface.
 #[must_use]
-pub(crate) fn local_to_stream_norm(
+pub fn local_to_stream_norm(
     local_x: f32,
     local_y: f32,
     container_w: f32,
@@ -72,7 +67,7 @@ pub(crate) fn local_to_stream_norm(
 /// Maps normalized `[0.0, 1.0]` cursor coordinates back into element-local pixels inside `FitRect`.
 #[cfg(test)]
 #[must_use]
-pub(crate) fn norm_to_local(
+fn norm_to_local(
     norm_x: f32,
     norm_y: f32,
     container_w: f32,
@@ -119,6 +114,21 @@ mod tests {
         let (lx, ly) = norm_to_local(0.5, 0.5, 2000.0, 1000.0, 1920, 1080);
         assert!((lx - 1000.0).abs() < 0.1);
         assert!((ly - 500.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_resize_moves_input_with_the_fitted_video() {
+        let (width, height) = (1920, 1080);
+        let before = local_to_stream_norm(1000.0, 100.0, 2000.0, 1000.0, width, height);
+        // At the same height, the narrow viewport has a top letterbox bar.
+        let after = local_to_stream_norm(300.0, 100.0, 600.0, 1000.0, width, height);
+        assert!(before.is_some());
+        assert_eq!(after, None);
+
+        let centre = local_to_stream_norm(300.0, 500.0, 600.0, 1000.0, width, height)
+            .expect("centre remains within the video");
+        assert!((centre.0 - 0.5).abs() < 0.001);
+        assert!((centre.1 - 0.5).abs() < 0.001);
     }
 
     #[test]

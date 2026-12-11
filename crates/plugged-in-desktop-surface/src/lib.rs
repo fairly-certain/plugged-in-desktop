@@ -5,6 +5,8 @@
 //! `#![forbid(unsafe_code)]` while still pushing zero-copy macOS `IOSurface` frames and
 //! GPU-rendered `plugged-in-wgpu::Nv12Renderer` frames (10-bit `P422_10` / Linux `DMA-BUF`).
 
+pub mod geometry;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 

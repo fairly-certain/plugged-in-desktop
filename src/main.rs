@@ -22,7 +22,6 @@
 
 #![forbid(unsafe_code)]
 
-mod geometry;
 mod keymap;
 mod link_hud;
 mod receiver;

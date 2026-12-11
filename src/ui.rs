@@ -19,8 +19,8 @@ use rune::{
 };
 use rune_kit::{Button, ButtonVariant, TextInput};
 
-use crate::geometry::{fit_rect, local_to_stream_norm};
 use crate::keymap::keycode_to_hid;
+use plugged_in_desktop_surface::geometry::{fit_rect, local_to_stream_norm};
 use plugged_in_protocol::{CarrierTier, StressPreset};
 use plugged_in_session::{StressStage, WaterfallSnapshot};
 
