@@ -2,6 +2,8 @@
 
 Use one camera clock. This test measures a remote application reacting to a press. It does not measure predicted pointer movement.
 
+For a phone-only pilot, a parts list and a proposed automated test, see the [optical rig plan](optical-rig-plan.md).
+
 1. Open [the offline target](../scripts/latency-target.html) on the host. It needs no server, saves nothing and reacts to a primary press or Space. Use a dedicated test desktop. Keep notifications and private pixels out of the shot.
 2. Film a physical input indicator and the **viewer's** screen together at a known constant acquisition rate, preferably 240 fps or faster. Use a switch LED driven by the same contact as the input. If using a finger instead, report contact-to-display as an approximation in a separate run. Keep both markers on the same scan line where possible. Lock exposure and confirm no dropped or interpolated frames. Slow-motion playback rate is irrelevant.
 3. Start at 0000. Make presses at irregular intervals of at least one second. Use one input type per recording. For a first check use 20 presses. For a tail comparison collect at least 100 per configuration and repeat. Do not mix warm-up, reconnect or failed starts into steady-state runs. Report those separately.
