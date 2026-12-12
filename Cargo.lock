@@ -3797,6 +3797,7 @@ dependencies = [
  "plugged-in-seat",
  "plugged-in-seat-client",
  "plugged-in-session",
+ "plugged-in-wgpu",
  "rune",
  "rune-kit",
  "rune-theme-opencode",

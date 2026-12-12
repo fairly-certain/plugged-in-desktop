@@ -1,8 +1,9 @@
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use plugged_in_media::decode_barcode_rgba;
 use plugged_in_platform::{SeatAuthPolicy, SeatLease};
 use plugged_in_protocol::{
     ActiveScreenSession, CarrierTier, InputEvent, InputKind, PinScheme, ScreenDialDirection,
@@ -13,6 +14,7 @@ use plugged_in_session::{
     FramePresentation, PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport,
     ScreenShareHost, SessionTransportKind, VideoFrame, spawn_pinned_viewer,
 };
+use plugged_in_wgpu::HeadlessVideoRenderer;
 use tokio::time::{sleep, timeout};
 
 const SID: &str = "desktop-synthetic-v2";
@@ -41,6 +43,11 @@ fn route() -> Result<IrohTierOptions> {
 
 #[derive(Default)]
 struct Sink {
+    renderer: Mutex<Option<HeadlessVideoRenderer>>,
+    first: AtomicU64,
+    requested: AtomicBool,
+    recovery: AtomicU64,
+    bad_readback: AtomicBool,
     decoded: AtomicU64,
     metadata: AtomicU64,
     injected: AtomicU64,
@@ -53,12 +60,47 @@ impl ScreenShareHost for Sink {
     fn on_video_frame(&self, frame: &VideoFrame, warmup: bool) -> FramePresentation {
         if !warmup && frame.width > 0 && frame.height > 0 {
             self.decoded.fetch_add(1, SeqCst);
+            let first = self.first.load(SeqCst);
+            let id = u64::from(frame.frame_id);
+            if id == 0
+                || (first != 0
+                    && (!self.requested.load(SeqCst)
+                        || !frame.is_keyframe
+                        || id <= first
+                        || self.recovery.load(SeqCst) != 0))
+            {
+                return FramePresentation::default();
+            }
+            // Read only the first test card and the next keyframe after a recovery request.
+            let mut slot = self.renderer.lock().expect("renderer poisoned");
+            let renderer = slot.as_mut().expect("renderer missing");
+            let result = renderer
+                .render_frame(frame)
+                .and_then(|_| renderer.readback_rgba());
+            if result
+                .ok()
+                .and_then(|rgba| decode_barcode_rgba(&rgba, frame.width, frame.height))
+                != Some(frame.frame_id & 0xffff)
+            {
+                self.bad_readback.store(true, SeqCst);
+                return FramePresentation::default();
+            }
+            if first == 0 {
+                self.first.store(id, SeqCst);
+            } else {
+                self.recovery.store(id, SeqCst);
+            }
+            return FramePresentation {
+                presented: true,
+                used_nv12_renderer: true,
+                ..Default::default()
+            };
         }
         FramePresentation::default()
     }
 
     fn presented_frame_count(&self) -> Option<u64> {
-        Some(0)
+        Some(u64::from(self.first.load(SeqCst) != 0) + u64::from(self.recovery.load(SeqCst) != 0))
     }
 
     fn on_frame_meta(&self, _: u32, _: u64, _: u64, last_injected: u64) {
@@ -192,6 +234,9 @@ async fn observe(
     let mut probe = None;
     loop {
         sleep(Duration::from_millis(20)).await;
+        if sink.bad_readback.load(SeqCst) {
+            return Err("GPU readback or test-card barcode failed".into());
+        }
         if sink.disconnected.load(SeqCst) {
             return Err("viewer disconnected early".into());
         }
@@ -214,7 +259,7 @@ async fn observe(
                 return Err(format!("unexpected live carrier {}", actual.slug()).into());
             }
         }
-        if !ready {
+        if !ready || sink.first.load(SeqCst) == 0 {
             continue;
         }
         assert_eq!(
@@ -230,7 +275,12 @@ async fn observe(
                 sink.metadata.load(SeqCst),
             )
         });
+        if start.elapsed() >= Duration::from_millis(900) && !sink.requested.load(SeqCst) {
+            handle.force_keyframe();
+            sink.requested.store(true, SeqCst);
+        }
         if start.elapsed() >= Duration::from_secs(3)
+            && sink.recovery.load(SeqCst) > sink.first.load(SeqCst)
             && sink.decoded.load(SeqCst) >= decoded + 3
             && sink.metadata.load(SeqCst) >= metadata + 3
         {
@@ -271,10 +321,14 @@ pub async fn run() -> Result<()> {
     let host = seat("host")?;
     let viewer = seat("viewer")?;
     let result = timeout(Duration::from_secs(40), async {
+        let renderer = HeadlessVideoRenderer::new().await?;
         let config = negotiate(&viewer, &host, &tier).await?;
         let lease = active(&viewer).await?.ok_or("viewer lease missing")?;
         assert!(lease.session_id == SID && lease.role == "viewer" && !lease.allow_input);
-        let sink = Arc::new(Sink::default());
+        let sink = Arc::new(Sink {
+            renderer: Mutex::new(Some(renderer)),
+            ..Sink::default()
+        });
         let handle = spawn_pinned_viewer(config, sink.clone());
         let carrier = observe(&host, &handle, &sink, tier.enabled).await?;
         stop(&host).await?;
@@ -288,16 +342,22 @@ pub async fn run() -> Result<()> {
         handle.shutdown();
         stop(&viewer).await?;
         assert_eq!(sink.injected.load(SeqCst), 0);
-        Ok::<_, Box<dyn std::error::Error>>((carrier, sink.decoded.load(SeqCst)))
+        Ok::<_, Box<dyn std::error::Error>>((
+            carrier,
+            sink.decoded.load(SeqCst),
+            sink.first.load(SeqCst),
+            sink.recovery.load(SeqCst),
+        ))
     })
     .await;
     host.shutdown_active().await;
     viewer.shutdown_active().await;
     drop((host, viewer));
     root.close()?;
-    let (carrier, decoded) = result.map_err(|_| "Seat v2 lifecycle timed out")??;
+    let (carrier, decoded, first, recovery) =
+        result.map_err(|_| "Seat v2 lifecycle timed out")??;
     println!(
-        "seat_v2=ok carrier={} decoded={decoded} presented=0 view_only=true injected_seq=0 stopped=true",
+        "seat_v2=ok carrier={} decoded={decoded} gpu_readbacks=2 first_barcode={first} recovery_barcode={recovery} view_only=true injected_seq=0 stopped=true",
         carrier.slug()
     );
     Ok(())
