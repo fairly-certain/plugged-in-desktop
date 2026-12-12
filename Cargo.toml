@@ -40,6 +40,7 @@ default = []
 macos-fast-udp = ["plugged-in-session/macos-fast-udp"]
 
 [dependencies]
+serde_json = "1"
 plugged-in-desktop-surface = { path = "crates/plugged-in-desktop-surface" }
 plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644" }
 plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644" }
@@ -63,9 +64,6 @@ dbg_macro = "deny"
 todo = "deny"
 undocumented_unsafe_blocks = "deny"
 await_holding_lock = "deny"
-
-[dev-dependencies]
-serde_json = "1"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 plugged-in-wgpu = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "3fb86fd71fa9542363c9236d8ca876fa87352644" }
