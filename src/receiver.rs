@@ -95,12 +95,7 @@ impl ScreenShareHost for RuneScreenShareHost {
 
     fn on_peer_disconnected(&self, listen_addr: SocketAddr) {
         self.handle.update(move |st, _tx| {
-            st.status = ConnectionStatus::Waiting;
-            st.video_peer_connected = false;
-            st.cursor.clear_on_disconnect();
-            st.telemetry.fps = 0.0;
-            st.telemetry.bitrate_mbps = 0.0;
-            st.telemetry.rtt_ms = 0.0;
+            st.reset_viewer();
             st.telemetry.peer_label = if st.listen_addr.is_some() {
                 format!("listening on {listen_addr}")
             } else {
@@ -124,6 +119,7 @@ impl ScreenShareHost for RuneScreenShareHost {
             st.telemetry.width = stats.width;
             st.telemetry.height = stats.height;
             st.sync_cursor_offset();
+            st.telemetry.has_stats = true;
             st.telemetry.fps = stats.fps;
             st.telemetry.bitrate_mbps = stats.bitrate_mbps;
             st.telemetry.decode_ms = stats.decode_ms;
@@ -747,8 +743,11 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                 );
             }
         }
-        SessionCommand::ExportFlightBundle { path, snapshot } => {
-            let telemetry = Arc::clone(&session.viewer_telemetry);
+        SessionCommand::ExportFlightBundle {
+            path,
+            snapshot,
+            telemetry,
+        } => {
             let h = handle.clone();
             let _ = std::thread::Builder::new()
                 .name("plugged-in-flight-bundle".into())

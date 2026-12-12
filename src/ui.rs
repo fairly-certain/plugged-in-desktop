@@ -109,6 +109,16 @@ fn badge(label: &str, fg: rune::Color, bg: rune::Color, p: Paint) -> El {
         .child(text(label).font(p.mono_metric()).color(fg))
 }
 
+fn timing(ms: f64) -> String {
+    if !ms.is_finite() || ms <= 0.0 {
+        "unavailable".into()
+    } else if ms < 0.1 {
+        "<0.1 ms".into()
+    } else {
+        format!("{ms:.1} ms")
+    }
+}
+
 fn top_bar(state: &ViewerState, p: Paint) -> El {
     let t = &state.telemetry;
     let focus_remote = state.focus_is_remote();
@@ -153,7 +163,7 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
         .child(carrier_badge(&t.route, p))
         .children(relayed_pill(&t.route, p))
         .child(badge(
-            &format!("RTT {:.1}ms", t.rtt_ms),
+            &format!("RTT {}", timing(t.rtt_ms)),
             p.text(),
             p.bg_subtle(),
             p,
@@ -215,12 +225,14 @@ fn waterfall_lane(
         } else {
             color
         };
+        let value = metric(sample);
+        if !value.is_finite() {
+            bars = bars.child(el().size(4.0, LANE_PX));
+            continue;
+        }
         bars = bars.child(
-            el().size(
-                4.0,
-                waterfall_bar_height(metric(sample), full_scale, LANE_PX),
-            )
-            .fill(fill),
+            el().size(4.0, waterfall_bar_height(value, full_scale, LANE_PX))
+                .fill(fill),
         );
     }
     col()
@@ -284,7 +296,7 @@ fn stress_controls(stage: StressStage, p: Paint) -> El {
 /// Toggleable 10 Hz waterfall diagnostics / stress HUD (Cmd/Ctrl+Shift+L).
 fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
     let samples = state.waterfall.samples();
-    let summary = state.waterfall.summary();
+    let summary = crate::link_hud::WaterfallHud::summarise(&samples);
     let stress = state.waterfall.stress_snapshot();
     let route = &state.telemetry.route;
     let (bitrate_scale, fps_scale) = if route.capped_recovery() {
@@ -298,33 +310,55 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
             120.0,
         )
     };
+    let t = &state.telemetry;
     let caps_line = if route.capped_recovery() {
         format!(
-            "CappedRecovery ON: <= {CAPPED_RECOVERY_MAX_MBPS:.1} Mbps, <= {CAPPED_RECOVERY_MAX_FPS:.0} fps, idle skip 0.0 Mbps, clipboard HardNoRelay"
+            "Relay limits  {CAPPED_RECOVERY_MAX_MBPS:.1} Mbps · {CAPPED_RECOVERY_MAX_FPS:.0} fps"
         )
     } else {
-        format!("CappedRecovery off ({})", route.tier.slug())
+        "Relay limits off".into()
     };
-    let summary_line = format!(
-        "{} bins @ 10 Hz ({} held) | fps avg {:.1} | peak {:.2} Mbps | RTT p50 {:.1} / p99 {:.1} ms | idle bins {} | cap breaches {}",
-        summary.samples,
-        state.waterfall.recorded_len(),
-        summary.fps_mean,
-        summary.bitrate_peak_mbps,
-        summary.rtt_p50_ms,
-        summary.rtt_p99_ms,
-        summary.idle_bins,
-        summary.cap_breaches,
-    );
-    let stress_line = format!(
-        "stress {} | dropped {} delayed {} passed {} | tier switches {} | keyframes {} | Cmd/Ctrl+Shift+R/N/K start, X stop, E export",
-        stress.stage.as_str(),
-        stress.dropped,
-        stress.delayed,
-        stress.passed,
-        stress.tier_switches,
-        stress.keyframe_requests,
-    );
+    let summary_line = if summary.samples == 0 {
+        "Waiting for stream samples".into()
+    } else {
+        format!(
+            "{} samples · {:.1} fps mean · {:.2} Mbps peak · {} idle · {} over cap",
+            summary.samples,
+            summary.fps_mean,
+            summary.bitrate_peak_mbps,
+            summary.idle_bins,
+            summary.cap_breaches
+        )
+    };
+    let rtt = match (summary.rtt_p50_ms, summary.rtt_p99_ms) {
+        (Some(median), Some(tail)) => format!("RTT p50 {} · p99 {}", timing(median), timing(tail)),
+        _ => "RTT unavailable".into(),
+    };
+    let drops = state
+        .drop_events()
+        .map_or_else(|| "unavailable".into(), |n| n.to_string());
+    let recovery = if t.has_stats {
+        format!(
+            "FEC recovered {} · {}",
+            t.fec_recovered,
+            if t.needs_keyframe {
+                "Waiting for keyframe"
+            } else {
+                "No keyframe pending"
+            }
+        )
+    } else {
+        "Recovery unavailable".into()
+    };
+    let recovery_line = format!("Drop events {drops} · {recovery}");
+    let timing_line = format!("GPU {} · End-to-end latency unavailable", timing(t.gpu_ms));
+    fn sampled_ms(us: u32) -> f64 {
+        if us == 0 {
+            f64::NAN
+        } else {
+            f64::from(us) / 1000.0
+        }
+    }
     let breach_colors = if summary.cap_breaches == 0 {
         p.success()
     } else {
@@ -352,8 +386,10 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
                 .child(carrier_badge(route, p))
                 .children(relayed_pill(route, p))
                 .child(badge(
-                    if summary.cap_breaches == 0 {
-                        "CAPS HELD"
+                    if summary.samples == 0 {
+                        "WAITING"
+                    } else if summary.cap_breaches == 0 {
+                        "NO BREACH"
                     } else {
                         "CAP BREACH"
                     },
@@ -372,44 +408,59 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
                 ),
         )
         .child(text(caps_line).font(p.mono_metric()).color(p.muted()))
-        .child(waterfall_lane(
-            "bitrate Mbps",
-            "waterfall-lane-bitrate",
-            &samples,
-            |s| f64::from(s.bitrate_kbps) / 1000.0,
-            bitrate_scale,
-            p.info().fg,
-            p,
-        ))
-        .child(waterfall_lane(
-            "fps",
-            "waterfall-lane-fps",
-            &samples,
-            |s| f64::from(s.fps),
-            fps_scale,
-            p.success().fg,
-            p,
-        ))
-        .child(waterfall_lane(
-            "RTT ms",
-            "waterfall-lane-rtt",
-            &samples,
-            |s| f64::from(s.wire_rtt_us) / 1000.0,
-            200.0,
-            p.muted(),
-            p,
-        ))
-        .child(waterfall_lane(
-            "total-to-vsync ms",
-            "waterfall-lane-total",
-            &samples,
-            |s| f64::from(s.total_to_vsync_us) / 1000.0,
-            100.0,
-            p.text(),
-            p,
-        ))
+        .child(
+            row()
+                .gap(METRICS.gap_md)
+                .child(waterfall_lane(
+                    "Bitrate (Mbps)",
+                    "waterfall-lane-bitrate",
+                    &samples,
+                    |s| f64::from(s.bitrate_kbps) / 1000.0,
+                    bitrate_scale,
+                    p.info().fg,
+                    p,
+                ))
+                .child(waterfall_lane(
+                    "Frames per second",
+                    "waterfall-lane-fps",
+                    &samples,
+                    |s| f64::from(s.fps),
+                    fps_scale,
+                    p.success().fg,
+                    p,
+                )),
+        )
+        .child(
+            row()
+                .gap(METRICS.gap_md)
+                .child(waterfall_lane(
+                    &rtt,
+                    "waterfall-lane-rtt",
+                    &samples,
+                    |s| sampled_ms(s.wire_rtt_us),
+                    200.0,
+                    p.muted(),
+                    p,
+                ))
+                // Retain the fixture key while plotting measured decode time.
+                .child(waterfall_lane(
+                    &format!("Decode {}", timing(t.decode_ms)),
+                    "waterfall-lane-total",
+                    &samples,
+                    |s| sampled_ms(s.decode_us),
+                    20.0,
+                    p.text(),
+                    p,
+                )),
+        )
         .child(text(summary_line).font(p.mono_metric()).color(p.text()))
-        .child(text(stress_line).font(p.mono_metric()).color(p.muted()))
+        .child(
+            text(recovery_line)
+                .key("viewer-recovery")
+                .font(p.mono_metric())
+                .color(p.text()),
+        )
+        .child(text(timing_line).font(p.mono_metric()).color(p.muted()))
         .child(stress_controls(stress.stage, p))
 }
 
@@ -421,7 +472,9 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
         ConnectionStatus::Degraded => p.warning(),
         ConnectionStatus::Waiting => p.info(),
     };
-    let zc_label = if t.zero_copy {
+    let zc_label = if t.frames_rendered == 0 {
+        "AWAITING FRAME"
+    } else if t.zero_copy {
         "ZERO-COPY GPU"
     } else {
         "GPU UPLOAD"
@@ -432,18 +485,21 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
         p.warning()
     };
 
-    let metrics_line = format!(
-        "{}x{} @ {:.0}fps | {:.2}Mbps (ABR {}k) | dec {:.2}ms | gpu {:.2}ms | FEC {} | in {}",
-        t.width,
-        t.height,
-        t.fps,
-        t.bitrate_mbps,
-        t.abr_target_kbps,
-        t.decode_ms,
-        t.gpu_ms,
-        t.fec_recovered,
-        state.input_events_sent,
-    );
+    let metrics_line = if t.has_stats {
+        format!(
+            "{}×{} · {:.0} fps · {:.2} Mbps · Decode {} · GPU {} · FEC recovered {} · Input {}",
+            t.width,
+            t.height,
+            t.fps,
+            t.bitrate_mbps,
+            timing(t.decode_ms),
+            timing(t.gpu_ms),
+            t.fec_recovered,
+            state.input_events_sent
+        )
+    } else {
+        "Waiting for stream statistics".into()
+    };
 
     row()
         .key("hud-bar")
@@ -1392,6 +1448,14 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
 
 fn peers_view(state: &ViewerState, p: Paint) -> El {
     let t = &state.telemetry;
+    let host_abr = if state.host_streaming && t.fec_group_size > 0 {
+        format!(
+            " | Host target {} kbps (FEC group {})",
+            t.abr_target_kbps, t.fec_group_size
+        )
+    } else {
+        String::new()
+    };
 
     col()
         .key("peers-view")
@@ -1415,12 +1479,10 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                 )
                 .child(
                     text(format!(
-                        "Peer: {} | Transport: {} | RTT: {:.2}ms | ABR target: {} kbps (FEC group {}) | Input-over-video sent: {}",
+                        "Peer: {} | Transport: {} | RTT: {} | Input-over-video sent: {}{host_abr}",
                         t.peer_label,
                         t.transport_label,
-                        t.rtt_ms,
-                        t.abr_target_kbps,
-                        t.fec_group_size,
+                        timing(t.rtt_ms),
                         state.input_events_sent
                     ))
                     .font(p.mono_metric())
@@ -1449,7 +1511,6 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                             Button::new("Force Recovery IDR")
                                 .variant(ButtonVariant::Neutral)
                                 .on_press(|s: &mut ViewerState| {
-                                    s.telemetry.needs_keyframe = true;
                                     if let Some(sess) = &s.session {
                                         sess.send(SessionCommand::ForceKeyframe);
                                     }
@@ -1704,6 +1765,15 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
 
+    #[test]
+    fn timing_labels_keep_missing_values_distinct_from_short_measurements() {
+        for ms in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(timing(ms), "unavailable");
+        }
+        assert_eq!(timing(0.01), "<0.1 ms");
+        assert_eq!(timing(2.34), "2.3 ms");
+    }
+
     type SceneCase = (&'static str, fn() -> ViewerState, &'static str);
 
     #[test]
@@ -1840,6 +1910,7 @@ mod tests {
         assert_eq!(rt.state.waterfall.summary().cap_breaches, 0);
         for key in [
             "waterfall-lane-total",
+            "viewer-recovery",
             "stress-stage-badge",
             "stress-controls",
             "stress-path-roam",

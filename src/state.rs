@@ -10,7 +10,7 @@
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -268,6 +268,7 @@ pub(crate) struct StreamTelemetry {
     pub(crate) gpu_label: String,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) has_stats: bool,
     pub(crate) fps: f64,
     pub(crate) bitrate_mbps: f64,
     pub(crate) abr_target_kbps: u32,
@@ -286,12 +287,13 @@ impl Default for StreamTelemetry {
     fn default() -> Self {
         Self {
             peer_label: SEAT_MODE_PEER_LABEL.into(),
-            transport_label: "QUIC Split Control+Media (WMM VI/VO)".into(),
+            transport_label: "Unavailable".into(),
             route: LinkRoute::default(),
             codec_label: "HEVC HW".into(),
             gpu_label: "Rune NativeSurface + plugged-in-wgpu".into(),
             width: 1920,
             height: 1080,
+            has_stats: false,
             fps: 0.0,
             bitrate_mbps: 0.0,
             abr_target_kbps: 20_000,
@@ -302,7 +304,7 @@ impl Default for StreamTelemetry {
             used_nv12_renderer: false,
             frames_rendered: 0,
             fec_recovered: 0,
-            fec_group_size: 8,
+            fec_group_size: 0,
             needs_keyframe: false,
         }
     }
@@ -466,6 +468,7 @@ pub(crate) enum SessionCommand {
     ExportFlightBundle {
         path: PathBuf,
         snapshot: Box<FlightBundleSnapshot>,
+        telemetry: Arc<TelemetryHub>,
     },
     /// Present an authorized `ViewerSessionGrant` dual-channel (`VO` + `VI`) pinned viewer on
     /// caller-bound endpoints (replacing any previous pinned viewer).
@@ -494,6 +497,89 @@ impl Drop for SeatPollGuard {
     }
 }
 
+/// Retired pinned viewers can still drain callbacks on their decode threads. Give each
+/// viewer its own counter and ignore late lifecycle events from earlier generations.
+struct ScopedViewer {
+    sink: Arc<dyn ScreenShareHost>,
+    current: Arc<AtomicU64>,
+    generation: u64,
+    drops: Arc<AtomicU64>,
+}
+
+impl ScopedViewer {
+    fn active(&self) -> bool {
+        self.current.load(Ordering::Acquire) == self.generation
+    }
+}
+
+impl ScreenShareHost for ScopedViewer {
+    fn on_video_frame(
+        &self,
+        frame: &plugged_in_media::VideoFrame,
+        warmup: bool,
+    ) -> plugged_in_session::FramePresentation {
+        if self.active() {
+            self.sink.on_video_frame(frame, warmup)
+        } else {
+            Default::default()
+        }
+    }
+
+    fn presented_frame_count(&self) -> Option<u64> {
+        self.sink.presented_frame_count()
+    }
+
+    fn on_drop_event(&self, _: &'static str, _: u64, _: Option<u32>, _: &str) {
+        self.drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_transport_discovered(
+        &self,
+        kind: plugged_in_session::SessionTransportKind,
+        label: String,
+    ) {
+        if self.active() {
+            self.sink.on_transport_discovered(kind, label);
+        }
+    }
+
+    fn on_peer_connected(&self, addr: SocketAddr) {
+        if self.active() {
+            self.sink.on_peer_connected(addr);
+        }
+    }
+
+    fn on_peer_disconnected(&self, addr: SocketAddr) {
+        if self.active() {
+            self.sink.on_peer_disconnected(addr);
+        }
+    }
+
+    fn on_stats(&self, stats: plugged_in_session::SessionStats) {
+        if self.active() {
+            self.sink.on_stats(stats);
+        }
+    }
+
+    fn on_cursor(&self, cursor: CursorUpdate) {
+        if self.active() {
+            self.sink.on_cursor(cursor);
+        }
+    }
+
+    fn on_rtt_ms(&self, rtt_ms: f64) {
+        if self.active() {
+            self.sink.on_rtt_ms(rtt_ms);
+        }
+    }
+
+    fn on_notice(&self, message: String) {
+        if self.active() {
+            self.sink.on_notice(message);
+        }
+    }
+}
+
 /// Cloneable UI-to-session + `seat.sock` command handle (`Debug + Clone`).
 #[derive(Clone)]
 pub(crate) struct SessionHandle {
@@ -504,9 +590,7 @@ pub(crate) struct SessionHandle {
     pub(crate) harness_session: Option<Arc<ScreenShareHandle>>,
     /// Active agent-authorized dual-channel (`VO` + `VI`) pinned viewer.
     pub(crate) pinned_viewer: Arc<Mutex<Option<PinnedViewerHandle>>>,
-    /// In-memory flight recorder shared by every pinned viewer this app presents, so the
-    /// bundle export carries the viewer trace across reconnects.
-    pub(crate) viewer_telemetry: Arc<TelemetryHub>,
+    viewer_generation: Arc<AtomicU64>,
     pub(crate) seat_client: Option<UnixSeatClient>,
     pub(crate) app: AppHandle<ViewerState>,
     _poll_guard: Arc<SeatPollGuard>,
@@ -539,7 +623,7 @@ impl SessionHandle {
             host,
             harness_session,
             pinned_viewer: Arc::new(Mutex::new(None)),
-            viewer_telemetry: Arc::new(TelemetryHub::in_memory()),
+            viewer_generation: Arc::default(),
             seat_client,
             app,
             _poll_guard: Arc::new(SeatPollGuard {
@@ -613,13 +697,13 @@ impl SessionHandle {
             .seat_client
             .as_ref()
             .ok_or_else(|| "seat.sock path unavailable on this platform".to_owned())?;
-        self.retire_pinned_viewer();
+        let (host, telemetry) = self.begin_viewer();
         let (grant, handle) = crate::receiver::commit_and_attach_seat_screen_viewer(
             client,
             prepared,
             answer,
-            Arc::clone(&self.host) as Arc<dyn ScreenShareHost>,
-            Some(Arc::clone(&self.viewer_telemetry)),
+            host,
+            Some(telemetry),
         )?;
         self.install_pinned_viewer(&grant, handle);
         Ok(grant)
@@ -634,15 +718,31 @@ impl SessionHandle {
         grant: ViewerSessionGrant,
         transport: PinnedViewerTransport,
     ) -> Result<(), String> {
-        self.retire_pinned_viewer();
-        let handle = crate::receiver::spawn_seat_pinned_viewer(
-            &grant,
-            transport,
-            Arc::clone(&self.host) as Arc<dyn ScreenShareHost>,
-            Some(Arc::clone(&self.viewer_telemetry)),
-        )?;
+        let (host, telemetry) = self.begin_viewer();
+        let handle =
+            crate::receiver::spawn_seat_pinned_viewer(&grant, transport, host, Some(telemetry))?;
         self.install_pinned_viewer(&grant, handle);
         Ok(())
+    }
+
+    // Queue the reset before spawn so an early connected/stats callback survives installation.
+    fn begin_viewer(&self) -> (Arc<dyn ScreenShareHost>, Arc<TelemetryHub>) {
+        self.retire_pinned_viewer();
+        let telemetry = Arc::new(TelemetryHub::in_memory());
+        let trace = Arc::clone(&telemetry);
+        let drops = Arc::new(AtomicU64::new(0));
+        let host = ScopedViewer {
+            sink: self.host.clone(),
+            current: Arc::clone(&self.viewer_generation),
+            generation: self.viewer_generation.load(Ordering::Acquire),
+            drops: Arc::clone(&drops),
+        };
+        self.app.update(move |st, _| {
+            st.reset_viewer();
+            st.viewer_telemetry = Some(trace);
+            st.viewer_drops = Some(drops);
+        });
+        (Arc::new(host), telemetry)
     }
 
     fn install_pinned_viewer(&self, grant: &ViewerSessionGrant, handle: PinnedViewerHandle) {
@@ -657,14 +757,13 @@ impl SessionHandle {
             interactive,
         };
         self.app.update(move |st, _tx| {
-            st.status = ConnectionStatus::Waiting;
-            st.video_peer_connected = false;
-            st.cursor.clear_on_disconnect();
             st.input_forwarding = interactive;
-            st.telemetry.peer_label = format!(
-                "connecting to {} (authorized seat viewer)",
-                summary.host_label
-            );
+            if !st.video_peer_connected {
+                st.telemetry.peer_label = format!(
+                    "connecting to {} (authorized seat viewer)",
+                    summary.host_label
+                );
+            }
             st.notice = Some(if interactive {
                 format!(
                     "Authorized interactive screen session with {} (VO + VI pinned).",
@@ -682,11 +781,12 @@ impl SessionHandle {
 
     /// Shut down the active pinned viewer (releasing held keys) and join it off the UI thread.
     pub(crate) fn retire_pinned_viewer(&self) {
+        self.viewer_generation.fetch_add(1, Ordering::AcqRel);
         let previous = lock_or_recover(&self.pinned_viewer).take();
         if let Some(prev) = previous {
             self.retire_handle(prev);
             self.app.update(|st, _tx| {
-                st.seat_viewer = None;
+                st.reset_viewer();
             });
         }
     }
@@ -735,6 +835,8 @@ pub(crate) struct ViewerState {
     pub(crate) surface: NativeSurface,
     pub(crate) status: ConnectionStatus,
     pub(crate) telemetry: StreamTelemetry,
+    pub(crate) viewer_drops: Option<Arc<AtomicU64>>,
+    pub(crate) viewer_telemetry: Option<Arc<TelemetryHub>>,
     pub(crate) cursor: CursorOverlayState,
     /// Top-left of the hardware cursor glyph inside `viewer-capture`, in points. Bound with
     /// `El::live_offset`, so a 120 Hz `PICR` move redraws the overlay without re-running the view.
@@ -788,6 +890,8 @@ impl Default for ViewerState {
             surface: NativeSurface::new(),
             status: ConnectionStatus::Waiting,
             telemetry: StreamTelemetry::default(),
+            viewer_drops: None,
+            viewer_telemetry: None,
             cursor: CursorOverlayState::default(),
             cursor_offset: Live::new([0.0, 0.0]),
             viewport_size: [1280.0, 720.0],
@@ -822,6 +926,28 @@ impl Default for ViewerState {
 }
 
 impl ViewerState {
+    pub(crate) fn reset_viewer(&mut self) {
+        self.status = ConnectionStatus::Waiting;
+        self.video_peer_connected = false;
+        self.cursor.clear_on_disconnect();
+        self.seat_viewer = None;
+        self.viewer_drops = None;
+        self.viewer_telemetry = None;
+        self.telemetry = StreamTelemetry {
+            gpu_label: std::mem::take(&mut self.telemetry.gpu_label),
+            ..StreamTelemetry::default()
+        };
+        let visible = self.waterfall.visible;
+        self.waterfall = WaterfallHud::default();
+        self.waterfall.visible = visible;
+    }
+
+    pub(crate) fn drop_events(&self) -> Option<u64> {
+        self.viewer_drops
+            .as_ref()
+            .map(|count| count.load(Ordering::Relaxed))
+    }
+
     /// Top-left (points, inside `viewer-capture`) of the hardware cursor glyph: the cursor's
     /// stream position mapped into the letterboxed video rect, less its hotspot.
     #[must_use]
@@ -1206,6 +1332,7 @@ impl ViewerState {
                 gpu_label: "Zero-Copy IOSurface / DMA-BUF + Nv12Renderer".into(),
                 width: 1920,
                 height: 1080,
+                has_stats: true,
                 fps: 120.0,
                 bitrate_mbps: 18.4,
                 abr_target_kbps: 20_000,
@@ -1291,8 +1418,6 @@ impl ViewerState {
                 ts_us: u64::from(i) * 100_000,
                 wire_rtt_us: 44_000 + (i % 6) * 1000,
                 decode_us: 2_400,
-                present_to_vsync_us: 400,
-                total_to_vsync_us: 2_400 + 22_000 + 400,
                 bitrate_kbps: if idle { 0 } else { 1_100 + (i % 4) * 100 },
                 fps: if idle { 0.0 } else { 30.0 },
                 carrier_tier: s.telemetry.route.tier,
@@ -1307,26 +1432,26 @@ impl ViewerState {
     /// at most one sample per 100 ms). `ts_us` is `plugged_in_media::now_monotonic_us`.
     pub(crate) fn record_waterfall_sample(&mut self, ts_us: u64) -> bool {
         let t = &self.telemetry;
-        let us = |ms: f64| (ms * 1000.0).clamp(0.0, f64::from(u32::MAX)) as u32;
-        let decode_us = us(t.decode_ms);
-        let wire_rtt_us = us(t.rtt_ms);
-        let present_to_vsync_us = us(t.gpu_ms);
+        if !t.has_stats {
+            return false;
+        }
+        let scaled = |value: f64| {
+            if value.is_finite() {
+                (value * 1000.0).round() as u32
+            } else {
+                0
+            }
+        };
         let sample = WaterfallSnapshot {
             ts_us,
-            encode_us: 0,
-            wire_rtt_us,
-            decode_us,
-            present_to_vsync_us,
-            total_to_vsync_us: decode_us
-                .saturating_add(wire_rtt_us / 2)
-                .saturating_add(present_to_vsync_us),
-            bitrate_kbps: us(t.bitrate_mbps),
+            wire_rtt_us: scaled(t.rtt_ms),
+            decode_us: scaled(t.decode_ms),
+            bitrate_kbps: scaled(t.bitrate_mbps),
             fps: t.fps as f32,
-            dropped_frames: 0,
-            picr_cursor_hz: 0.0,
+            dropped_frames: self.drop_events().unwrap_or_default(),
             carrier_tier: t.route.tier,
             relayed_low_bandwidth: t.route.relayed_low_bandwidth,
-            active_stress_stage: self.waterfall.stress_stage(),
+            ..WaterfallSnapshot::default()
         };
         self.waterfall.record(sample)
     }
@@ -1390,9 +1515,15 @@ impl ViewerState {
             |p| p.with_extension("bundle.json"),
         );
         let session_id = self.seat_viewer.as_ref().map(|v| v.session_id.clone());
-        let snapshot = self
+        let mut snapshot = self
             .waterfall
             .bundle_snapshot(&self.telemetry.route, session_id);
+        snapshot.drop_events = self.drop_events();
+        if self.telemetry.has_stats {
+            let gpu = self.telemetry.gpu_ms;
+            snapshot.last_gpu_ms = (gpu.is_finite() && gpu > 0.0).then_some(gpu);
+            snapshot.recovery = Some((self.telemetry.fec_recovered, self.telemetry.needs_keyframe));
+        }
         let bins = snapshot.waterfall.len();
         if let Some(sess) = &self.session {
             self.notice = Some(format!(
@@ -1402,6 +1533,10 @@ impl ViewerState {
             sess.send(SessionCommand::ExportFlightBundle {
                 path: path.clone(),
                 snapshot: Box::new(snapshot),
+                telemetry: self
+                    .viewer_telemetry
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(TelemetryHub::in_memory())),
             });
         } else {
             self.notice = Some(format!(
@@ -1701,6 +1836,66 @@ mod tests {
         let custom = PathBuf::from("/tmp/custom-flight-test.jsonl");
         st.flight_out_path = Some(custom.clone());
         assert_eq!(st.dump_flight_recorder("hotkey"), custom);
+    }
+
+    #[test]
+    fn viewer_bins_use_session_drops_and_never_infer_vsync_from_gpu_or_rtt() {
+        let mut st = ViewerState::scene_viewer_live();
+        struct Sink;
+        impl ScreenShareHost for Sink {
+            fn on_video_frame(
+                &self,
+                _: &plugged_in_media::VideoFrame,
+                _: bool,
+            ) -> plugged_in_session::FramePresentation {
+                unreachable!("drop events should not touch presentation")
+            }
+            fn on_peer_disconnected(&self, _: SocketAddr) {
+                panic!("retired viewer disconnected the replacement")
+            }
+        }
+        let viewer = ScopedViewer {
+            sink: Arc::new(Sink),
+            current: Arc::default(),
+            generation: 0,
+            drops: Arc::default(),
+        };
+        st.viewer_drops = Some(Arc::clone(&viewer.drops));
+        viewer.on_drop_event("wire_whole_frame_lost", 0, Some(1), "");
+        viewer.on_drop_event("viewer_decode_err", 0, Some(2), "");
+        assert!(!st.on_wan_tick(None, 100_000));
+        for id in 3..=5 {
+            viewer.on_drop_event("viewer_keyframe_wait_suppressed", 0, Some(id), "");
+        }
+        assert!(!st.on_wan_tick(None, 110_000));
+        assert!(!st.on_wan_tick(None, 200_000));
+        let bins = st.waterfall.samples();
+        assert_eq!(bins.len(), 2);
+        assert_eq!(bins[0].dropped_frames, 2);
+        assert_eq!(bins[1].dropped_frames, 5);
+        assert_eq!(bins[1].decode_us, 2200);
+        assert_eq!(bins[1].wire_rtt_us, 4100);
+        assert_eq!(bins[1].present_to_vsync_us, 0);
+        assert_eq!(bins[1].total_to_vsync_us, 0);
+        viewer.current.store(1, Ordering::Release);
+        viewer.on_peer_disconnected(SocketAddr::from(([127, 0, 0, 1], 0)));
+    }
+
+    #[test]
+    fn reset_keeps_hud_preference_and_clears_session_measurements() {
+        let mut st = ViewerState::scene_viewer_relayed();
+        st.viewer_drops = Some(Arc::new(AtomicU64::new(12)));
+        st.telemetry.needs_keyframe = true;
+        st.reset_viewer();
+        assert!(st.waterfall.visible);
+        assert_eq!(st.waterfall.recorded_len(), 0);
+        assert!(!st.waterfall.stress_snapshot().armed);
+        assert_eq!(st.drop_events(), None);
+        assert!(!st.telemetry.needs_keyframe);
+        assert_eq!(st.telemetry.route, LinkRoute::default());
+        st.status = ConnectionStatus::Live;
+        assert!(!st.on_wan_tick(None, 100_000));
+        assert_eq!(st.waterfall.recorded_len(), 0);
     }
 
     #[test]

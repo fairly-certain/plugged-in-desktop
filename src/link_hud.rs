@@ -116,8 +116,8 @@ pub(crate) struct WaterfallSummary {
     pub(crate) samples: usize,
     pub(crate) fps_mean: f64,
     pub(crate) bitrate_peak_mbps: f64,
-    pub(crate) rtt_p50_ms: f64,
-    pub(crate) rtt_p99_ms: f64,
+    pub(crate) rtt_p50_ms: Option<f64>,
+    pub(crate) rtt_p99_ms: Option<f64>,
     pub(crate) cap_breaches: usize,
     pub(crate) idle_bins: usize,
 }
@@ -129,13 +129,16 @@ pub(crate) struct FlightBundleSnapshot {
     pub(crate) route: LinkRoute,
     pub(crate) waterfall: Vec<WaterfallSnapshot>,
     pub(crate) stress: StressSnapshot,
+    pub(crate) drop_events: Option<u64>,
+    pub(crate) recovery: Option<(u64, bool)>,
+    pub(crate) last_gpu_ms: Option<f64>,
 }
 
 impl FlightBundleSnapshot {
     /// `SCHEMA.md` `schema_version: 1` bundle JSON with the viewer's trace events attached.
     #[must_use]
     pub(crate) fn to_json(&self, trace_events: &[TraceEvent], ts_unix_s: u64) -> String {
-        export_flight_recorder_bundle_json(&FlightBundleInput {
+        let raw = export_flight_recorder_bundle_json(&FlightBundleInput {
             experiment_id: "desktop-flight-recorder",
             session_id: self.session_id.as_deref(),
             role: "viewer",
@@ -147,7 +150,62 @@ impl FlightBundleSnapshot {
             trace_events,
             stuck_keys: 0,
             ts_unix_s,
-        })
+        });
+        // Core v1 has numeric-only slots and calculates percentiles even for missing
+        // samples. Only adapt the desktop export, off the UI thread.
+        use serde_json::{Value, json};
+        let mut bundle: Value = serde_json::from_str(&raw).expect("core serialised bundle");
+        // The local preset mirror has no feedback about the host's actual packet actions.
+        bundle["stress"]["source"] = json!("viewer_preset");
+        for key in [
+            "dropped",
+            "delayed",
+            "passed",
+            "tier_switches",
+            "keyframe_requests",
+            "refused_directives",
+        ] {
+            bundle["stress"][key] = Value::Null;
+        }
+        let metrics = &mut bundle["metrics"];
+        // Drop callbacks are events, not a count of unique frames in this ring window.
+        for key in [
+            "video_to_vsync_p50_ms",
+            "video_to_vsync_p95_ms",
+            "frame_drop_pct",
+            "hot_allocs",
+            "stuck_keys",
+        ] {
+            metrics[key] = Value::Null;
+        }
+        if !self.waterfall.iter().any(|bin| bin.fps == 0.0) {
+            metrics["idle_mbps"] = Value::Null;
+        }
+        metrics["last_gpu_ms"] = json!(self.last_gpu_ms);
+        metrics["viewer_drop_events"] = json!(self.drop_events);
+        metrics["fec_recovered_frames"] = json!(self.recovery.map(|r| r.0));
+        metrics["needs_keyframe"] = json!(self.recovery.map(|r| r.1));
+        if let Some(bins) = bundle["waterfall"].as_array_mut() {
+            for bin in bins {
+                for key in [
+                    "encode_us",
+                    "present_to_vsync_us",
+                    "total_to_vsync_us",
+                    "picr_cursor_hz",
+                ] {
+                    bin[key] = Value::Null;
+                }
+                for key in ["wire_rtt_us", "decode_us"] {
+                    if bin[key] == 0 {
+                        bin[key] = Value::Null;
+                    }
+                }
+                if self.drop_events.is_none() {
+                    bin["dropped_frames"] = Value::Null;
+                }
+            }
+        }
+        bundle.to_string()
     }
 }
 
@@ -179,7 +237,7 @@ impl WaterfallHud {
     /// stamps the active stress stage. Returns `true` when stored.
     pub(crate) fn record(&mut self, mut sample: WaterfallSnapshot) -> bool {
         self.stress.tick(sample.ts_us);
-        sample.active_stress_stage = self.stress.stage();
+        sample.active_stress_stage = self.stress_stage();
         self.recorder.record(sample)
     }
 
@@ -192,24 +250,33 @@ impl WaterfallHud {
         all
     }
 
+    #[cfg(test)]
     /// Total samples held for export (up to 60 s).
     #[must_use]
     pub(crate) fn recorded_len(&self) -> usize {
         self.recorder.len()
     }
 
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn summary(&self) -> WaterfallSummary {
-        let samples = self.samples();
+        Self::summarise(&self.samples())
+    }
+
+    pub(crate) fn summarise(samples: &[WaterfallSnapshot]) -> WaterfallSummary {
         let n = samples.len();
         if n == 0 {
             return WaterfallSummary::default();
         }
-        let mut rtts: Vec<u32> = samples.iter().map(|s| s.wire_rtt_us).collect();
+        let mut rtts: Vec<u32> = samples
+            .iter()
+            .map(|s| s.wire_rtt_us)
+            .filter(|&us| us > 0)
+            .collect();
         rtts.sort_unstable();
-        let pct = |q: f64| -> f64 {
-            let idx = ((n - 1) as f64 * q).round() as usize;
-            f64::from(rtts[idx.min(n - 1)]) / 1000.0
+        let pct = |q: f64| -> Option<f64> {
+            let idx = (rtts.len().checked_sub(1)? as f64 * q).round() as usize;
+            Some(f64::from(rtts[idx]) / 1000.0)
         };
         WaterfallSummary {
             samples: n,
@@ -259,6 +326,9 @@ impl WaterfallHud {
             route: route.clone(),
             waterfall: self.recorder.to_vec(),
             stress: self.stress.snapshot(),
+            drop_events: None,
+            recovery: None,
+            last_gpu_ms: None,
         }
     }
 }
@@ -352,6 +422,52 @@ mod tests {
         assert_eq!(s.idle_bins, 1);
         assert!((s.bitrate_peak_mbps - 18.0).abs() < f64::EPSILON);
         assert!(s.rtt_p99_ms >= s.rtt_p50_ms);
+    }
+
+    #[test]
+    fn missing_timings_are_excluded_but_measured_idle_zeroes_survive_export() {
+        let mut hud = WaterfallHud::default();
+        hud.record(sample(0, 0, 0.0, false));
+        assert_eq!(hud.summary().rtt_p50_ms, None);
+        hud.record(sample(100, 400, 30.0, false));
+        assert_eq!(hud.summary().rtt_p50_ms, Some(1.0));
+        let mut snapshot = hud.bundle_snapshot(&LinkRoute::default(), None);
+        let export = |s: &FlightBundleSnapshot| -> serde_json::Value {
+            serde_json::from_str(&s.to_json(&[], 1)).expect("bundle")
+        };
+        let v = export(&snapshot);
+        let idle = &v["waterfall"][0];
+        for field in [
+            "wire_rtt_us",
+            "decode_us",
+            "encode_us",
+            "present_to_vsync_us",
+            "total_to_vsync_us",
+            "dropped_frames",
+            "picr_cursor_hz",
+        ] {
+            assert!(idle[field].is_null(), "{field}");
+        }
+        assert_eq!(idle["bitrate_kbps"], 0);
+        assert_eq!(v["metrics"]["idle_mbps"], 0.0);
+        for field in [
+            "video_to_vsync_p50_ms",
+            "video_to_vsync_p95_ms",
+            "frame_drop_pct",
+            "viewer_drop_events",
+            "needs_keyframe",
+        ] {
+            assert!(v["metrics"][field].is_null(), "{field}");
+        }
+        snapshot.drop_events = Some(3);
+        snapshot.recovery = Some((2, true));
+        snapshot.waterfall[1].dropped_frames = 3;
+        let v = export(&snapshot);
+        assert_eq!(v["metrics"]["fec_recovered_frames"], 2);
+        assert_eq!(v["metrics"]["needs_keyframe"], true);
+        assert_eq!(v["metrics"]["viewer_drop_events"], 3);
+        assert_eq!(v["waterfall"][1]["dropped_frames"], 3);
+        assert_eq!(v["waterfall"][1]["wire_rtt_us"], 1000);
     }
 
     #[test]
