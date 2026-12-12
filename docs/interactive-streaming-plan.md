@@ -58,8 +58,12 @@ Alternate baseline and candidate on the same device and route. Include typing, d
 
 **Phase 2 started.** Somewhere Desktop now holds a visible overlay's local position during motion for 150 ms after each change. The latest host correction is applied on the next host sample or statistics tick after expiry. Cursor shape, hiding and ownership changes remain immediate. This is a timed approximation for separate cursors. It does not improve the embedded Linux pointer or establish a physical latency gain.
 
+**Phase 2, Linux host.** The library now reads PipeWire cursor metadata on a second connection to the same authorised screen. Cold and prewarmed Monitor capture each produced an HEVC keyframe and a visible PICR packet on GNOME at 1920 × 1080. The embedded control produced a keyframe and a hidden PICR packet. All three kept DMA-BUF at the video source. Disabling PipeWire modules in the reader process exercised embedded recovery for both starts. This verifies the host. A physical viewer, virtual monitor, second compositor and optical response still need testing.
+
+The first version forced the encoder onto ordinary raw video. Keep the DMA-BUF comparison in the Linux hardware check. The current viewer draws its standard pointer at the host click point. Exact Linux cursor artwork still requires embedded mode.
+
 ## What's Next
 
-1. Measure the same physical rig locally and over direct LAN, then through a verified relay. Include Mac-hosted overlay and Linux-hosted embedded capture as separate cases. Pair the recording with per-attempt diagnostics.
-2. Connect Linux cursor metadata on both normal and prewarmed capture paths. Verify fallback with a compositor lacking metadata and preserve existing seat permissions.
+1. Build the candidate host with the PipeWire SDK. Check one pointer on a Mac viewer in both apps, including dragging, hiding, scaling, rotation, monitor edges, virtual displays, revocation and host takeover. Repeat on a compositor without metadata. Record any second-reader cost in frame age, CPU and energy.
+2. Alternate embedded and separated capture on the same physical rig locally, over direct LAN and through a verified relay. Include Mac-hosted overlay as a separate case. Pair optical recordings with per-attempt diagnostics. Measure pointer movement and remote hover independently.
 3. Share the tested behaviour between viewers and mobile. Test delayed input acknowledgements beyond 150 ms and stationary host corrections before replacing the timer. Use the resulting traces to pick the first frame queuing experiment.
