@@ -1,4 +1,4 @@
-"""Round 1. Replay keyed taps in deterministic Rune fixtures only."""
+"""Replay keyed taps in deterministic Rune fixtures only."""
 
 import argparse
 import json
@@ -87,6 +87,26 @@ def mixed(tree):
         "missing_source_reasons",
     )
     return tree.button(SIDECAR)
+
+
+def starting(tree):
+    key = "devices-screen-cancel"
+    require(tree.keys.count(key) == 1, "missing_or_ambiguous_cancel")
+    node = tree.nodes[tree.keys.index(key)]
+    require(
+        node.get("name") == "Cancel screen start on maybe"
+        and node.get("role") == "button"
+        and "click" in node.get("actions", [])
+        and not node.get("disabled"),
+        "cancel_unavailable",
+    )
+    return key
+
+
+def cancelled(tree):
+    devices(tree)
+    require("devices-screen-cancel" not in tree.keys, "cancel_still_open")
+    require("Screen start cancelled" in tree.names, "missing_cancel_notice")
 
 
 def live(tree):
@@ -245,7 +265,13 @@ def main():
         [("source-decisions", mixed), ("sidecar-live", live)],
         args.timeout,
     )
-    return 0 if sidecar and relay and independent else 1
+    cancellation = run(
+        args.somewhere.absolute(),
+        "devices-starting",
+        [("starting", starting), ("cancel", cancelled)],
+        args.timeout,
+    )
+    return 0 if sidecar and relay and independent and cancellation else 1
 
 
 if __name__ == "__main__":

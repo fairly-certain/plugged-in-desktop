@@ -54,9 +54,13 @@ PEERS = [
 ]
 
 
+STARTING = [button("Cancel screen start on maybe", "devices-screen-cancel")]
+CANCELLED = READY + [{"name": "Screen start cancelled"}]
+
+
 class SmokeTests(unittest.TestCase):
     def invoke(self, *trees):
-        pending = iter((*trees, MIXED, LIVE))
+        pending = iter((*trees, MIXED, LIVE, STARTING, CANCELLED))
         self.taps = []
 
         def fake_rune(cmd, **kwargs):
@@ -88,7 +92,7 @@ class SmokeTests(unittest.TestCase):
             code = smoke.main()
         self.assertNotIn("private-peer", output.getvalue())
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual(len(rows), 9)
+        self.assertEqual(len(rows), 11)
         self.assertTrue(all(row["fixture_only"] for row in rows))
         return code, rows
 
@@ -113,7 +117,18 @@ class SmokeTests(unittest.TestCase):
             ],
         )
         self.assertEqual(self.taps[6], ["tab-peers", "tab-viewer"])
-        self.assertEqual(self.taps[-1], ["private-peer"])
+        self.assertEqual(self.taps[8], ["private-peer"])
+        self.assertEqual(self.taps[-1], ["devices-screen-cancel"])
+
+    def test_cancel_rejects_disabled_or_stale_controls(self):
+        for check, nodes in [
+            (smoke.starting, [dict(STARTING[0], disabled=True)]),
+            (smoke.starting, STARTING * 2),
+            (smoke.cancelled, CANCELLED + STARTING),
+            (smoke.cancelled, READY),
+        ]:
+            with self.assertRaises(smoke.Failure):
+                check(smoke.Tree({"accessibility": {"children": nodes}}))
 
     def test_mixed_needs_independent_actions_and_reasons(self):
         for nodes in [

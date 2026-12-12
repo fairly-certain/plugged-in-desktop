@@ -17,7 +17,7 @@ Standalone native desktop & mobile frontends wrapping [`plugged-in`](../plugged-
 
 See [`../plugged-in-internal`](../plugged-in-internal) for full architecture specs, ADRs, and the phased implementation roadmap.
 
-## Round 1 desktop fixture smoke test
+## Desktop fixture smoke test
 
 Run from this checkout with existing debug binaries here and in the sibling
 `somewhere-desktop` checkout. Use `--somewhere PATH` and `--plugged-in PATH`
@@ -36,7 +36,9 @@ Link sharing details and the return to the relayed viewer. These fixtures
 exercise UI state only. They use no live backend or real input and do not
 verify capture, network transport or remote cleanup.
 
-Expect nine JSON lines on stdout. Each includes `fixture_only`, `scene`,
+An additional scene cancels a pending start and checks that both start actions return.
+
+Expect eleven JSON lines on stdout. Each includes `fixture_only`, `scene`,
 `stage`, `status` and wall-clock `elapsed_ms` for the whole replay. Failures
 include a fixed `error` code. Later stages in that scene are skipped. The other
 scenes still run. Exit code 1 means a stage failed. Each process has a
