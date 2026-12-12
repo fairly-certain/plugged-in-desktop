@@ -44,3 +44,19 @@ include a fixed `error` code. Later stages in that scene are skipped. The other
 scenes still run. Exit code 1 means a stage failed. Each process has a
 20-second timeout (override with `--timeout 1` through `--timeout 300`).
 The runner discards app logs and removes temporary trees and scripts.
+
+## Reading viewer diagnostics
+
+The HUD reports the current session’s drop callbacks, recovered frames and
+keyframe state. Several callbacks can refer to the same frame. Use
+`metrics.viewer_drop_events` as a cumulative count and avoid summing the
+`waterfall[].dropped_frames` snapshots. A zero count means the viewer had
+a counter and received no callbacks.
+
+The desktop flight export keeps the v1 envelope. Readers must accept JSON
+`null` for unavailable measurements, including the frame drop percentage,
+time to vsync and host-side stress counters. The stress preset describes
+what the viewer requested. GPU time covers only the measured rendering step.
+
+For a separate Linux check of the carrier, rebind and decoded pixels, see
+[the synthetic Seat test](docs/seat-v2-synthetic.md).
