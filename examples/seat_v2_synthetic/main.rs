@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod quality;
 
 #[cfg(target_os = "linux")]
 #[tokio::main(worker_threads = 4)]

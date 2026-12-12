@@ -1,10 +1,14 @@
+use crate::quality;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use plugged_in_media::decode_barcode_rgba;
-use plugged_in_platform::{SeatAuthPolicy, SeatLease};
+use plugged_in_platform::{
+    MockNetworkBackend, MockPowerBackend, NetworkChangeKind, NetworkCoordinator, PowerCoordinator,
+    SeatAuthPolicy, SeatLease,
+};
 use plugged_in_protocol::{
     ActiveScreenSession, CarrierTier, InputEvent, InputKind, PinScheme, ScreenDialDirection,
     ScreenPermission, SeatRequest, SeatResponse,
@@ -54,6 +58,13 @@ struct Sink {
     connected: AtomicBool,
     disconnected: AtomicBool,
     initial_relay: AtomicBool,
+    rebound: AtomicU64,
+    failed_rebind: AtomicBool,
+    last_frame: AtomicU64,
+    requested_after: AtomicU64,
+    change: std::sync::OnceLock<Instant>,
+    fresh_ms: std::sync::OnceLock<u128>,
+    sample: Mutex<Option<quality::Sample>>,
 }
 
 impl ScreenShareHost for Sink {
@@ -62,11 +73,12 @@ impl ScreenShareHost for Sink {
             self.decoded.fetch_add(1, SeqCst);
             let first = self.first.load(SeqCst);
             let id = u64::from(frame.frame_id);
+            self.last_frame.fetch_max(id, SeqCst);
             if id == 0
                 || (first != 0
                     && (!self.requested.load(SeqCst)
                         || !frame.is_keyframe
-                        || id <= first
+                        || id <= self.requested_after.load(SeqCst)
                         || self.recovery.load(SeqCst) != 0))
             {
                 return FramePresentation::default();
@@ -77,9 +89,11 @@ impl ScreenShareHost for Sink {
             let result = renderer
                 .render_frame(frame)
                 .and_then(|_| renderer.readback_rgba());
-            if result
-                .ok()
-                .and_then(|rgba| decode_barcode_rgba(&rgba, frame.width, frame.height))
+            let Ok(rgba) = result else {
+                self.bad_readback.store(true, SeqCst);
+                return FramePresentation::default();
+            };
+            if decode_barcode_rgba(&rgba, frame.width, frame.height)
                 != Some(frame.frame_id & 0xffff)
             {
                 self.bad_readback.store(true, SeqCst);
@@ -88,6 +102,11 @@ impl ScreenShareHost for Sink {
             if first == 0 {
                 self.first.store(id, SeqCst);
             } else {
+                if let Some(change) = self.change.get() {
+                    self.fresh_ms.get_or_init(|| change.elapsed().as_millis());
+                }
+                *self.sample.lock().expect("quality sample") =
+                    Some(quality::Sample::capture(frame, rgba));
                 self.recovery.store(id, SeqCst);
             }
             return FramePresentation {
@@ -106,6 +125,17 @@ impl ScreenShareHost for Sink {
     fn on_frame_meta(&self, _: u32, _: u64, _: u64, last_injected: u64) {
         self.injected.fetch_max(last_injected, SeqCst);
         self.metadata.fetch_add(1, SeqCst);
+    }
+
+    fn on_notice(&self, notice: String) {
+        if notice.starts_with("network rebind #") {
+            if !notice.contains("(wake_and_network_change, 3 coalesced)")
+                || notice.contains("failed:")
+            {
+                self.failed_rebind.store(true, SeqCst);
+            }
+            self.rebound.fetch_add(1, SeqCst);
+        }
     }
 
     fn on_transport_discovered(&self, kind: SessionTransportKind, _: String) {
@@ -229,6 +259,8 @@ async fn observe(
     handle: &PinnedViewerHandle,
     sink: &Sink,
     relay: bool,
+    net: &MockNetworkBackend,
+    power: &MockPowerBackend,
 ) -> Result<CarrierTier> {
     assert!(!handle.allow_input());
     let mut probe = None;
@@ -275,7 +307,21 @@ async fn observe(
                 sink.metadata.load(SeqCst),
             )
         });
-        if start.elapsed() >= Duration::from_millis(900) && !sink.requested.load(SeqCst) {
+        if start.elapsed() >= Duration::from_millis(900) && sink.change.get().is_none() {
+            sink.change.set(Instant::now()).expect("one burst");
+            if net.emit_change(NetworkChangeKind::RouteChanged) == 0
+                || net.emit_change(NetworkChangeKind::InterfaceOrAddressChanged) == 0
+                || power.trigger_did_wake() == 0
+            {
+                return Err("missing network or wake listener".into());
+            }
+        }
+        if sink.failed_rebind.load(SeqCst) || sink.rebound.load(SeqCst) > 1 {
+            return Err("network burst failed or rebound more than once".into());
+        }
+        if sink.rebound.load(SeqCst) == 1 && !sink.requested.load(SeqCst) {
+            sink.requested_after
+                .store(sink.last_frame.load(SeqCst), SeqCst);
             handle.force_keyframe();
             sink.requested.store(true, SeqCst);
         }
@@ -322,7 +368,12 @@ pub async fn run() -> Result<()> {
     let viewer = seat("viewer")?;
     let result = timeout(Duration::from_secs(40), async {
         let renderer = HeadlessVideoRenderer::new().await?;
-        let config = negotiate(&viewer, &host, &tier).await?;
+        let net = MockNetworkBackend::new();
+        let power = MockPowerBackend::new();
+        let config = negotiate(&viewer, &host, &tier)
+            .await?
+            .with_network(NetworkCoordinator::with_backend(net.clone()))
+            .with_power(PowerCoordinator::with_backend(power.clone()));
         let lease = active(&viewer).await?.ok_or("viewer lease missing")?;
         assert!(lease.session_id == SID && lease.role == "viewer" && !lease.allow_input);
         let sink = Arc::new(Sink {
@@ -330,7 +381,7 @@ pub async fn run() -> Result<()> {
             ..Sink::default()
         });
         let handle = spawn_pinned_viewer(config, sink.clone());
-        let carrier = observe(&host, &handle, &sink, tier.enabled).await?;
+        let carrier = observe(&host, &handle, &sink, tier.enabled, &net, &power).await?;
         stop(&host).await?;
         timeout(Duration::from_secs(5), async {
             while !sink.disconnected.load(SeqCst) {
@@ -342,23 +393,34 @@ pub async fn run() -> Result<()> {
         handle.shutdown();
         stop(&viewer).await?;
         assert_eq!(sink.injected.load(SeqCst), 0);
-        Ok::<_, Box<dyn std::error::Error>>((
-            carrier,
-            sink.decoded.load(SeqCst),
-            sink.first.load(SeqCst),
-            sink.recovery.load(SeqCst),
-        ))
+        Ok::<_, Box<dyn std::error::Error>>((carrier, sink))
     })
     .await;
     host.shutdown_active().await;
     viewer.shutdown_active().await;
     drop((host, viewer));
     root.close()?;
-    let (carrier, decoded, first, recovery) =
-        result.map_err(|_| "Seat v2 lifecycle timed out")??;
+    let (carrier, sink) = result.map_err(|_| "Seat v2 lifecycle timed out")??;
+    let decoded = sink.decoded.load(SeqCst);
+    let first = sink.first.load(SeqCst);
+    let recovery = sink.recovery.load(SeqCst);
+    let fresh_ms = sink.fresh_ms.get().ok_or("no post-rebind frame")?;
     println!(
-        "seat_v2=ok carrier={} decoded={decoded} gpu_readbacks=2 first_barcode={first} recovery_barcode={recovery} view_only=true injected_seq=0 stopped=true",
+        "seat_v2=ok carrier={} decoded={decoded} session_readbacks=2 first_barcode={first} recovery_barcode={recovery} simulated_events=3 rebinds=1 fresh_keyframe_ms={fresh_ms} view_only=true injected_seq=0 stopped=true",
         carrier.slug()
     );
+    let sample = sink
+        .sample
+        .lock()
+        .expect("quality sample")
+        .take()
+        .ok_or("no quality sample")?;
+    let mut renderer = sink
+        .renderer
+        .lock()
+        .expect("renderer")
+        .take()
+        .ok_or("no renderer")?;
+    sample.compare(&mut renderer)?;
     Ok(())
 }
