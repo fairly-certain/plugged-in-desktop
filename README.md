@@ -62,3 +62,5 @@ For a separate Linux check of the carrier, rebind and decoded pixels, see
 [the synthetic Seat test](docs/seat-v2-synthetic.md).
 
 See the [interactive streaming plan](docs/interactive-streaming-plan.md) for cross-device latency measurements, cursor behaviour and the release criteria for pacing changes.
+
+Use the [camera test](docs/camera-latency.md) to compare physical displays. The same guide records the separate headless baseline.

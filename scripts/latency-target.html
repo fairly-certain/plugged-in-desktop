@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Plugged In · Response target</title>
+<style>
+  body { margin: 0; background: #222; color: white; font: 16px system-ui; }
+  main { display: grid; justify-items: center; align-content: center; min-height: 100dvh;
+         gap: 1.5rem; touch-action: none; user-select: none; text-align: center; }
+  output { display: grid; place-items: center; width: min(80vw, 95vh); height: 55vh;
+           background: #000; color: #fff; font: bold 16vmin monospace; }
+  output.light { background: #fff; color: #000; }
+</style>
+<main>
+  <div>Press Space or tap once. Wait for the number to change.</div>
+  <output>0000</output>
+  <div>Reload to reset</div>
+</main>
+<script>
+  const target = document.querySelector("output");
+  let count = 0;
+  function respond() {
+    count++;
+    target.classList.toggle("light", count % 2 === 1);
+    target.value = String(count).padStart(4, "0");
+  }
+  window.addEventListener("pointerdown", event => {
+    if (event.isPrimary && event.button === 0) respond();
+  });
+  window.addEventListener("keydown", event => {
+    if (event.code !== "Space" || event.altKey || event.ctrlKey || event.metaKey) return;
+    event.preventDefault();
+    if (!event.repeat) respond();
+  });
+</script>
+</html>
