@@ -89,6 +89,32 @@ def mixed(tree):
     return tree.button(SIDECAR)
 
 
+def hosting(tree):
+    tree.button("Stop sharing your screen", "devices-host-screen-stop")
+    require("devices-host-mirror-warning" in tree.keys, "missing_mirror_warning")
+    require("devices-screen-viewer-card" not in tree.keys, "viewer_still_open")
+    return tree.button(
+        "View Screen on studio-mac (view-only)", "devices-host-view-screen"
+    )
+
+
+def reciprocal(tree):
+    tree.button("Stop sharing your screen", "devices-host-screen-stop")
+    require("devices-host-view-screen" not in tree.keys, "reverse_still_offered")
+    require("devices-host-mirror-warning" in tree.keys, "missing_mirror_warning")
+    require("devices-screen-canvas" in tree.keys, "missing_reverse_canvas")
+    tree.button(
+        "Enable Control — restart screen session with interactive remote control",
+        "devices-screen-toggle-control",
+    )
+    return tree.button("Stop viewing studio-mac", "devices-screen-stop-viewing")
+
+
+def host_preserved(tree):
+    hosting(tree)
+    require("Stopped viewing screen (preview)" in tree.names, "missing_stop_notice")
+
+
 def starting(tree):
     key = "devices-screen-cancel"
     require(tree.keys.count(key) == 1, "missing_or_ambiguous_cancel")
@@ -271,7 +297,17 @@ def main():
         [("starting", starting), ("cancel", cancelled)],
         args.timeout,
     )
-    return 0 if sidecar and relay and independent and cancellation else 1
+    reverse = run(
+        args.somewhere.absolute(),
+        "devices-host",
+        [
+            ("hosting", hosting),
+            ("reciprocal", reciprocal),
+            ("host-preserved", host_preserved),
+        ],
+        args.timeout,
+    )
+    return 0 if sidecar and relay and independent and cancellation and reverse else 1
 
 
 if __name__ == "__main__":

@@ -38,7 +38,10 @@ verify capture, network transport or remote cleanup.
 
 An additional scene cancels a pending start and checks that both start actions return.
 
-Expect eleven JSON lines on stdout. Each includes `fixture_only`, `scene`,
+The `devices-host` scene opens a view-only return stream to the peer already
+watching, checks the mirror warning and stops viewing while still sharing.
+
+Expect fourteen JSON lines on stdout. Each includes `fixture_only`, `scene`,
 `stage`, `status` and wall-clock `elapsed_ms` for the whole replay. Failures
 include a fixed `error` code. Later stages in that scene are skipped. The other
 scenes still run. Exit code 1 means a stage failed. Each process has a

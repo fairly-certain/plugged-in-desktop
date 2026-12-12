@@ -56,11 +56,29 @@ PEERS = [
 
 STARTING = [button("Cancel screen start on maybe", "devices-screen-cancel")]
 CANCELLED = READY + [{"name": "Screen start cancelled"}]
+SHARING = [
+    button("Stop sharing your screen", "devices-host-screen-stop"),
+    {"key": "devices-host-mirror-warning"},
+]
+HOST = SHARING + [
+    button("View Screen on studio-mac (view-only)", "devices-host-view-screen")
+]
+BOTH = SHARING + [
+    {"key": "devices-screen-canvas"},
+    button("Stop viewing studio-mac", "devices-screen-stop-viewing"),
+    button(
+        "Enable Control — restart screen session with interactive remote control",
+        "devices-screen-toggle-control",
+    ),
+]
+PRESERVED = HOST + [{"name": "Stopped viewing screen (preview)"}]
 
 
 class SmokeTests(unittest.TestCase):
     def invoke(self, *trees):
-        pending = iter((*trees, MIXED, LIVE, STARTING, CANCELLED))
+        pending = iter(
+            (*trees, MIXED, LIVE, STARTING, CANCELLED, HOST, BOTH, PRESERVED)
+        )
         self.taps = []
 
         def fake_rune(cmd, **kwargs):
@@ -92,7 +110,7 @@ class SmokeTests(unittest.TestCase):
             code = smoke.main()
         self.assertNotIn("private-peer", output.getvalue())
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual(len(rows), 11)
+        self.assertEqual(len(rows), 14)
         self.assertTrue(all(row["fixture_only"] for row in rows))
         return code, rows
 
@@ -118,7 +136,24 @@ class SmokeTests(unittest.TestCase):
         )
         self.assertEqual(self.taps[6], ["tab-peers", "tab-viewer"])
         self.assertEqual(self.taps[8], ["private-peer"])
-        self.assertEqual(self.taps[-1], ["devices-screen-cancel"])
+        self.assertEqual(self.taps[10], ["devices-screen-cancel"])
+        self.assertEqual(
+            self.taps[-1], ["devices-host-view-screen", "devices-screen-stop-viewing"]
+        )
+
+    def test_reverse_view_rejects_control_wrong_peer_or_lost_host(self):
+        for check, nodes in [
+            (smoke.hosting, HOST[1:]),
+            (smoke.hosting, [HOST[0], HOST[2]]),
+            (smoke.reciprocal, BOTH[:-1] + [ON]),
+            (
+                smoke.reciprocal,
+                BOTH[:3] + [dict(BOTH[3], name="Stop viewing maybe"), BOTH[4]],
+            ),
+            (smoke.host_preserved, PRESERVED[1:]),
+        ]:
+            with self.assertRaises(smoke.Failure):
+                check(smoke.Tree({"accessibility": {"children": nodes}}))
 
     def test_cancel_rejects_disabled_or_stale_controls(self):
         for check, nodes in [
