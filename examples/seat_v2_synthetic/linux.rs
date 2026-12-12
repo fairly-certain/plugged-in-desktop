@@ -132,7 +132,7 @@ impl ScreenShareHost for Sink {
 
     fn on_notice(&self, notice: String) {
         if notice.starts_with("network rebind #") {
-            if !notice.contains("(wake_and_network_change, 3 coalesced)")
+            if !notice.contains("(wake_and_network_change, 4 coalesced)")
                 || notice.contains("failed:")
             {
                 self.failed_rebind.store(true, SeqCst);
@@ -313,6 +313,7 @@ async fn observe(
         if start.elapsed() >= Duration::from_millis(900) && sink.change.get().is_none() {
             sink.change.set(Instant::now()).expect("one burst");
             if net.emit_change(NetworkChangeKind::RouteChanged) == 0
+                || net.emit_change(NetworkChangeKind::RouteChanged) == 0
                 || net.emit_change(NetworkChangeKind::InterfaceOrAddressChanged) == 0
                 || power.trigger_did_wake() == 0
             {
@@ -394,6 +395,11 @@ pub async fn run() -> Result<()> {
         .await
         .map_err(|_| "viewer missed host disconnect")?;
         handle.shutdown();
+        drop(handle); // Join before checking that even late notifications have no listener.
+        assert!(net.monitor_stopped());
+        assert_eq!(net.emit_change(NetworkChangeKind::RouteChanged), 0);
+        assert_eq!(power.trigger_did_wake(), 0);
+        assert_eq!(sink.rebound.load(SeqCst), 1);
         stop(&viewer).await?;
         assert_eq!(sink.injected.load(SeqCst), 0);
         Ok::<_, Box<dyn std::error::Error>>((carrier, sink))
@@ -428,7 +434,7 @@ pub async fn run() -> Result<()> {
         .ok_or("no first readback")?;
     sample.compare(&mut renderer, first_pixels)?;
     println!(
-        "seat_v2=ok carrier={} decoded={decoded} session_readbacks=2 first_barcode={first} recovery_barcode={recovery} simulated_events=3 rebinds=1 fresh_keyframe_ms={fresh_ms} view_only=true injected_seq=0 stopped=true",
+        "seat_v2=ok carrier={} decoded={decoded} session_readbacks=2 first_barcode={first} recovery_barcode={recovery} simulated_events=4 rebinds=1 fresh_keyframe_ms={fresh_ms} view_only=true injected_seq=0 stopped=true",
         carrier.slug()
     );
     Ok(())

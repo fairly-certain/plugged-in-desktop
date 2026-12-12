@@ -18,6 +18,9 @@ use std::time::Duration;
 
 use plugged_in_desktop_surface::{RuneVideoBridge, install_frame_presented_observer};
 use plugged_in_media::VideoFrame;
+use plugged_in_platform::{
+    NetworkCoordinator, PowerCoordinator, native_network_backend, native_power_backend,
+};
 use plugged_in_protocol::{
     CandidateAddr, CandidateKind, PermissionKind, PermissionStatus, PinScheme,
     SEAT_KVM_MIN_PROTOCOL_VERSION, SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission,
@@ -425,12 +428,14 @@ pub(crate) fn spawn_seat_pinned_viewer(
     host: Arc<dyn ScreenShareHost>,
     telemetry: Option<Arc<TelemetryHub>>,
 ) -> Result<PinnedViewerHandle, String> {
+    // Private coordinators stop their native monitors when the viewer exits. The core
+    // registers listeners and coalesces bursts on the viewer runtime (75 ms, max 150 ms).
     let mut cfg = PinnedViewerConfig::from_grant_with_network(
         grant,
         transport,
-        Some(plugged_in_platform::NetworkCoordinator::system()),
+        Some(NetworkCoordinator::with_backend(native_network_backend())),
     )?
-    .with_power(plugged_in_platform::PowerCoordinator::system());
+    .with_power(PowerCoordinator::with_backend(native_power_backend()));
     cfg.telemetry = telemetry;
     Ok(spawn_pinned_viewer(cfg, host))
 }
