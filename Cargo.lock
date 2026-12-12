@@ -3773,6 +3773,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugged-in-core"
+version = "0.2.0"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=3fb86fd71fa9542363c9236d8ca876fa87352644#3fb86fd71fa9542363c9236d8ca876fa87352644"
+dependencies = [
+ "arc-swap",
+ "plugged-in-platform",
+ "plugged-in-protocol",
+ "plugged-in-transport",
+ "rtrb",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "plugged-in-desktop"
 version = "0.2.0"
 dependencies = [
@@ -3780,12 +3794,14 @@ dependencies = [
  "plugged-in-media",
  "plugged-in-platform",
  "plugged-in-protocol",
+ "plugged-in-seat",
  "plugged-in-seat-client",
  "plugged-in-session",
  "rune",
  "rune-kit",
  "rune-theme-opencode",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -3840,6 +3856,21 @@ source = "git+https://github.com/fairly-certain/plugged-in.git?rev=3fb86fd71fa95
 dependencies = [
  "postcard",
  "serde",
+]
+
+[[package]]
+name = "plugged-in-seat"
+version = "0.2.0"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=3fb86fd71fa9542363c9236d8ca876fa87352644#3fb86fd71fa9542363c9236d8ca876fa87352644"
+dependencies = [
+ "plugged-in-core",
+ "plugged-in-platform",
+ "plugged-in-protocol",
+ "plugged-in-session",
+ "plugged-in-transport",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

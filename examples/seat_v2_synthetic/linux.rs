@@ -1,0 +1,304 @@
+use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
+use std::time::{Duration, Instant};
+
+use plugged_in_platform::{SeatAuthPolicy, SeatLease};
+use plugged_in_protocol::{
+    ActiveScreenSession, CarrierTier, InputEvent, InputKind, PinScheme, ScreenDialDirection,
+    ScreenPermission, SeatRequest, SeatResponse,
+};
+use plugged_in_seat::{IrohTierOptions, SeatOptions, SeatService};
+use plugged_in_session::{
+    FramePresentation, PinnedViewerConfig, PinnedViewerHandle, PinnedViewerTransport,
+    ScreenShareHost, SessionTransportKind, VideoFrame, spawn_pinned_viewer,
+};
+use tokio::time::{sleep, timeout};
+
+const SID: &str = "desktop-synthetic-v2";
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+fn route() -> Result<IrohTierOptions> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [flag] if flag == "--direct" => Ok(IrohTierOptions::default()),
+        [flag, url] if flag == "--require-relay" => {
+            // Accept only a literal loopback socket. No credentials, DNS, paths or query.
+            let (scheme, address) = url.split_once("://").ok_or("missing relay scheme")?;
+            let addr: SocketAddr = address.trim_end_matches('/').parse()?;
+            if !matches!(scheme, "http" | "https") || !addr.ip().is_loopback() || addr.port() == 0 {
+                return Err("expected a loopback relay with an explicit port".into());
+            }
+            Ok(IrohTierOptions {
+                enabled: true,
+                relay_urls: vec![format!("{scheme}://{addr}")],
+                ..Default::default()
+            })
+        }
+        _ => Err("expected --direct or --require-relay http://127.0.0.1:PORT".into()),
+    }
+}
+
+#[derive(Default)]
+struct Sink {
+    decoded: AtomicU64,
+    metadata: AtomicU64,
+    injected: AtomicU64,
+    connected: AtomicBool,
+    disconnected: AtomicBool,
+    initial_relay: AtomicBool,
+}
+
+impl ScreenShareHost for Sink {
+    fn on_video_frame(&self, frame: &VideoFrame, warmup: bool) -> FramePresentation {
+        if !warmup && frame.width > 0 && frame.height > 0 {
+            self.decoded.fetch_add(1, SeqCst);
+        }
+        FramePresentation::default()
+    }
+
+    fn presented_frame_count(&self) -> Option<u64> {
+        Some(0)
+    }
+
+    fn on_frame_meta(&self, _: u32, _: u64, _: u64, last_injected: u64) {
+        self.injected.fetch_max(last_injected, SeqCst);
+        self.metadata.fetch_add(1, SeqCst);
+    }
+
+    fn on_transport_discovered(&self, kind: SessionTransportKind, _: String) {
+        self.initial_relay
+            .store(kind == SessionTransportKind::DerpRelay, SeqCst);
+    }
+
+    fn on_peer_connected(&self, _: SocketAddr) {
+        self.connected.store(true, SeqCst);
+    }
+
+    fn on_peer_disconnected(&self, _: SocketAddr) {
+        self.disconnected.store(true, SeqCst);
+    }
+}
+
+async fn negotiate(
+    viewer: &SeatService,
+    host: &SeatService,
+    tier: &IrohTierOptions,
+) -> Result<PinnedViewerConfig> {
+    let direction = ScreenDialDirection::ViewerDialsHost;
+    let (transport, advert) =
+        PinnedViewerTransport::bind_for_direction(Ipv4Addr::LOCALHOST.into(), direction)?;
+    let control = advert.control_node_id.to_hex();
+    let media = advert.media_node_id.to_hex();
+    let prepare = SeatRequest::PrepareScreenViewer {
+        session_id: SID.into(),
+        peer_daemon_id: None,
+        peer_label: "synthetic-host".into(),
+        source_mode: "synthetic".into(),
+        // Explicit ViewOnly must override the legacy flag.
+        allow_input: true,
+        permissions: Some(ScreenPermission::ViewOnly),
+        pin_scheme: PinScheme::SpkiDerSha256V2,
+        viewer_node_id: Some(control.clone()),
+        viewer_media_node_id: Some(media.clone()),
+        direction,
+        control_candidates: vec![],
+        media_candidates: vec![],
+    };
+    let SeatResponse::ScreenOffer { offer } = viewer.handle_request(prepare).await else {
+        return Err("prepare failed".into());
+    };
+    assert_eq!(offer.protocol_version, 2);
+    assert!(
+        control != media
+            && offer.viewer_node_id == control
+            && offer.viewer_media_node_id == Some(media)
+    );
+    assert!(!offer.allow_input && offer.permissions == ScreenPermission::ViewOnly);
+    let binding = offer.session_binding_token.clone();
+    let accept = SeatRequest::AcceptScreenOffer {
+        offer,
+        peer_daemon_id: None,
+    };
+    let SeatResponse::ScreenAnswer { mut answer } = host.handle_request(accept).await else {
+        return Err("accept failed".into());
+    };
+    assert_eq!(answer.protocol_version, 2);
+    assert!(!answer.allow_input && answer.permissions == ScreenPermission::ViewOnly);
+    let host_control = answer.host_node_id.clone();
+    let host_media = answer
+        .host_media_node_id
+        .clone()
+        .ok_or("missing media pin")?;
+    if tier.enabled {
+        // Make Seat validate and issue an iroh-only grant. In-process seeds bypass serde.
+        answer.control_candidates.clear();
+        answer.media_candidates.clear();
+        let endpoints = answer
+            .iroh
+            .as_mut()
+            .ok_or("no iroh endpoints, refusing fallback")?;
+        endpoints.vo_direct_addrs.clear();
+        endpoints.vi_direct_addrs.clear();
+    }
+    let commit = SeatRequest::CommitScreenViewer {
+        session_id: SID.into(),
+        answer,
+    };
+    let SeatResponse::ScreenCommitted {
+        connected: true,
+        viewer_grant: Some(grant),
+        ..
+    } = viewer.handle_request(commit).await
+    else {
+        return Err("commit failed".into());
+    };
+    assert!(grant.session_id == SID && grant.session_binding_token == binding);
+    assert!(
+        host_control != host_media
+            && grant.host_node_id == host_control
+            && grant.host_media_node_id == Some(host_media)
+    );
+    assert_eq!(grant.permissions, ScreenPermission::ViewOnly);
+    assert_eq!(grant.pin_scheme, PinScheme::SpkiDerSha256V2);
+    if tier.enabled {
+        assert!(grant.control_candidates.is_empty() && grant.media_candidates.is_empty());
+        let endpoints = grant.iroh.as_ref().ok_or("missing iroh grant")?;
+        assert!(endpoints.vo_direct_addrs.is_empty() && endpoints.vi_direct_addrs.is_empty());
+        assert!(endpoints.relay_urls == tier.relay_urls && grant.relay == tier.relay_descriptor());
+    } else {
+        assert!(grant.iroh.is_none() && grant.relay.is_none());
+        for leg in [&grant.control_candidates, &grant.media_candidates] {
+            assert!(!leg.is_empty() && leg.iter().all(|c| c.addr.ip().is_loopback()));
+        }
+    }
+    Ok(PinnedViewerConfig::from_grant(&grant, transport)?)
+}
+
+async fn active(seat: &SeatService) -> Result<Option<ActiveScreenSession>> {
+    let SeatResponse::Status { descriptor } = seat.handle_request(SeatRequest::Status).await else {
+        return Err("status failed".into());
+    };
+    Ok(descriptor.active_screen_session)
+}
+
+async fn observe(
+    host: &SeatService,
+    handle: &PinnedViewerHandle,
+    sink: &Sink,
+    relay: bool,
+) -> Result<CarrierTier> {
+    assert!(!handle.allow_input());
+    let mut probe = None;
+    loop {
+        sleep(Duration::from_millis(20)).await;
+        if sink.disconnected.load(SeqCst) {
+            return Err("viewer disconnected early".into());
+        }
+        if !sink.connected.load(SeqCst) {
+            continue;
+        }
+        let carrier = handle.carrier_tier();
+        let live = active(host).await?.ok_or("host session missing")?;
+        assert!(live.session_id == SID && live.role == "host" && !live.allow_input);
+        let mut ready = live.connected && live.frames_sent > 0;
+        for actual in [carrier, live.carrier_tier] {
+            if probe.is_none() && matches!(actual, CarrierTier::Idle | CarrierTier::Unavailable) {
+                ready = false;
+                continue;
+            }
+            if !matches!(
+                (relay, actual),
+                (true, CarrierTier::IrohRelay { .. }) | (false, CarrierTier::DirectLan)
+            ) {
+                return Err(format!("unexpected live carrier {}", actual.slug()).into());
+            }
+        }
+        if !ready {
+            continue;
+        }
+        assert_eq!(
+            sink.initial_relay.load(SeqCst),
+            relay,
+            "unexpected initial path"
+        );
+        let (start, decoded, metadata) = *probe.get_or_insert_with(|| {
+            handle.forward_input(InputEvent::new(1, 0, InputKind::MouseAbs, 0, 100, 100));
+            (
+                Instant::now(),
+                sink.decoded.load(SeqCst),
+                sink.metadata.load(SeqCst),
+            )
+        });
+        if start.elapsed() >= Duration::from_secs(3)
+            && sink.decoded.load(SeqCst) >= decoded + 3
+            && sink.metadata.load(SeqCst) >= metadata + 3
+        {
+            return Ok(carrier);
+        }
+    }
+}
+
+async fn stop(seat: &SeatService) -> Result<()> {
+    let request = SeatRequest::StopScreenSession {
+        session_id: Some(SID.into()),
+    };
+    if !matches!(seat.handle_request(request).await, SeatResponse::Ok { .. })
+        || active(seat).await?.is_some()
+    {
+        return Err("seat stop failed".into());
+    }
+    Ok(())
+}
+
+pub async fn run() -> Result<()> {
+    let tier = route()?;
+    let root = tempfile::tempdir()?;
+    let seat = |role: &str| -> Result<SeatService> {
+        let lease = SeatLease::acquire_in(&root.path().join(role), role)?;
+        Ok(SeatService::new(
+            lease,
+            SeatOptions {
+                capture_os: false,
+                inject_to_os: false,
+                loopback_only: true,
+                auth_policy: Some(SeatAuthPolicy::DevSameUid),
+                iroh_tier: tier.clone(),
+                ..Default::default()
+            },
+        ))
+    };
+    let host = seat("host")?;
+    let viewer = seat("viewer")?;
+    let result = timeout(Duration::from_secs(40), async {
+        let config = negotiate(&viewer, &host, &tier).await?;
+        let lease = active(&viewer).await?.ok_or("viewer lease missing")?;
+        assert!(lease.session_id == SID && lease.role == "viewer" && !lease.allow_input);
+        let sink = Arc::new(Sink::default());
+        let handle = spawn_pinned_viewer(config, sink.clone());
+        let carrier = observe(&host, &handle, &sink, tier.enabled).await?;
+        stop(&host).await?;
+        timeout(Duration::from_secs(5), async {
+            while !sink.disconnected.load(SeqCst) {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .map_err(|_| "viewer missed host disconnect")?;
+        handle.shutdown();
+        stop(&viewer).await?;
+        assert_eq!(sink.injected.load(SeqCst), 0);
+        Ok::<_, Box<dyn std::error::Error>>((carrier, sink.decoded.load(SeqCst)))
+    })
+    .await;
+    host.shutdown_active().await;
+    viewer.shutdown_active().await;
+    drop((host, viewer));
+    root.close()?;
+    let (carrier, decoded) = result.map_err(|_| "Seat v2 lifecycle timed out")??;
+    println!(
+        "seat_v2=ok carrier={} decoded={decoded} presented=0 view_only=true injected_seq=0 stopped=true",
+        carrier.slug()
+    );
+    Ok(())
+}
