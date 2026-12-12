@@ -13,6 +13,10 @@ pub(super) struct Sample {
 }
 
 impl Sample {
+    pub(super) fn timestamps_us(&self) -> (u64, u64) {
+        (self.frame.capture_ts_us, self.frame.decode_done_us)
+    }
+
     pub(super) fn capture(frame: &VideoFrame, rendered: Vec<u8>) -> Self {
         let backing = match &frame.backing {
             FrameBacking::CpuNv12(buf) => FrameBacking::CpuNv12(buf.clone()),

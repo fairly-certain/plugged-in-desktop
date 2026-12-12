@@ -1,10 +1,11 @@
 use crate::quality;
+use crate::recovery::{Rebind, Request};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use plugged_in_media::decode_barcode_rgba;
+use plugged_in_media::{decode_barcode_rgba, now_monotonic_us};
 use plugged_in_platform::{
     MockNetworkBackend, MockPowerBackend, NetworkChangeKind, NetworkCoordinator, PowerCoordinator,
     SeatAuthPolicy, SeatLease,
@@ -49,7 +50,6 @@ fn route() -> Result<IrohTierOptions> {
 struct Sink {
     renderer: Mutex<Option<HeadlessVideoRenderer>>,
     first: AtomicU64,
-    requested: AtomicBool,
     recovery: AtomicU64,
     bad_readback: AtomicBool,
     decoded: AtomicU64,
@@ -58,12 +58,12 @@ struct Sink {
     connected: AtomicBool,
     disconnected: AtomicBool,
     initial_relay: AtomicBool,
-    rebound: AtomicU64,
+    rebound: OnceLock<Rebind>,
     failed_rebind: AtomicBool,
     last_frame: AtomicU64,
-    requested_after: AtomicU64,
-    change: std::sync::OnceLock<Instant>,
-    fresh_ms: std::sync::OnceLock<u128>,
+    request: OnceLock<Request>,
+    change: OnceLock<u64>,
+    verified_us: OnceLock<u64>,
     first_pixels: Mutex<Option<quality::Readback>>,
     sample: Mutex<Option<quality::Sample>>,
 }
@@ -77,10 +77,16 @@ impl ScreenShareHost for Sink {
             self.last_frame.fetch_max(id, SeqCst);
             if id == 0
                 || (first != 0
-                    && (!self.requested.load(SeqCst)
-                        || !frame.is_keyframe
-                        || id <= self.requested_after.load(SeqCst)
-                        || self.recovery.load(SeqCst) != 0))
+                    && (self.recovery.load(SeqCst) != 0
+                        || !self.request.get().is_some_and(|request| {
+                            request.accepts(
+                                id,
+                                frame.is_keyframe,
+                                frame.capture_ts_us,
+                                frame.decode_done_us,
+                                now_monotonic_us(),
+                            )
+                        })))
             {
                 return FramePresentation::default();
             }
@@ -105,9 +111,9 @@ impl ScreenShareHost for Sink {
                     Some(quality::Readback::capture(frame, rgba));
                 self.first.store(id, SeqCst);
             } else {
-                if let Some(change) = self.change.get() {
-                    self.fresh_ms.get_or_init(|| change.elapsed().as_millis());
-                }
+                self.verified_us
+                    .set(now_monotonic_us())
+                    .expect("one recovery readback");
                 *self.sample.lock().expect("quality sample") =
                     Some(quality::Sample::capture(frame, rgba));
                 self.recovery.store(id, SeqCst);
@@ -132,12 +138,12 @@ impl ScreenShareHost for Sink {
 
     fn on_notice(&self, notice: String) {
         if notice.starts_with("network rebind #") {
-            if !notice.contains("(wake_and_network_change, 4 coalesced)")
-                || notice.contains("failed:")
+            let now = now_monotonic_us();
+            if self.change.get().is_none()
+                || Rebind::parse(&notice, now).is_none_or(|event| self.rebound.set(event).is_err())
             {
                 self.failed_rebind.store(true, SeqCst);
             }
-            self.rebound.fetch_add(1, SeqCst);
         }
     }
 
@@ -311,7 +317,7 @@ async fn observe(
             )
         });
         if start.elapsed() >= Duration::from_millis(900) && sink.change.get().is_none() {
-            sink.change.set(Instant::now()).expect("one burst");
+            sink.change.set(now_monotonic_us()).expect("one burst");
             if net.emit_change(NetworkChangeKind::RouteChanged) == 0
                 || net.emit_change(NetworkChangeKind::RouteChanged) == 0
                 || net.emit_change(NetworkChangeKind::InterfaceOrAddressChanged) == 0
@@ -320,14 +326,17 @@ async fn observe(
                 return Err("missing network or wake listener".into());
             }
         }
-        if sink.failed_rebind.load(SeqCst) || sink.rebound.load(SeqCst) > 1 {
+        if sink.failed_rebind.load(SeqCst) {
             return Err("network burst failed or rebound more than once".into());
         }
-        if sink.rebound.load(SeqCst) == 1 && !sink.requested.load(SeqCst) {
-            sink.requested_after
-                .store(sink.last_frame.load(SeqCst), SeqCst);
+        if sink.rebound.get().is_some() && sink.request.get().is_none() {
             handle.force_keyframe();
-            sink.requested.store(true, SeqCst);
+            sink.request
+                .set(Request {
+                    after_us: now_monotonic_us(),
+                    after_id: sink.last_frame.load(SeqCst),
+                })
+                .expect("one keyframe request");
         }
         if start.elapsed() >= Duration::from_secs(3)
             && sink.recovery.load(SeqCst) > sink.first.load(SeqCst)
@@ -399,7 +408,7 @@ pub async fn run() -> Result<()> {
         assert!(net.monitor_stopped());
         assert_eq!(net.emit_change(NetworkChangeKind::RouteChanged), 0);
         assert_eq!(power.trigger_did_wake(), 0);
-        assert_eq!(sink.rebound.load(SeqCst), 1);
+        assert!(sink.rebound.get().is_some() && !sink.failed_rebind.load(SeqCst));
         stop(&viewer).await?;
         assert_eq!(sink.injected.load(SeqCst), 0);
         Ok::<_, Box<dyn std::error::Error>>((carrier, sink))
@@ -413,7 +422,11 @@ pub async fn run() -> Result<()> {
     let decoded = sink.decoded.load(SeqCst);
     let first = sink.first.load(SeqCst);
     let recovery = sink.recovery.load(SeqCst);
-    let fresh_ms = sink.fresh_ms.get().ok_or("no post-rebind frame")?;
+    let change = *sink.change.get().ok_or("no simulated notice")?;
+    let rebind = sink.rebound.get().ok_or("no successful rebind")?;
+    let request = sink.request.get().ok_or("no keyframe request")?;
+    let verified = *sink.verified_us.get().ok_or("no post-rebind frame")?;
+    let fresh_ms = (verified - change) / 1000;
     let sample = sink
         .sample
         .lock()
@@ -432,10 +445,43 @@ pub async fn run() -> Result<()> {
         .expect("first pixels")
         .take()
         .ok_or("no first readback")?;
+    let (capture, decode) = sample.timestamps_us();
     sample.compare(&mut renderer, first_pixels)?;
+    let report = serde_json::json!({
+        "schema": "synthetic_recovery.v1", "viewer": SID, "carrier": carrier.slug(),
+        "simulated_events": 4, "rebinds": 1,
+        "notice_to_rebind_us": rebind.notice_us - change,
+        "reported_rebind_ms": rebind.reported_ms,
+        "notice_to_request_us": request.after_us - change,
+        "request_after_frame": request.after_id, "frame": recovery,
+        "notice_to_capture_us": capture - change,
+        "notice_to_decoded_keyframe_us": decode - change,
+        "notice_to_verified_keyframe_us": verified - change,
+    });
+    println!("{report}");
     println!(
         "seat_v2=ok carrier={} decoded={decoded} session_readbacks=2 first_barcode={first} recovery_barcode={recovery} simulated_events=4 rebinds=1 fresh_keyframe_ms={fresh_ms} view_only=true injected_seq=0 stopped=true",
         carrier.slug()
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rebind_evidence_is_per_viewer_and_duplicates_fail() {
+        let notice = "network rebind #1 (wake_and_network_change, 4 coalesced) in 1.2 ms";
+        let a = Sink::default();
+        let b = Sink::default();
+        a.change.set(now_monotonic_us()).expect("first notice");
+        a.on_notice(notice.into());
+        assert!(a.rebound.get().is_some() && !a.failed_rebind.load(SeqCst));
+        assert!(b.rebound.get().is_none());
+        b.on_notice(notice.into());
+        assert!(b.failed_rebind.load(SeqCst) && b.rebound.get().is_none());
+        a.on_notice(notice.into());
+        assert!(a.failed_rebind.load(SeqCst));
+    }
 }

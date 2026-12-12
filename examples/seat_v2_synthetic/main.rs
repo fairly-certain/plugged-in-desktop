@@ -6,6 +6,8 @@ mod linux;
 mod metrics;
 #[cfg(target_os = "linux")]
 mod quality;
+#[cfg(target_os = "linux")]
+mod recovery;
 
 #[cfg(target_os = "linux")]
 #[tokio::main(worker_threads = 4)]

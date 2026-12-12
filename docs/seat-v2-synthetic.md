@@ -17,7 +17,29 @@ The viewer and host report the live media carrier. The example checks the initia
 
 The relay script uses an unprivileged user and network namespace with only loopback up. It blocks UDP inside that namespace, starts a local HTTP relay, runs the probe and stops the relay on exit. It requires unshare, ip, ss, nft and iroh-relay (tested with 1.6.0). Pass alternate probe and relay binary paths as its first and second arguments. If user namespaces are disabled the script fails. Leave the host firewall unchanged.
 
-When using your own isolated listener, run `target/debug/examples/seat_v2_synthetic --require-relay http://127.0.0.1:3340`. The probe renders the first non-warmup card and a later keyframe to an offscreen GPU texture. Both 16-bit pixel barcodes must match the corresponding frame IDs. About 900 ms into observation the viewer receives two identical simulated route notifications, an interface change and a wake notification. They must produce one successful combined rebind. After the viewer joins, the probe checks that late route and wake notifications reach no listeners. The viewer then requests a keyframe and requires a newer sample. The reported `fresh_keyframe_ms` runs from the first simulated notification through GPU readback and barcode verification. It includes the coalescing delay. The actual network path stays fixed. A periodic keyframe could also satisfy the check. This exercises recovery ordering without proving which request caused the frame or physical display scanout.
+When using your own isolated listener, run `target/debug/examples/seat_v2_synthetic --require-relay http://127.0.0.1:3340`.
+
+## Recovery evidence
+
+The probe renders the first non-warmup card and a later keyframe to an offscreen GPU texture. Both 16-bit pixel barcodes must match the corresponding frame IDs. About 900 ms into observation the viewer receives two identical simulated route notifications, an interface change and a wake notification. They must produce exactly one successful combined rebind.
+
+After that notice the viewer requests a keyframe and records the media clock and highest decoded ID. Recovery requires a higher ID **and** a host capture timestamp strictly after the request returned. A buffered frame with a newer ID cannot pass. Both seats share one process and monotonic clock.
+
+Each successful run prints one `synthetic_recovery.v1` JSON record for its viewer. Match `frame` to the colour record and check that it exceeds `request_after_frame`. All `notice_to_*` times start immediately before the first simulated route notification.
+
+| Field | End point |
+| --- | --- |
+| `notice_to_rebind_us` | Viewer receives the successful rebind notice, including coalescing |
+| `notice_to_request_us` | Viewer records the clock after requesting a keyframe |
+| `notice_to_capture_us` | Synthetic host timestamps the recovery frame |
+| `notice_to_decoded_keyframe_us` | Decoder finishes that frame, before offscreen rendering |
+| `notice_to_verified_keyframe_us` | GPU readback and barcode verification finish |
+
+`reported_rebind_ms` is the duration printed by the session library in its rebind notice, rounded to tenths of a millisecond. It excludes the wait for coalescing. The summary retains `fresh_keyframe_ms` as whole milliseconds through barcode verification. After joining the viewer the probe checks that late route and wake notifications reach no listeners.
+
+The network path stays fixed. A periodic keyframe can pass. These measurements establish ordering only. They cannot prove that the request caused the frame, that a physical handover occurred or that a display showed the frame.
+
+## Quality and lifecycle gates
 
 The example tests run without a GPU or relay. Both live commands enforce the same quality gate. After shutdown the probe scores the original GPU pixels from the first card and the recovery keyframe against their respective RGBA references. Each must have RGB PSNR ≥ 38 dB, luma SSIM ≥ 0.97, a matching barcode and a maximum absolute RGB channel error of 8/255 at the eight colour-bar centres. SSIM follows the core benchmark’s `compare_golden_pair` definition. It averages complete, non-overlapping 8×8 blocks of BT.709 luma with sample variance and covariance.
 
