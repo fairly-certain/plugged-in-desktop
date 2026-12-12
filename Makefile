@@ -11,6 +11,7 @@ run:
 build:
 	$(CARGO) build --release
 
+# One plugged-in rev, one Rune rev, and exactly Rune's five required [patch.crates-io] entries.
 pins:
 	python3 scripts/check-pins.py
 

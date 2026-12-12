@@ -11,7 +11,7 @@
 
 use plugged_in_protocol::{
     CursorShape, Edge, InputKind, PermissionEntry, PermissionKind, PermissionStatus, ScrollPhase,
-    SeatReadiness, cursor_overlay_top_left_px,
+    SeatReadiness,
 };
 use rune::{
     ColorScheme, Cx, Drag, El, GesturePhase, KeyEvent, Phase, PhysicalInput, PhysicalKeyCode,
@@ -20,7 +20,7 @@ use rune::{
 use rune_kit::{Button, ButtonVariant, TextInput};
 
 use crate::keymap::keycode_to_hid;
-use plugged_in_desktop_surface::geometry::{fit_rect, local_to_stream_norm};
+use plugged_in_desktop_surface::geometry::local_to_stream_norm;
 use plugged_in_protocol::{CarrierTier, StressPreset};
 use plugged_in_session::{StressStage, WaterfallSnapshot};
 
@@ -480,6 +480,9 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
         )
 }
 
+/// Hardware cursor glyph over the video. The view draws only its shape; its position is
+/// `ViewerState::cursor_offset`, a `Live` value bound with `El::live_offset`, so `PICR` moves
+/// redraw it without re-running the view.
 fn hardware_cursor_overlay(state: &ViewerState, p: Paint) -> Option<El> {
     if !state.cursor.visible
         || !state.cursor.owner.picr_renders_overlay()
@@ -488,46 +491,23 @@ fn hardware_cursor_overlay(state: &ViewerState, p: Paint) -> Option<El> {
     {
         return None;
     }
-    let vw = state.viewport_size[0];
-    let vh = state.viewport_size[1];
-    let r = fit_rect(vw, vh, state.telemetry.width, state.telemetry.height);
-    let (canvas_x, canvas_y, canvas_w, canvas_h) = if r.w > 1.0 && r.h > 1.0 {
-        (r.x, r.y, r.w, r.h)
-    } else {
-        (0.0, 0.0, vw, vh)
-    };
-    let (w, h, radius, accent, fallback_hx, fallback_hy) = match state.cursor.shape {
-        CursorShape::IBeam => (4.0, 18.0, 2.0, p.info().fg, 2.0, 9.0),
-        CursorShape::ResizeLeftRight => (18.0, 6.0, 3.0, p.info().fg, 9.0, 3.0),
-        CursorShape::ResizeUpDown => (6.0, 18.0, 3.0, p.info().fg, 3.0, 9.0),
-        CursorShape::Crosshair => (16.0, 16.0, 3.0, p.success().fg, 8.0, 8.0),
-        CursorShape::NotAllowed => (14.0, 14.0, 7.0, p.k.c.danger.fg, 7.0, 7.0),
-        CursorShape::Wait => (14.0, 14.0, 7.0, p.warning().fg, 7.0, 7.0),
+    let (w, h, radius, accent) = match state.cursor.shape {
+        CursorShape::IBeam => (4.0, 18.0, 2.0, p.info().fg),
+        CursorShape::ResizeLeftRight => (18.0, 6.0, 3.0, p.info().fg),
+        CursorShape::ResizeUpDown => (6.0, 18.0, 3.0, p.info().fg),
+        CursorShape::Crosshair => (16.0, 16.0, 3.0, p.success().fg),
+        CursorShape::NotAllowed => (14.0, 14.0, 7.0, p.k.c.danger.fg),
+        CursorShape::Wait => (14.0, 14.0, 7.0, p.warning().fg),
         CursorShape::PointingHand | CursorShape::OpenHand | CursorShape::ClosedHand => {
-            (14.0, 14.0, 5.0, p.info().fg, 5.0, 2.0)
+            (14.0, 14.0, 5.0, p.info().fg)
         }
-        _ => (14.0, 14.0, 7.0, p.success().fg, 7.0, 7.0),
+        _ => (14.0, 14.0, 7.0, p.success().fg),
     };
-    let (hx, hy) = if state.cursor.hotspot_x.abs() > 0.01 || state.cursor.hotspot_y.abs() > 0.01 {
-        (state.cursor.hotspot_x, state.cursor.hotspot_y)
-    } else {
-        (fallback_hx, fallback_hy)
-    };
-    let (rel_x, rel_y) = cursor_overlay_top_left_px(
-        state.cursor.norm_x,
-        state.cursor.norm_y,
-        hx,
-        hy,
-        state.cursor.scale,
-        state.telemetry.width as f32,
-        state.telemetry.height as f32,
-        canvas_w,
-        canvas_h,
-    );
     Some(
         el().key("hardware-cursor-overlay")
             .inert()
-            .absolute((canvas_x + rel_x).max(0.0), (canvas_y + rel_y).max(0.0))
+            .absolute(0.0, 0.0)
+            .live_offset(&state.cursor_offset)
             .size(w, h)
             .radius(radius)
             .fill(accent)
@@ -671,11 +651,14 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
         .border(1.0, p.border())
         .radius(METRICS.radius)
         .focusable(true)
-        .on_layout(|s: &mut ViewerState, rect: [f32; 4]| {
-            s.viewport_size = [rect[2], rect[3]];
+        .on_layout_tx(|s: &mut ViewerState, rect: [f32; 4], tx: &mut Tx| {
+            s.set_viewport_size([rect[2], rect[3]]);
+            tx.live_only();
         })
         .on_physical_input(handle_viewer_physical_input)
-        .on_pointer_move_local(|s: &mut ViewerState, pe: PointerEvent, _tx: &mut Tx| {
+        .on_pointer_move_local(|s: &mut ViewerState, pe: PointerEvent, tx: &mut Tx| {
+            let glyph_before = s.cursor.glyph();
+            let sent_before = s.input_events_sent;
             if let Some((nx, ny, ax, ay)) = local_to_stream_norm(
                 pe.x,
                 pe.y,
@@ -686,9 +669,15 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
             ) {
                 if s.input_forwarding {
                     let now_us = plugged_in_media::now_monotonic_us();
-                    let _ = s.cursor.apply_local_pointer(nx, ny, now_us);
+                    if s.cursor.apply_local_pointer(nx, ny, now_us) {
+                        s.sync_cursor_offset();
+                    }
                 }
                 s.send_input_kind(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
+            }
+            let hud_unchanged = !s.show_hud || s.input_events_sent == sent_before;
+            if s.cursor.glyph() == glyph_before && hud_unchanged {
+                tx.live_only();
             }
         })
         .on_drag(
@@ -1763,6 +1752,68 @@ mod tests {
     }
 
     #[test]
+    fn remote_cursor_move_redraws_overlay_without_rebuilding_the_view() {
+        use plugged_in_session::CursorUpdate;
+
+        let mut rt = Runtime::new(
+            ViewerState::scene_viewer_live(),
+            view,
+            (1280.0, 780.0),
+            Env::new(true, 2.0),
+        );
+        rt.check_live_only(false);
+        let _ = rt.frame(0.0);
+        let _ = rt.frame(1.0 / 60.0);
+        let (x0, y0) = rt
+            .find("hardware-cursor-overlay")
+            .expect("viewer-live draws the hardware cursor");
+        let origin0 = rt.state.cursor_overlay_origin();
+        let rebuilds = rt.stats.rebuilds;
+
+        let moved = CursorUpdate {
+            visible: true,
+            norm_x: 0.20,
+            norm_y: 0.80,
+            shape_id: 1,
+            seq: 913,
+            ..CursorUpdate::default()
+        };
+        rt.update_if(|s, _| s.apply_remote_cursor(moved, 1_000));
+        let _ = rt.frame(2.0 / 60.0);
+
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds,
+            "a PICR move must not re-run view"
+        );
+        let (x1, y1) = rt
+            .find("hardware-cursor-overlay")
+            .expect("cursor stays mounted");
+        let origin1 = rt.state.cursor_overlay_origin();
+        assert!(
+            (x1 - x0 - (origin1[0] - origin0[0])).abs() < 0.5,
+            "x {x0} -> {x1}"
+        );
+        assert!(
+            (y1 - y0 - (origin1[1] - origin0[1])).abs() < 0.5,
+            "y {y0} -> {y1}"
+        );
+        assert!(
+            x1 < x0 && y1 > y0,
+            "moved left and down: ({x0},{y0}) -> ({x1},{y1})"
+        );
+
+        let ibeam = CursorUpdate {
+            shape: CursorShape::IBeam,
+            shape_id: 2,
+            seq: 914,
+            ..moved
+        };
+        rt.update_if(|s, _| s.apply_remote_cursor(ibeam, 2_000));
+        let _ = rt.frame(3.0 / 60.0);
+        assert!(rt.stats.rebuilds > rebuilds, "a shape change re-runs view");
+    }
+
+    #[test]
     fn relayed_scene_shows_capped_pill_carrier_badge_and_waterfall_lanes() {
         let mut rt = Runtime::new(
             ViewerState::scene_viewer_relayed(),
@@ -1818,12 +1869,33 @@ mod tests {
         assert!(rt.find("relayed-low-bandwidth-pill").is_none());
         assert!(rt.find("waterfall-hud").is_none());
 
-        rt.state.waterfall.toggle();
-        assert!(rt.state.record_waterfall_sample(0));
-        assert!(!rt.state.record_waterfall_sample(50_000));
-        assert!(rt.state.record_waterfall_sample(100_000));
+        rt.update(|s, _| {
+            s.waterfall.toggle();
+            assert!(s.record_waterfall_sample(0));
+            assert!(!s.record_waterfall_sample(50_000));
+            assert!(s.record_waterfall_sample(100_000));
+        });
         let _ = rt.frame(0.0);
         assert!(rt.find("waterfall-hud").is_some());
+    }
+
+    #[test]
+    fn local_pointer_move_uses_live_only_when_glyph_and_hud_unchanged() {
+        let mut s = ViewerState::scene_viewer_live();
+        s.show_hud = false;
+        let mut rt = Runtime::new(s, view, (1280.0, 780.0), Env::new(true, 2.0));
+        rt.check_live_only(false);
+        let _ = rt.frame(0.0);
+        let _ = rt.frame(1.0 / 60.0);
+        let rebuilds = rt.stats.rebuilds;
+
+        let (cx, cy) = rt.find("viewer-capture").expect("viewer-capture mounted");
+        rt.pointer_move(cx + 25.0, cy + 15.0);
+        let _ = rt.frame(2.0 / 60.0);
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds,
+            "local pointer move with unchanged glyph and hidden HUD must not rebuild the view"
+        );
     }
 
     #[test]

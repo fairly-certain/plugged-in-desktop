@@ -123,6 +123,7 @@ impl ScreenShareHost for RuneScreenShareHost {
             }
             st.telemetry.width = stats.width;
             st.telemetry.height = stats.height;
+            st.sync_cursor_offset();
             st.telemetry.fps = stats.fps;
             st.telemetry.bitrate_mbps = stats.bitrate_mbps;
             st.telemetry.decode_ms = stats.decode_ms;
@@ -161,8 +162,8 @@ impl ScreenShareHost for RuneScreenShareHost {
                 let Some(cursor) = latest else {
                     return false;
                 };
-                st.cursor
-                    .apply_remote(cursor, plugged_in_media::now_monotonic_us())
+                // Moves land through `cursor_offset` (`Live`); only glyph changes rebuild the view.
+                st.apply_remote_cursor(cursor, plugged_in_media::now_monotonic_us())
             });
         }
     }
