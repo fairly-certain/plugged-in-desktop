@@ -11,12 +11,15 @@
 //! `ViewerSessionGrant` dual-channel pinned viewer into the shared [`RuneScreenShareHost`].
 //! The legacy `plugged-in-session` listener runs only behind explicit CLI harness flags.
 
+mod presentation;
+
+use presentation::Presentations;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use plugged_in_desktop_surface::{RuneVideoBridge, install_frame_presented_observer};
+use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_media::VideoFrame;
 use plugged_in_platform::{
     NetworkCoordinator, PowerCoordinator, native_network_backend, native_power_backend,
@@ -43,11 +46,12 @@ const SEAT_IO_TIMEOUT: Duration = Duration::from_secs(4);
 /// 10 Hz WAN HUD tick: live `CarrierTier` / `NetworkPath` poll plus one waterfall bin.
 const WAN_HUD_TICK: Duration = Duration::from_millis(100);
 
-/// Shared zero-copy presentation sink (`RuneVideoBridge` -> Rune `NativeSurface`) used by the
-/// authorized seat pinned viewer and, when explicitly enabled, the CLI harness session.
+/// Each viewer owns its surface and observer. Only the GPU bridge is shared.
 pub(crate) struct RuneScreenShareHost {
-    surface: NativeSurface,
-    bridge: Mutex<RuneVideoBridge>,
+    pub(crate) surface: NativeSurface,
+    pub(crate) waker: OnceLock<rune::Waker>,
+    bridge: Arc<Mutex<RuneVideoBridge>>,
+    presentations: Mutex<Presentations>,
     handle: AppHandle<ViewerState>,
     /// Latest-wins mailbox + scheduled flag so 120 Hz `PICR` updates coalesce atomically
     /// to at most one pending Rune UI update closure and never queue a relayout backlog.
@@ -55,13 +59,73 @@ pub(crate) struct RuneScreenShareHost {
     cursor_update_scheduled: Arc<AtomicBool>,
 }
 
+impl RuneScreenShareHost {
+    fn new(
+        surface: NativeSurface,
+        bridge: Arc<Mutex<RuneVideoBridge>>,
+        handle: AppHandle<ViewerState>,
+    ) -> Arc<Self> {
+        let host = Arc::new(Self {
+            surface,
+            bridge,
+            handle,
+            waker: OnceLock::new(),
+            presentations: Mutex::default(),
+            pending_cursor: Arc::default(),
+            cursor_update_scheduled: Arc::default(),
+        });
+        // The bridge helper deduplicates by ID before checking the draw time.
+        let weak = Arc::downgrade(&host);
+        host.surface.set_observer(Arc::new(move |timing| {
+            if let Some(done) = timing.completed_at
+                && let Ok(id) = u32::try_from(timing.frame_id)
+                && let Some(host) = weak.upgrade()
+            {
+                let lag = u64::try_from(done.elapsed().as_micros()).unwrap_or(0);
+                let at = plugged_in_media::now_monotonic_us().saturating_sub(lag);
+                host.frames().complete(id, timing.submitted_at, at);
+            }
+        }));
+        host
+    }
+
+    pub(crate) fn for_viewer(&self) -> Arc<Self> {
+        // clear() cannot retract a draw already acquired by Rune. Keep each
+        // surface and its observer together for their entire lifetime.
+        let surface = NativeSurface::new();
+        if let Some(waker) = self.waker.get() {
+            surface.set_waker(waker.clone());
+        }
+        Self::new(surface, self.bridge.clone(), self.handle.clone())
+    }
+
+    fn frames(&self) -> std::sync::MutexGuard<'_, Presentations> {
+        self.presentations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn bind(&self, notify: impl Fn(u32, u64) + Send + Sync + 'static) {
+        self.frames().bind(notify);
+    }
+
+    pub(crate) fn stop(&self) {
+        self.frames().stop();
+        self.surface.clear();
+    }
+}
+
 impl ScreenShareHost for RuneScreenShareHost {
-    fn on_video_frame(&self, frame: &VideoFrame, _is_warmup: bool) -> FramePresentation {
+    fn on_video_frame(&self, frame: &VideoFrame, is_warmup: bool) -> FramePresentation {
         let mut bridge = self
             .bridge
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match bridge.push_frame(&self.surface, frame) {
+        self.frames()
+            .begin(frame.frame_id, is_warmup, Instant::now());
+        let result = bridge.push_frame(&self.surface, frame);
+        self.frames().finish(result.is_ok());
+        match result {
             Ok(res) => FramePresentation {
                 presented: true,
                 zero_copy: res.used_zero_copy,
@@ -75,7 +139,7 @@ impl ScreenShareHost for RuneScreenShareHost {
     }
 
     fn presented_frame_count(&self) -> Option<u64> {
-        Some(self.surface.counts().1)
+        Some(self.frames().completed)
     }
 
     fn on_transport_discovered(&self, kind: SessionTransportKind, label: String) {
@@ -97,6 +161,8 @@ impl ScreenShareHost for RuneScreenShareHost {
     }
 
     fn on_peer_disconnected(&self, listen_addr: SocketAddr) {
+        self.frames().disconnect();
+        self.surface.clear();
         self.handle.update(move |st, _tx| {
             st.reset_viewer();
             st.telemetry.peer_label = if st.listen_addr.is_some() {
@@ -546,7 +612,7 @@ fn spawn_seat_poller(
 /// records one waterfall bin per tick. Sleeps without touching the UI while no viewer or
 /// harness session exists.
 fn spawn_wan_hud_ticker(
-    pinned_viewer: Arc<Mutex<Option<PinnedViewerHandle>>>,
+    pinned_viewer: Arc<Mutex<Option<crate::state::ActiveViewer>>>,
     has_harness: bool,
     handle: AppHandle<ViewerState>,
     shutdown: Arc<AtomicBool>,
@@ -560,7 +626,7 @@ fn spawn_wan_hud_ticker(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_ref()
-                    .map(|v| (v.carrier_tier(), v.network_path()));
+                    .map(|v| (v.handle.carrier_tier(), v.handle.network_path()));
                 if link.is_none() && !has_harness {
                     continue;
                 }
@@ -613,21 +679,14 @@ pub(crate) fn spawn_session(
         st.telemetry.gpu_label = gpu_label;
     });
 
-    let surface_for_observer = surface.clone();
-    let host = Arc::new(RuneScreenShareHost {
-        surface,
-        bridge: Mutex::new(bridge),
-        handle: handle.clone(),
-        pending_cursor: Arc::new(Mutex::new(None)),
-        cursor_update_scheduled: Arc::new(AtomicBool::new(false)),
-    });
+    let host = RuneScreenShareHost::new(surface, Arc::new(Mutex::new(bridge)), handle.clone());
     let harness_session = harness.map(|cfg| {
         let session = Arc::new(ScreenShareHandle::spawn(
             cfg,
             Arc::clone(&host) as Arc<dyn ScreenShareHost>,
         ));
         let weak_session = Arc::downgrade(&session);
-        install_frame_presented_observer(&surface_for_observer, move |frame_id, present_ts_us| {
+        host.bind(move |frame_id, present_ts_us| {
             if let Some(sess) = weak_session.upgrade() {
                 sess.frame_presented(frame_id, present_ts_us);
             }
@@ -782,6 +841,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
         SessionCommand::Shutdown => {
             // Synchronous: releases held keys and joins the viewer before the app quits.
             session.shutdown_pinned_viewer_blocking();
+            session.host.stop();
             if let Some(harness) = session.harness_session.as_deref() {
                 harness.shutdown();
             }

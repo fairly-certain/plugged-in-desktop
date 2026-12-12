@@ -604,6 +604,17 @@ impl ScreenShareHost for ScopedViewer {
     }
 }
 
+pub(crate) struct ActiveViewer {
+    pub(crate) handle: Arc<PinnedViewerHandle>,
+    sink: Arc<RuneScreenShareHost>,
+}
+
+struct StartingViewer {
+    host: Arc<ScopedViewer>,
+    sink: Arc<RuneScreenShareHost>,
+    telemetry: Arc<TelemetryHub>,
+}
+
 /// Cloneable UI-to-session + `seat.sock` command handle (`Debug + Clone`).
 #[derive(Clone)]
 pub(crate) struct SessionHandle {
@@ -613,7 +624,7 @@ pub(crate) struct SessionHandle {
     /// seat mode, which binds no unauthenticated UDP listener.
     pub(crate) harness_session: Option<Arc<ScreenShareHandle>>,
     /// Active agent-authorized dual-channel (`VO` + `VI`) pinned viewer.
-    pub(crate) pinned_viewer: Arc<Mutex<Option<PinnedViewerHandle>>>,
+    pub(crate) pinned_viewer: Arc<Mutex<Option<ActiveViewer>>>,
     viewer_generation: Arc<AtomicU64>,
     pub(crate) seat_client: Option<UnixSeatClient>,
     pub(crate) app: AppHandle<ViewerState>,
@@ -669,7 +680,9 @@ impl SessionHandle {
     /// Clone of the active pinned viewer handle, if any.
     #[must_use]
     pub(crate) fn active_pinned_viewer(&self) -> Option<PinnedViewerHandle> {
-        lock_or_recover(&self.pinned_viewer).clone()
+        lock_or_recover(&self.pinned_viewer)
+            .as_ref()
+            .map(|v| (*v.handle).clone())
     }
 
     /// Bind viewer `VO` + `VI` endpoints and send `PrepareScreenViewer` over `seat.sock`.
@@ -721,15 +734,15 @@ impl SessionHandle {
             .seat_client
             .as_ref()
             .ok_or_else(|| "seat.sock path unavailable on this platform".to_owned())?;
-        let (host, telemetry) = self.begin_viewer();
+        let viewer = self.begin_viewer();
         let (grant, handle) = crate::receiver::commit_and_attach_seat_screen_viewer(
             client,
             prepared,
             answer,
-            host,
-            Some(telemetry),
+            viewer.host.clone(),
+            Some(viewer.telemetry.clone()),
         )?;
-        self.install_pinned_viewer(&grant, handle);
+        self.install_pinned_viewer(&grant, handle, viewer)?;
         Ok(grant)
     }
 
@@ -742,42 +755,78 @@ impl SessionHandle {
         grant: ViewerSessionGrant,
         transport: PinnedViewerTransport,
     ) -> Result<(), String> {
-        let (host, telemetry) = self.begin_viewer();
-        let handle =
-            crate::receiver::spawn_seat_pinned_viewer(&grant, transport, host, Some(telemetry))?;
-        self.install_pinned_viewer(&grant, handle);
-        Ok(())
+        let viewer = self.begin_viewer();
+        let handle = crate::receiver::spawn_seat_pinned_viewer(
+            &grant,
+            transport,
+            viewer.host.clone(),
+            Some(viewer.telemetry.clone()),
+        )?;
+        self.install_pinned_viewer(&grant, handle, viewer)
     }
 
     // Queue the reset before spawn so an early connected/stats callback survives installation.
-    fn begin_viewer(&self) -> (Arc<dyn ScreenShareHost>, Arc<TelemetryHub>) {
-        self.retire_pinned_viewer();
+    fn begin_viewer(&self) -> StartingViewer {
+        let generation = self.detach_viewer();
+        let sink = self.host.for_viewer();
+        let surface = sink.surface.clone();
         let telemetry = Arc::new(TelemetryHub::in_memory());
         let trace = Arc::clone(&telemetry);
         let drops = Arc::new(AtomicU64::new(0));
         let app = self.app.clone();
         let host = ScopedViewer {
-            sink: self.host.clone(),
+            sink: sink.clone(),
             post_notice: Box::new(move |notice| {
                 app.update_if(move |st, _| notice.apply(st));
             }),
             current: Arc::clone(&self.viewer_generation),
-            generation: self.viewer_generation.load(Ordering::Acquire),
+            generation,
             drops: Arc::clone(&drops),
         };
+        let current = self.viewer_generation.clone();
         self.app.update(move |st, _| {
+            if current.load(Ordering::Acquire) != generation {
+                return;
+            }
             st.reset_viewer();
+            st.surface = surface;
             st.viewer_telemetry = Some(trace);
             st.viewer_drops = Some(drops);
         });
-        (Arc::new(host), telemetry)
+        StartingViewer {
+            host: Arc::new(host),
+            sink,
+            telemetry,
+        }
     }
 
-    fn install_pinned_viewer(&self, grant: &ViewerSessionGrant, handle: PinnedViewerHandle) {
-        let previous = lock_or_recover(&self.pinned_viewer).replace(handle);
-        if let Some(prev) = previous {
-            self.retire_handle(prev);
+    fn install_pinned_viewer(
+        &self,
+        grant: &ViewerSessionGrant,
+        handle: PinnedViewerHandle,
+        viewer: StartingViewer,
+    ) -> Result<(), String> {
+        let mut slot = lock_or_recover(&self.pinned_viewer);
+        let handle = Arc::new(handle);
+        if !viewer.host.active() {
+            drop(slot);
+            viewer.sink.stop();
+            self.retire_handle(handle);
+            return Err("Viewer stopped during startup".into());
         }
+        let weak = Arc::downgrade(&handle);
+        viewer.sink.bind(move |id, at| {
+            if let Some(handle) = weak.upgrade() {
+                handle.frame_presented(id, at);
+            }
+        });
+        *slot = Some(ActiveViewer {
+            handle,
+            sink: viewer.sink,
+        });
+        drop(slot);
+        let generation = viewer.host.generation;
+        let current = self.viewer_generation.clone();
         let interactive = grant.permissions == ScreenPermission::Interactive;
         let summary = SeatViewerSummary {
             session_id: grant.session_id.clone(),
@@ -785,6 +834,9 @@ impl SessionHandle {
             interactive,
         };
         self.app.update(move |st, _tx| {
+            if current.load(Ordering::Acquire) != generation {
+                return;
+            }
             st.input_forwarding = interactive;
             if !st.video_peer_connected {
                 st.telemetry.peer_label = format!(
@@ -805,21 +857,44 @@ impl SessionHandle {
             });
             st.seat_viewer = Some(summary);
         });
+        Ok(())
     }
 
     /// Shut down the active pinned viewer (releasing held keys) and join it off the UI thread.
     pub(crate) fn retire_pinned_viewer(&self) {
-        self.viewer_generation.fetch_add(1, Ordering::AcqRel);
-        let previous = lock_or_recover(&self.pinned_viewer).take();
-        if let Some(prev) = previous {
-            self.retire_handle(prev);
-            self.app.update(|st, _tx| {
+        let generation = self.detach_viewer();
+        let surface = self.host.surface.clone();
+        let current = self.viewer_generation.clone();
+        self.app.update(move |st, _tx| {
+            if current.load(Ordering::Acquire) == generation {
+                st.surface = surface;
                 st.reset_viewer();
-            });
-        }
+            }
+        });
     }
 
-    fn retire_handle(&self, handle: PinnedViewerHandle) {
+    fn detach_viewer(&self) -> u64 {
+        let (generation, previous) = self.take_viewer();
+        if let Some(prev) = previous {
+            self.retire_handle(prev);
+        }
+        generation
+    }
+
+    fn take_viewer(&self) -> (u64, Option<Arc<PinnedViewerHandle>>) {
+        let mut slot = lock_or_recover(&self.pinned_viewer);
+        let generation = self
+            .viewer_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        let previous = slot.take().map(|viewer| {
+            viewer.sink.stop();
+            viewer.handle
+        });
+        (generation, previous)
+    }
+
+    fn retire_handle(&self, handle: Arc<PinnedViewerHandle>) {
         handle.shutdown();
         let _ = std::thread::Builder::new()
             .name("plugged-in-viewer-retire".into())
@@ -830,8 +905,7 @@ impl SessionHandle {
 
     /// Shut down the active pinned viewer and join it on the calling thread (app quit).
     pub(crate) fn shutdown_pinned_viewer_blocking(&self) {
-        self.viewer_generation.fetch_add(1, Ordering::AcqRel);
-        let previous = lock_or_recover(&self.pinned_viewer).take();
+        let (_, previous) = self.take_viewer();
         if let Some(prev) = previous {
             prev.shutdown();
             drop(prev);
