@@ -52,6 +52,14 @@ Prototype a local terminal and file navigation backed by authorised Somewhere op
 
 Alternate baseline and candidate on the same device and route. Include typing, dragging, scrolling, terminal output, video and idle. Keep a second device or route out of tuning. Record all trials, including failures, CPU pressure, energy, image quality and actual delivered frames. Keep the existing PSNR, SSIM, input and recovery gates. Do not count lower latency obtained by discarding difficult samples. Keep raw recordings private.
 
+## Progress, 12 December 2026
+
+**Phase 1 started.** The [measurement guide](camera-latency.md) includes six successful Linux synthetic runs, six failed setup attempts and an offline camera target with a scorer. The browser check confirmed a primary press and Space each advance the counter once. No optical, WAN or Moonlight result is available yet. Keep the synthetic results as a diagnostic baseline only.
+
+**Phase 2 started.** Somewhere Desktop now holds a visible overlay's local position during motion for 150 ms after each change. The latest host correction is applied on the next host sample or statistics tick after expiry. Cursor shape, hiding and ownership changes remain immediate. This is a timed approximation for separate cursors. It does not improve the embedded Linux pointer or establish a physical latency gain.
+
 ## What's Next
 
-Start with the paired synthetic baseline and an optical test target. Fix stale cursor echoes in Somewhere while arranging the first physical measurement. Follow with the Linux metadata consumer and shared cursor policy before changing network or codec defaults.
+1. Measure the same physical rig locally and over direct LAN, then through a verified relay. Include Mac-hosted overlay and Linux-hosted embedded capture as separate cases. Pair the recording with per-attempt diagnostics.
+2. Connect Linux cursor metadata on both normal and prewarmed capture paths. Verify fallback with a compositor lacking metadata and preserve existing seat permissions.
+3. Share the tested behaviour between viewers and mobile. Test delayed input acknowledgements beyond 150 ms and stationary host corrections before replacing the timer. Use the resulting traces to pick the first frame queuing experiment.
