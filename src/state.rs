@@ -497,10 +497,30 @@ impl Drop for SeatPollGuard {
     }
 }
 
+/// A rebind can finish before retirement while its Rune update is still queued.
+struct ViewerNotice {
+    current: Arc<AtomicU64>,
+    generation: u64,
+    message: String,
+}
+
+impl ViewerNotice {
+    fn apply(self, state: &mut ViewerState) -> bool {
+        if self.current.load(Ordering::Acquire) != self.generation
+            || state.notice.as_ref() == Some(&self.message)
+        {
+            return false;
+        }
+        state.notice = Some(self.message);
+        true
+    }
+}
+
 /// Retired pinned viewers can still drain callbacks on their decode threads. Give each
 /// viewer its own counter and ignore late lifecycle events from earlier generations.
 struct ScopedViewer {
     sink: Arc<dyn ScreenShareHost>,
+    post_notice: Box<dyn Fn(ViewerNotice) + Send + Sync>,
     current: Arc<AtomicU64>,
     generation: u64,
     drops: Arc<AtomicU64>,
@@ -575,7 +595,11 @@ impl ScreenShareHost for ScopedViewer {
 
     fn on_notice(&self, message: String) {
         if self.active() {
-            self.sink.on_notice(message);
+            (self.post_notice)(ViewerNotice {
+                current: Arc::clone(&self.current),
+                generation: self.generation,
+                message,
+            });
         }
     }
 }
@@ -731,8 +755,12 @@ impl SessionHandle {
         let telemetry = Arc::new(TelemetryHub::in_memory());
         let trace = Arc::clone(&telemetry);
         let drops = Arc::new(AtomicU64::new(0));
+        let app = self.app.clone();
         let host = ScopedViewer {
             sink: self.host.clone(),
+            post_notice: Box::new(move |notice| {
+                app.update_if(move |st, _| notice.apply(st));
+            }),
             current: Arc::clone(&self.viewer_generation),
             generation: self.viewer_generation.load(Ordering::Acquire),
             drops: Arc::clone(&drops),
@@ -802,6 +830,7 @@ impl SessionHandle {
 
     /// Shut down the active pinned viewer and join it on the calling thread (app quit).
     pub(crate) fn shutdown_pinned_viewer_blocking(&self) {
+        self.viewer_generation.fetch_add(1, Ordering::AcqRel);
         let previous = lock_or_recover(&self.pinned_viewer).take();
         if let Some(prev) = previous {
             prev.shutdown();
@@ -1838,24 +1867,55 @@ mod tests {
         assert_eq!(st.dump_flight_recorder("hotkey"), custom);
     }
 
+    struct ViewerTestSink;
+
+    impl ScreenShareHost for ViewerTestSink {
+        fn on_video_frame(
+            &self,
+            _: &plugged_in_media::VideoFrame,
+            _: bool,
+        ) -> plugged_in_session::FramePresentation {
+            unreachable!("viewer events should not touch presentation")
+        }
+        fn on_peer_disconnected(&self, _: SocketAddr) {
+            panic!("retired viewer disconnected the replacement")
+        }
+    }
+
+    #[test]
+    fn viewer_rebind_notices_ignore_duplicates_and_retired_callbacks() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let viewer = ScopedViewer {
+            sink: Arc::new(ViewerTestSink),
+            post_notice: Box::new(move |notice| tx.send(notice).expect("queue notice")),
+            current: Arc::default(),
+            generation: 0,
+            drops: Arc::default(),
+        };
+        let mut st = ViewerState::default();
+        viewer.on_notice("network rebind #1".into());
+        viewer.on_notice("network rebind #1".into());
+        assert!(rx.try_recv().expect("first").apply(&mut st));
+        assert!(!rx.try_recv().expect("duplicate").apply(&mut st));
+        viewer.on_notice("network rebind #2".into());
+        viewer.current.fetch_add(1, Ordering::AcqRel);
+        st.notice = Some("replacement".into());
+        assert!(
+            !rx.try_recv()
+                .expect("queued before retirement")
+                .apply(&mut st)
+        );
+        viewer.on_notice("network rebind #3".into());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(st.notice.as_deref(), Some("replacement"));
+    }
+
     #[test]
     fn viewer_bins_use_session_drops_and_never_infer_vsync_from_gpu_or_rtt() {
         let mut st = ViewerState::scene_viewer_live();
-        struct Sink;
-        impl ScreenShareHost for Sink {
-            fn on_video_frame(
-                &self,
-                _: &plugged_in_media::VideoFrame,
-                _: bool,
-            ) -> plugged_in_session::FramePresentation {
-                unreachable!("drop events should not touch presentation")
-            }
-            fn on_peer_disconnected(&self, _: SocketAddr) {
-                panic!("retired viewer disconnected the replacement")
-            }
-        }
         let viewer = ScopedViewer {
-            sink: Arc::new(Sink),
+            sink: Arc::new(ViewerTestSink),
+            post_notice: Box::new(|_| panic!("unexpected notice")),
             current: Arc::default(),
             generation: 0,
             drops: Arc::default(),
