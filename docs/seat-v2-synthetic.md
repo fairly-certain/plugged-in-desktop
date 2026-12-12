@@ -3,6 +3,7 @@
 Run on Linux with the desktop build dependencies, HEVC encode and decode support and a Vulkan adapter. Use Rust 1.100.0. Run one case at a time.
 
 ```sh
+cargo test --locked --example seat_v2_synthetic
 cargo build --locked --example seat_v2_synthetic
 target/debug/examples/seat_v2_synthetic --direct
 scripts/seat_relay_smoke.sh
@@ -18,6 +19,8 @@ The relay script uses an unprivileged user and network namespace with only loopb
 
 When using your own isolated listener, run `target/debug/examples/seat_v2_synthetic --require-relay http://127.0.0.1:3340`. The probe renders the first non-warmup card and a later keyframe to an offscreen GPU texture. Both 16-bit pixel barcodes must match the corresponding frame IDs. About 900 ms into observation the viewer receives simulated route, interface and wake notifications. They must produce one successful combined rebind. The viewer then requests a keyframe and requires a newer sample. The reported `fresh_keyframe_ms` runs from the first simulated notification through GPU readback and barcode verification. It includes the coalescing delay. The actual network path stays fixed. A periodic keyframe could also satisfy the check. This exercises recovery ordering without proving which request caused the frame or physical display scanout.
 
-After shutdown the probe prints a `synthetic_colour.v1` JSON record. It compares the original RGBA reference against uncompressed NV12 on CPU and GPU, the decoded frame at its declared range and the same frame at the alternate BT.709 range. The alternate result is diagnostic only. The probe never chooses a range based on the scores. Use the core benchmark to enforce image quality.
+The example tests run without a GPU or relay. Both live commands enforce the same quality gate. After shutdown the probe scores the original GPU pixels from the first card and the recovery keyframe against their respective RGBA references. Each must have RGB PSNR ≥ 38 dB, luma SSIM ≥ 0.97, a matching barcode and a maximum absolute RGB channel error of 8/255 at the eight colour-bar centres. SSIM follows the core benchmark’s `compare_golden_pair` definition. It averages complete, non-overlapping 8×8 blocks of BT.709 luma with sample variance and covariance.
 
-Exit zero and `seat_v2=ok` require both readbacks, at least three further decoded frames and input metadata samples after the view-only input probe, viewer disconnect after host stop and empty session status on both seats. The lifecycle has a 40-second timeout plus cleanup. This uses two in-process Seat services, with no federation daemon or real display capture.
+Read `first_decoded_gpu` and `decoded_gpu` in the `synthetic_colour.v1` JSON record for the two live scores. The `frame` field identifies the recovery keyframe. Its uncompressed NV12 CPU and GPU conversions and alternate BT.709 range render are diagnostics only. They cannot change `quality_passed` or select a production range. A failed score prints the record with `quality_passed=false` and exits non-zero. Earlier failures such as a bad live barcode can stop the run before the record appears.
+
+Exit zero and `seat_v2=ok` require both readbacks to pass, at least three further decoded frames and input metadata samples after the view-only input probe, viewer disconnect after host stop and empty session status on both seats. The lifecycle has a 40-second timeout plus cleanup. This uses two in-process Seat services, with no federation daemon or real display capture.
