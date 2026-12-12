@@ -16,6 +16,18 @@ def button(name, key):
 
 
 READY = [button(smoke.SIDECAR, "private-peer"), button("View Screen on maybe", "view")]
+MIXED = [
+    READY[0],
+    dict(READY[1], actions=["scroll-into-view"]),
+    {
+        "role": "status",
+        "name": "View Screen on maybe. Monitor · Consent needed. Approve capture on the peer.",
+    },
+    {
+        "role": "status",
+        "name": "Sidecar Display on maybe. Sidecar · Host reports ready",
+    },
+]
 LIVE = [
     {"name": "Sidecar Display"},
     {"name": "Screen viewer status: Live"},
@@ -44,7 +56,7 @@ PEERS = [
 
 class SmokeTests(unittest.TestCase):
     def invoke(self, *trees):
-        pending = iter(trees)
+        pending = iter((*trees, MIXED, LIVE))
         self.taps = []
 
         def fake_rune(cmd, **kwargs):
@@ -76,7 +88,7 @@ class SmokeTests(unittest.TestCase):
             code = smoke.main()
         self.assertNotIn("private-peer", output.getvalue())
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
-        self.assertEqual(len(rows), 7)
+        self.assertEqual(len(rows), 9)
         self.assertTrue(all(row["fixture_only"] for row in rows))
         return code, rows
 
@@ -100,7 +112,17 @@ class SmokeTests(unittest.TestCase):
                 "devices-screen-stop-viewing",
             ],
         )
-        self.assertEqual(self.taps[-1], ["tab-peers", "tab-viewer"])
+        self.assertEqual(self.taps[6], ["tab-peers", "tab-viewer"])
+        self.assertEqual(self.taps[-1], ["private-peer"])
+
+    def test_mixed_needs_independent_actions_and_reasons(self):
+        for nodes in [
+            MIXED[:-1],
+            READY + MIXED[2:],
+            [dict(MIXED[0], actions=[]), *MIXED[1:]],
+        ]:
+            with self.assertRaises(smoke.Failure):
+                smoke.mixed(smoke.Tree({"accessibility": {"children": nodes}}))
 
     def test_missing_ambiguous_or_disabled_button(self):
         for nodes in [
@@ -121,7 +143,7 @@ class SmokeTests(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertEqual(rows[2]["status"], "failed")
-        self.assertEqual(rows[-1]["error"], "missing_relay_label")
+        self.assertEqual(rows[6]["error"], "missing_relay_label")
 
     def test_stop_requires_viewer_removal(self):
         with self.assertRaises(smoke.Failure):

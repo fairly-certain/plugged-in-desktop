@@ -30,14 +30,15 @@ uv run --no-project --python 3.14 python -B -m unittest discover -s scripts -p t
 
 Each stage opens a fresh 1200 × 800 headless scene and replays all preceding
 taps using keys from the accessibility tree. Somewhere checks Devices, Sidecar
-live, control paused and Stop. Plugged-In checks the relayed viewer, Peers &
+live, control paused and Stop. A mixed fixture checks that Monitor needs consent
+while Sidecar can still open, including both accessible explanations. Plugged-In checks the relayed viewer, Peers &
 Link sharing details and the return to the relayed viewer. These fixtures
 exercise UI state only. They use no live backend or real input and do not
 verify capture, network transport or remote cleanup.
 
-Expect seven JSON lines on stdout. Each includes `fixture_only`, `scene`,
+Expect nine JSON lines on stdout. Each includes `fixture_only`, `scene`,
 `stage`, `status` and wall-clock `elapsed_ms` for the whole replay. Failures
 include a fixed `error` code. Later stages in that scene are skipped. The other
-scene still runs. Exit code 1 means a stage failed. Each process has a
+scenes still run. Exit code 1 means a stage failed. Each process has a
 20-second timeout (override with `--timeout 1` through `--timeout 300`).
 The runner discards app logs and removes temporary trees and scripts.

@@ -69,6 +69,26 @@ def devices(tree):
     return tree.button(SIDECAR)
 
 
+def mixed(tree):
+    monitor = [
+        n
+        for n in tree.nodes
+        if n.get("role") == "button" and n.get("name") == "View Screen on maybe"
+    ]
+    require(
+        len(monitor) == 1 and "click" not in monitor[0].get("actions", ["click"]),
+        "monitor_should_require_consent",
+    )
+    statuses = {n.get("name") for n in tree.nodes if n.get("role") == "status"}
+    require(
+        "View Screen on maybe. Monitor · Consent needed. Approve capture on the peer."
+        in statuses
+        and "Sidecar Display on maybe. Sidecar · Host reports ready" in statuses,
+        "missing_source_reasons",
+    )
+    return tree.button(SIDECAR)
+
+
 def live(tree):
     require(
         "Sidecar Display" in tree.names
@@ -219,7 +239,13 @@ def main():
         [("viewer", viewer), ("peers", peers), ("return", viewer)],
         args.timeout,
     )
-    return 0 if sidecar and relay else 1
+    independent = run(
+        args.somewhere.absolute(),
+        "devices-mixed",
+        [("source-decisions", mixed), ("sidecar-live", live)],
+        args.timeout,
+    )
+    return 0 if sidecar and relay and independent else 1
 
 
 if __name__ == "__main__":
