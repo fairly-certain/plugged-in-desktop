@@ -39,6 +39,21 @@ Each successful run prints one `synthetic_recovery.v1` JSON record for its viewe
 
 The network path stays fixed. A periodic keyframe can pass. These measurements establish ordering only. They cannot prove that the request caused the frame, that a physical handover occurred or that a display showed the frame.
 
+## Steady measurements
+
+After observing the verified recovery frame, the probe allows 500 ms to settle and measures five seconds while continuing the route checks. Read the `synthetic_steady.v1` JSON record alongside the exit status. Each distribution gives a count, nearest-rank p05, p50, p95, p99 and maximum. Empty distributions have null values. With few samples p99 can simply be the maximum.
+
+| Field | Measurement |
+| --- | --- |
+| `capture_to_decode_us` | Synthetic source through decoder completion. The pinned Linux host sets capture and source time together after generating the card, immediately before encoding. |
+| `decode_interval_us` | Time between consecutive accepted decode completions, including gaps |
+| `decoded_fps` | Accepted frames per 250 ms bin multiplied by four, including empty bins. `mean_decoded_fps` covers the full window. |
+| `control_rtt_us` | Existing control probes from viewer send to viewer receive, both within the window. No peer clock enters this calculation. |
+
+Only non-warmup frames with capture, decode and callback inside the window qualify. Frame IDs and both timestamps must advance. The record counts rejected frames and control replies observed inside the window. Fewer than three accepted frames or overflow of the fixed limits (4,096 frames or 128 replies) fails the probe. Missing RTT samples alone do not fail it.
+
+Both seats run in one process. The steady callbacks skip rendering and GPU readback, so the core may count those frames as unpresented. These numbers describe local synthetic decode throughput and timing only. They cannot establish physical display latency, WAN performance or maximum capacity.
+
 ## Quality and lifecycle gates
 
 The example tests run without a GPU or relay. Both live commands enforce the same quality gate. After shutdown the probe scores the original GPU pixels from the first card and the recovery keyframe against their respective RGBA references. Each must have RGB PSNR ≥ 38 dB, luma SSIM ≥ 0.97, a matching barcode and a maximum absolute RGB channel error of 8/255 at the eight colour-bar centres. SSIM follows the core benchmark’s `compare_golden_pair` definition. It averages complete, non-overlapping 8×8 blocks of BT.709 luma with sample variance and covariance.

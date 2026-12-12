@@ -1,5 +1,6 @@
 use crate::quality;
 use crate::recovery::{Rebind, Request};
+use crate::steady;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -66,6 +67,7 @@ struct Sink {
     verified_us: OnceLock<u64>,
     first_pixels: Mutex<Option<quality::Readback>>,
     sample: Mutex<Option<quality::Sample>>,
+    steady: OnceLock<Mutex<steady::Window>>,
 }
 
 impl ScreenShareHost for Sink {
@@ -75,6 +77,14 @@ impl ScreenShareHost for Sink {
             let first = self.first.load(SeqCst);
             let id = u64::from(frame.frame_id);
             self.last_frame.fetch_max(id, SeqCst);
+            if let Some(window) = self.steady.get() {
+                window.lock().expect("steady window").frame(
+                    id,
+                    frame.capture_ts_us,
+                    frame.decode_done_us,
+                    now_monotonic_us(),
+                );
+            }
             if id == 0
                 || (first != 0
                     && (self.recovery.load(SeqCst) != 0
@@ -129,6 +139,13 @@ impl ScreenShareHost for Sink {
 
     fn presented_frame_count(&self) -> Option<u64> {
         Some(u64::from(self.first.load(SeqCst) != 0) + u64::from(self.recovery.load(SeqCst) != 0))
+    }
+
+    fn on_clock_sync(&self, sent: u64, _: u64, _: u64, received: u64) {
+        // Only the viewer's own CLKP send and CLKR receive timestamps.
+        if let Some(window) = self.steady.get() {
+            window.lock().expect("steady window").ping(sent, received);
+        }
     }
 
     fn on_frame_meta(&self, _: u32, _: u64, _: u64, last_injected: u64) {
@@ -338,8 +355,18 @@ async fn observe(
                 })
                 .expect("one keyframe request");
         }
-        if start.elapsed() >= Duration::from_secs(3)
-            && sink.recovery.load(SeqCst) > sink.first.load(SeqCst)
+        let recovery = sink.recovery.load(SeqCst);
+        if recovery <= sink.first.load(SeqCst) {
+            continue;
+        }
+        let window = sink
+            .steady
+            .get_or_init(|| Mutex::new(steady::Window::new(recovery, now_monotonic_us())));
+        if window
+            .lock()
+            .expect("steady window")
+            .finished(now_monotonic_us())
+            && start.elapsed() >= Duration::from_secs(3)
             && sink.decoded.load(SeqCst) >= decoded + 3
             && sink.metadata.load(SeqCst) >= metadata + 3
         {
@@ -356,6 +383,41 @@ async fn stop(seat: &SeatService) -> Result<()> {
         || active(seat).await?.is_some()
     {
         return Err("seat stop failed".into());
+    }
+    Ok(())
+}
+
+fn distribution(samples: &mut [u64]) -> serde_json::Value {
+    let [p05, p50, p95, p99, max] = steady::percentiles(samples);
+    serde_json::json!({
+        "count": samples.len(), "p05": p05, "p50": p50, "p95": p95, "p99": p99, "max": max,
+    })
+}
+
+fn report_steady(sink: &Sink, carrier: CarrierTier) -> Result<()> {
+    let mut window = sink
+        .steady
+        .get()
+        .ok_or("no steady window")?
+        .lock()
+        .expect("steady window");
+    if window.overflow {
+        return Err("steady sample limit exceeded".into());
+    }
+    let report = serde_json::json!({
+        "schema": "synthetic_steady.v1", "carrier": carrier.slug(),
+        "settle_us": steady::SETTLE_US, "window_us": steady::WINDOW_US,
+        "fps_bin_us": steady::BIN_US,
+        "mean_decoded_fps": window.latency.len() as f64 * 1_000_000.0 / steady::WINDOW_US as f64,
+        "decoded_fps": distribution(&mut window.fps),
+        "capture_to_decode_us": distribution(&mut window.latency),
+        "decode_interval_us": distribution(&mut window.intervals),
+        "control_rtt_us": distribution(&mut window.rtt),
+        "rejected_frames": window.rejected_frames, "rejected_pings": window.rejected_pings,
+    });
+    println!("{report}");
+    if window.latency.len() < 3 {
+        return Err("fewer than three valid steady frames".into());
     }
     Ok(())
 }
@@ -459,6 +521,7 @@ pub async fn run() -> Result<()> {
         "notice_to_verified_keyframe_us": verified - change,
     });
     println!("{report}");
+    report_steady(&sink, carrier)?;
     println!(
         "seat_v2=ok carrier={} decoded={decoded} session_readbacks=2 first_barcode={first} recovery_barcode={recovery} simulated_events=4 rebinds=1 fresh_keyframe_ms={fresh_ms} view_only=true injected_seq=0 stopped=true",
         carrier.slug()
