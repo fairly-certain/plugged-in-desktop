@@ -429,7 +429,12 @@ pub(crate) fn spawn_seat_pinned_viewer(
     host: Arc<dyn ScreenShareHost>,
     telemetry: Option<Arc<TelemetryHub>>,
 ) -> Result<PinnedViewerHandle, String> {
-    let mut cfg = PinnedViewerConfig::from_grant(grant, transport)?;
+    let mut cfg = PinnedViewerConfig::from_grant_with_network(
+        grant,
+        transport,
+        Some(plugged_in_platform::NetworkCoordinator::system()),
+    )?
+    .with_power(plugged_in_platform::PowerCoordinator::system());
     cfg.telemetry = telemetry;
     Ok(spawn_pinned_viewer(cfg, host))
 }
