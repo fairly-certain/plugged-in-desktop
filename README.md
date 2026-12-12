@@ -16,3 +16,28 @@ Standalone native desktop & mobile frontends wrapping [`plugged-in`](../plugged-
    - **Biometric Auth Bridge** (FaceID / TouchID / Android `BiometricPrompt` for `sudo`, `ssh-agent`, and coding-agent approvals) + iOS Live Activities.
 
 See [`../plugged-in-internal`](../plugged-in-internal) for full architecture specs, ADRs, and the phased implementation roadmap.
+
+## Round 1 desktop fixture smoke test
+
+Run from this checkout with existing debug binaries here and in the sibling
+`somewhere-desktop` checkout. Use `--somewhere PATH` and `--plugged-in PATH`
+to select other trusted Rune builds. Neither command builds the apps.
+
+```sh
+uv run --no-project --python 3.14 scripts/rune_smoke.py
+uv run --no-project --python 3.14 python -B -m unittest discover -s scripts -p test_rune_smoke.py
+```
+
+Each stage opens a fresh 1200 × 800 headless scene and replays all preceding
+taps using keys from the accessibility tree. Somewhere checks Devices, Sidecar
+live, control paused and Stop. Plugged-In checks the relayed viewer, Peers &
+Link sharing details and the return to the relayed viewer. These fixtures
+exercise UI state only. They use no live backend or real input and do not
+verify capture, network transport or remote cleanup.
+
+Expect seven JSON lines on stdout. Each includes `fixture_only`, `scene`,
+`stage`, `status` and wall-clock `elapsed_ms` for the whole replay. Failures
+include a fixed `error` code. Later stages in that scene are skipped. The other
+scene still runs. Exit code 1 means a stage failed. Each process has a
+20-second timeout (override with `--timeout 1` through `--timeout 300`).
+The runner discards app logs and removes temporary trees and scripts.
