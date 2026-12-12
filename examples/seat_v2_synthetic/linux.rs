@@ -64,6 +64,7 @@ struct Sink {
     requested_after: AtomicU64,
     change: std::sync::OnceLock<Instant>,
     fresh_ms: std::sync::OnceLock<u128>,
+    first_pixels: Mutex<Option<quality::Readback>>,
     sample: Mutex<Option<quality::Sample>>,
 }
 
@@ -100,6 +101,8 @@ impl ScreenShareHost for Sink {
                 return FramePresentation::default();
             }
             if first == 0 {
+                *self.first_pixels.lock().expect("first pixels") =
+                    Some(quality::Readback::capture(frame, rgba));
                 self.first.store(id, SeqCst);
             } else {
                 if let Some(change) = self.change.get() {
@@ -405,10 +408,6 @@ pub async fn run() -> Result<()> {
     let first = sink.first.load(SeqCst);
     let recovery = sink.recovery.load(SeqCst);
     let fresh_ms = sink.fresh_ms.get().ok_or("no post-rebind frame")?;
-    println!(
-        "seat_v2=ok carrier={} decoded={decoded} session_readbacks=2 first_barcode={first} recovery_barcode={recovery} simulated_events=3 rebinds=1 fresh_keyframe_ms={fresh_ms} view_only=true injected_seq=0 stopped=true",
-        carrier.slug()
-    );
     let sample = sink
         .sample
         .lock()
@@ -421,6 +420,16 @@ pub async fn run() -> Result<()> {
         .expect("renderer")
         .take()
         .ok_or("no renderer")?;
-    sample.compare(&mut renderer)?;
+    let first_pixels = sink
+        .first_pixels
+        .lock()
+        .expect("first pixels")
+        .take()
+        .ok_or("no first readback")?;
+    sample.compare(&mut renderer, first_pixels)?;
+    println!(
+        "seat_v2=ok carrier={} decoded={decoded} session_readbacks=2 first_barcode={first} recovery_barcode={recovery} simulated_events=3 rebinds=1 fresh_keyframe_ms={fresh_ms} view_only=true injected_seq=0 stopped=true",
+        carrier.slug()
+    );
     Ok(())
 }
