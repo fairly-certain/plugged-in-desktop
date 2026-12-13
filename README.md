@@ -15,7 +15,7 @@ Standalone native desktop & mobile frontends wrapping [`plugged-in`](../plugged-
    - **Single-Window Coding & Agent Viewport** with crisp 1:1 DPI, 0 Mbps idle skipping, and dev keyboard bar (`Esc`, `Tab`, `Ctrl`, arrows, `Approve/Reject`).
    - **Biometric Auth Bridge** (FaceID / TouchID / Android `BiometricPrompt` for `sudo`, `ssh-agent`, and coding-agent approvals) + iOS Live Activities.
 
-See [`../plugged-in-internal`](../plugged-in-internal) for full architecture specs, ADRs, and the phased implementation roadmap.
+See [the private Plugged-In index](https://github.com/fairly-certain/fairly-certain-internal/tree/main/products/plugged-in) for full architecture specs, ADRs, and the phased implementation roadmap.
 
 ## Desktop fixture smoke test
 
