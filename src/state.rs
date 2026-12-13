@@ -11,8 +11,8 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::{ArcSwapOption, Guard};
 use plugged_in_desktop_surface::RuneVideoBridge;
@@ -285,6 +285,8 @@ pub(crate) struct StreamTelemetry {
     pub(crate) fec_recovered: u64,
     pub(crate) fec_group_size: usize,
     pub(crate) needs_keyframe: bool,
+    pub(crate) push_frame_errors: u64,
+    pub(crate) consecutive_push_frame_errors: u64,
 }
 
 impl Default for StreamTelemetry {
@@ -310,6 +312,8 @@ impl Default for StreamTelemetry {
             fec_recovered: 0,
             fec_group_size: 0,
             needs_keyframe: false,
+            push_frame_errors: 0,
+            consecutive_push_frame_errors: 0,
         }
     }
 }
@@ -664,6 +668,10 @@ impl SeatPollGuard {
     fn stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
     }
+
+    fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
+    }
 }
 
 impl Drop for SeatPollGuard {
@@ -691,14 +699,409 @@ impl ViewerNotice {
     }
 }
 
+/// Stop latch for one pinned viewer's 10 Hz WAN HUD ticker thread.
+#[derive(Default)]
+pub(crate) struct WanHudStop {
+    stopped: Mutex<bool>,
+    changed: Condvar,
+    #[cfg(test)]
+    exited: Mutex<bool>,
+    #[cfg(test)]
+    exited_changed: Condvar,
+}
+
+impl WanHudStop {
+    pub(crate) fn stop(&self) {
+        let mut stopped = lock_or_recover(&self.stopped);
+        if !*stopped {
+            *stopped = true;
+            self.changed.notify_all();
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_stopped(&self) -> bool {
+        *lock_or_recover(&self.stopped)
+    }
+
+    /// Block up to `timeout` waiting for stop; returns `true` if stopped.
+    #[must_use]
+    pub(crate) fn wait_timeout(&self, timeout: Duration) -> bool {
+        let stopped = lock_or_recover(&self.stopped);
+        if *stopped {
+            return true;
+        }
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(stopped, timeout, |s| !*s)
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard
+    }
+
+    pub(crate) fn mark_exited(&self) {
+        #[cfg(test)]
+        {
+            *lock_or_recover(&self.exited) = true;
+            self.exited_changed.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn wait_exited(&self, timeout: Duration) -> bool {
+        let exited = lock_or_recover(&self.exited);
+        if *exited {
+            return true;
+        }
+        let (guard, _) = self
+            .exited_changed
+            .wait_timeout_while(exited, timeout, |done| !*done)
+            .unwrap_or_else(PoisonError::into_inner);
+        *guard
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_exited(&self) -> bool {
+        *lock_or_recover(&self.exited)
+    }
+}
+
+/// Ensures an [`ActiveViewer`]'s 10 Hz WAN HUD ticker stops on drop even if not stopped earlier.
+struct WanHudGuard(Arc<WanHudStop>);
+
+impl Drop for WanHudGuard {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
+/// Off-thread lease-release callback (`stop_screen_session(Some(sid))` + optional status refresh).
+pub(crate) type ScreenLeaseStopper =
+    Arc<dyn Fn(String) -> Result<(String, Option<SeatDescriptor>), String> + Send + Sync>;
+
+type DisconnectCallback = Box<dyn Fn(SocketAddr, Option<String>) + Send + Sync>;
+
+#[cfg(test)]
+type TestHook = Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(test)]
+type BeforeInstallHook = Arc<dyn Fn(&PinnedViewerHandle) + Send + Sync>;
+
+/// Build a [`ScreenLeaseStopper`] backed by any [`SeatClient`].
+pub(crate) fn seat_client_lease_stopper<C: SeatClient + 'static>(client: C) -> ScreenLeaseStopper {
+    Arc::new(move |session_id: String| {
+        let msg = client
+            .stop_screen_session(Some(session_id))
+            .map_err(|err| err.to_string())?;
+        let refreshed = client.status().ok();
+        Ok((msg, refreshed))
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisconnectCleanupOutcome {
+    Pending,
+    Done,
+    Failed,
+}
+
+/// Per-disconnect completion signal registered under `viewer_lifecycle` when a disconnect removes
+/// a viewer (or claims a lease stop) and settled when its off-thread lease-stop worker finishes,
+/// fails, panics, or fails to spawn.
+struct DisconnectCleanupHandle {
+    outcome: Mutex<DisconnectCleanupOutcome>,
+    changed: Condvar,
+}
+
+impl Default for DisconnectCleanupHandle {
+    fn default() -> Self {
+        Self {
+            outcome: Mutex::new(DisconnectCleanupOutcome::Pending),
+            changed: Condvar::new(),
+        }
+    }
+}
+
+impl DisconnectCleanupHandle {
+    fn settle(&self, outcome: DisconnectCleanupOutcome) {
+        let mut slot = lock_or_recover(&self.outcome);
+        if *slot == DisconnectCleanupOutcome::Pending {
+            *slot = outcome;
+            self.changed.notify_all();
+        }
+    }
+
+    fn wait_until(&self, deadline: Instant) -> ExitStep {
+        let mut slot = lock_or_recover(&self.outcome);
+        while *slot == DisconnectCleanupOutcome::Pending {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return ExitStep::TimedOut;
+            }
+            slot = self
+                .changed
+                .wait_timeout(slot, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        match *slot {
+            DisconnectCleanupOutcome::Done => ExitStep::Done,
+            DisconnectCleanupOutcome::Failed => ExitStep::Failed,
+            DisconnectCleanupOutcome::Pending => ExitStep::TimedOut,
+        }
+    }
+}
+
+/// RAII guard owning one [`DisconnectCleanupHandle`].
+///
+/// Registered under `viewer_lifecycle` and transferred into the off-thread lease-stop worker.
+/// Calling [`Self::finish`] settles the handle explicitly; dropping without finishing (failed
+/// thread spawn or worker panic) settles it as [`DisconnectCleanupOutcome::Failed`] and removes
+/// it from `viewer_lifecycle`.
+struct DisconnectCleanupGuard {
+    lifecycle: Arc<Mutex<ViewerLifecycle>>,
+    handle: Arc<DisconnectCleanupHandle>,
+    settled: bool,
+}
+
+impl DisconnectCleanupGuard {
+    fn finish(mut self, ok: bool) {
+        let outcome = if ok {
+            DisconnectCleanupOutcome::Done
+        } else {
+            DisconnectCleanupOutcome::Failed
+        };
+        self.settle_and_remove(outcome);
+    }
+
+    fn settle_and_remove(&mut self, outcome: DisconnectCleanupOutcome) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        self.handle.settle(outcome);
+        let mut state = lock_or_recover(&self.lifecycle);
+        state
+            .pending_disconnects
+            .retain(|entry| !Arc::ptr_eq(entry, &self.handle));
+    }
+}
+
+impl Drop for DisconnectCleanupGuard {
+    fn drop(&mut self) {
+        self.settle_and_remove(DisconnectCleanupOutcome::Failed);
+    }
+}
+
+fn merge_exit_step(a: ExitStep, b: ExitStep) -> ExitStep {
+    match (a, b) {
+        (ExitStep::TimedOut, _) | (_, ExitStep::TimedOut) => ExitStep::TimedOut,
+        (ExitStep::Failed, _) | (_, ExitStep::Failed) => ExitStep::Failed,
+        (ExitStep::Done, _) | (_, ExitStep::Done) => ExitStep::Done,
+        (ExitStep::Skipped, ExitStep::Skipped) => ExitStep::Skipped,
+    }
+}
+
+fn wait_for_disconnects(pending: &[Arc<DisconnectCleanupHandle>], deadline: Instant) -> ExitStep {
+    let mut combined = ExitStep::Skipped;
+    for handle in pending {
+        combined = merge_exit_step(combined, handle.wait_until(deadline));
+    }
+    combined
+}
+
+/// Weakly-bound disconnect handler for a pinned viewer.
+///
+/// Holds only a [`Weak`] reference to `pinned_viewer` so dropping a [`ScopedViewer`] on the
+/// `plugged-in-pinned-viewer` OS thread can NEVER own the final `Arc<ActiveViewer>` and
+/// self-join.
+struct DisconnectContext {
+    pinned_viewer: Weak<ArcSwapOption<ActiveViewer>>,
+    viewer_lifecycle: Arc<Mutex<ViewerLifecycle>>,
+    viewer_generation: Arc<AtomicU64>,
+    fallback_surface: NativeSurface,
+    lease_stopper: Option<ScreenLeaseStopper>,
+    lease_stop_claimed: Arc<AtomicBool>,
+    app: AppHandle<ViewerState>,
+    #[cfg(test)]
+    before_spawn_hook: Option<TestHook>,
+    #[cfg(test)]
+    fail_spawn: Arc<AtomicBool>,
+}
+
+fn append_disconnect_lease_warning(
+    app: &AppHandle<ViewerState>,
+    current: Arc<AtomicU64>,
+    disconnected_generation: u64,
+    addr: SocketAddr,
+    suffix: String,
+) {
+    app.update_if(move |st, _tx| {
+        if current.load(Ordering::Acquire) != disconnected_generation {
+            return false;
+        }
+        match &mut st.notice {
+            Some(existing) if !existing.contains(&suffix) => {
+                existing.push_str(&suffix);
+                true
+            }
+            None => {
+                st.notice = Some(format!("Screen peer disconnected ({addr}){suffix}"));
+                true
+            }
+            _ => false,
+        }
+    });
+}
+
+impl DisconnectContext {
+    fn spawn_lease_stop_worker(
+        &self,
+        f: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<()>> {
+        #[cfg(test)]
+        if self.fail_spawn.load(Ordering::Acquire) {
+            return Err(std::io::Error::other(
+                "injected disconnect lease-stop spawn failure",
+            ));
+        }
+        std::thread::Builder::new()
+            .name("plugged-in-disconnect-seat-stop".into())
+            .spawn(f)
+    }
+
+    fn on_peer_disconnected(
+        &self,
+        generation: u64,
+        session_id: &str,
+        sink: &RuneScreenShareHost,
+        addr: SocketAddr,
+        reason: Option<String>,
+    ) {
+        // Fence against stale generations and app exit under `viewer_lifecycle`, advancing
+        // `viewer_generation` atomically and registering any pending disconnect cleanup handle
+        // before releasing the lock. Any concurrent startup for `generation` will see
+        // `!host.active()` and refuse install; any exit teardown that runs afterwards will see
+        // our `DisconnectCleanupHandle` and wait for it inside `EXIT_TEARDOWN_BUDGET`.
+        let detached = {
+            let mut state = lock_or_recover(&self.viewer_lifecycle);
+            if state.exited || self.viewer_generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            let disconnected_generation = self
+                .viewer_generation
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
+            let taken = self.pinned_viewer.upgrade().and_then(|slot| {
+                let matches = slot
+                    .load()
+                    .as_deref()
+                    .is_some_and(|v| v.generation() == generation);
+                if matches { slot.swap(None) } else { None }
+            });
+            let cleanup = if let Some(stopper) = self.lease_stopper.clone()
+                && !self.lease_stop_claimed.swap(true, Ordering::AcqRel)
+            {
+                let handle = Arc::new(DisconnectCleanupHandle::default());
+                state.pending_disconnects.push(Arc::clone(&handle));
+                let guard = DisconnectCleanupGuard {
+                    lifecycle: Arc::clone(&self.viewer_lifecycle),
+                    handle,
+                    settled: false,
+                };
+                Some((stopper, guard))
+            } else {
+                None
+            };
+            (disconnected_generation, taken, cleanup)
+        };
+        let (disconnected_generation, taken, cleanup) = detached;
+
+        // Capture any active presentation error before `sink.stop()` clears session state.
+        let reason = reason.or_else(|| sink.last_push_error());
+        // Outside `viewer_lifecycle`: stopping the sink clears its surface and runs Rune's waker.
+        sink.stop();
+
+        // CRITICAL: We are executing on the `plugged-in-pinned-viewer` OS thread!
+        // Stop the 10 Hz WAN HUD ticker immediately and hand `active` to `retire_viewer` so the
+        // final `Arc<ActiveViewer>` / `PinnedViewerHandle` is NEVER dropped on this thread.
+        let lease_session_id = if let Some(active) = taken {
+            active.stop_wan_hud();
+            let sid = active.session_id.clone();
+            SessionHandle::retire_viewer(active);
+            sid
+        } else {
+            session_id.to_owned()
+        };
+
+        // Queue a generation-fenced UI update preserving any genuine error reason and restoring
+        // the fallback surface.
+        let scope =
+            ViewerScope::viewer(Arc::clone(&self.viewer_generation), disconnected_generation);
+        let surface = self.fallback_surface.clone();
+        let update = crate::receiver::disconnect_update(scope, addr, reason, Some(surface));
+        self.app.update(move |st, _tx| update(st));
+
+        // Release this viewer's `plugged-in-agent` lease OFF-THREAD so neither the viewer thread
+        // nor the UI thread ever blocks on `seat.sock`. The RAII `guard` moves into the worker
+        // so spawn failure, worker panic, or `stopper` error all settle the pending exit handle
+        // explicitly as `Failed`.
+        if let Some((stopper, guard)) = cleanup {
+            #[cfg(test)]
+            if let Some(hook) = &self.before_spawn_hook {
+                hook();
+            }
+            let app = self.app.clone();
+            let current = Arc::clone(&self.viewer_generation);
+            let spawned = self.spawn_lease_stop_worker(move || match stopper(lease_session_id) {
+                Ok((_msg, refreshed)) => {
+                    if let Some(desc) = refreshed {
+                        app.update_if(move |st, _tx| {
+                            if current.load(Ordering::Acquire) != disconnected_generation {
+                                return false;
+                            }
+                            crate::receiver::apply_seat_descriptor(st, desc);
+                            true
+                        });
+                    }
+                    guard.finish(true);
+                }
+                Err(err) => {
+                    append_disconnect_lease_warning(
+                        &app,
+                        current,
+                        disconnected_generation,
+                        addr,
+                        format!(" (agent lease cleanup failed: {err})"),
+                    );
+                    guard.finish(false);
+                }
+            });
+            if spawned.is_err() {
+                // Dropping the unspawned closure already settled `guard` as `Failed`.
+                append_disconnect_lease_warning(
+                    &self.app,
+                    Arc::clone(&self.viewer_generation),
+                    disconnected_generation,
+                    addr,
+                    " (could not spawn agent lease cleanup worker)".to_owned(),
+                );
+            }
+        }
+    }
+}
+
 /// Retired pinned viewers can still drain callbacks on their decode threads. Give each
 /// viewer its own counter and ignore late lifecycle events from earlier generations.
 struct ScopedViewer {
     sink: Arc<dyn ScreenShareHost>,
     post_notice: Box<dyn Fn(ViewerNotice) + Send + Sync>,
+    on_disconnect: Option<DisconnectCallback>,
     current: Arc<AtomicU64>,
     generation: u64,
     drops: Arc<AtomicU64>,
+    last_error_notice: Mutex<Option<String>>,
     /// Closes the viewer's [`ViewerStopped`] latch when the viewer's threads drop their
     /// last clone of this adapter.
     _stop_signal: StopSignal,
@@ -751,6 +1154,14 @@ impl ScopedViewer {
     fn active(&self) -> bool {
         self.current.load(Ordering::Acquire) == self.generation
     }
+
+    fn last_error_notice(&self) -> Option<String> {
+        lock_or_recover(&self.last_error_notice).clone()
+    }
+
+    fn take_last_error_notice(&self) -> Option<String> {
+        lock_or_recover(&self.last_error_notice).take()
+    }
 }
 
 impl ScreenShareHost for ScopedViewer {
@@ -791,13 +1202,28 @@ impl ScreenShareHost for ScopedViewer {
     }
 
     fn on_peer_disconnected(&self, addr: SocketAddr) {
-        if self.active() {
+        if !self.active() {
+            return;
+        }
+        let reason = self.take_last_error_notice();
+        if let Some(on_disconnect) = &self.on_disconnect {
+            on_disconnect(addr, reason);
+        } else {
             self.sink.on_peer_disconnected(addr);
         }
     }
 
     fn on_stats(&self, stats: plugged_in_session::SessionStats) {
         if self.active() {
+            match stats.notice.as_deref() {
+                Some(note) if crate::receiver::is_error_session_notice(note) => {
+                    *lock_or_recover(&self.last_error_notice) = Some(note.to_owned());
+                }
+                None if crate::receiver::is_healthy_stats(&stats) => {
+                    *lock_or_recover(&self.last_error_notice) = None;
+                }
+                _ => {}
+            }
             self.sink.on_stats(stats);
         }
     }
@@ -816,6 +1242,9 @@ impl ScreenShareHost for ScopedViewer {
 
     fn on_notice(&self, message: String) {
         if self.active() {
+            if crate::receiver::is_error_session_notice(&message) {
+                *lock_or_recover(&self.last_error_notice) = Some(message.clone());
+            }
             (self.post_notice)(ViewerNotice {
                 current: Arc::clone(&self.current),
                 generation: self.generation,
@@ -828,13 +1257,39 @@ impl ScreenShareHost for ScopedViewer {
 pub(crate) struct ActiveViewer {
     pub(crate) handle: Arc<PinnedViewerHandle>,
     sink: Arc<RuneScreenShareHost>,
-    /// The agent's lease for this viewer. Exit teardown stops exactly this session.
+    /// The agent's lease for this viewer. Exit and disconnect teardowns stop exactly this session.
     session_id: String,
+    /// Generation matching `SessionHandle::viewer_generation` while this viewer is active.
+    generation: u64,
     /// Closes when the viewer's threads have ended, whoever still holds `handle`.
     stopped: Arc<ViewerStopped>,
+    /// Stops this viewer's 10 Hz WAN HUD ticker as soon as the viewer ends.
+    wan_hud: WanHudGuard,
 }
 
 impl ActiveViewer {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub(crate) fn stop_wan_hud(&self) {
+        self.wan_hud.0.stop();
+    }
+
+    pub(crate) fn wan_hud_stop(&self) -> Arc<WanHudStop> {
+        Arc::clone(&self.wan_hud.0)
+    }
+
+    pub(crate) fn is_wan_hud_stopped(&self) -> bool {
+        self.wan_hud.0.is_stopped()
+    }
+
+    /// Generation scope for validating asynchronous callbacks (e.g. 10 Hz WAN HUD ticks) when
+    /// they execute on the UI thread.
+    pub(crate) fn scope(&self) -> crate::receiver::ViewerScope {
+        self.sink.scope()
+    }
+
     #[cfg(test)]
     #[must_use]
     pub(crate) fn has_stopped(&self) -> bool {
@@ -861,14 +1316,7 @@ struct StartingViewer {
     sink: Arc<RuneScreenShareHost>,
     telemetry: Arc<TelemetryHub>,
     stopped: Arc<ViewerStopped>,
-}
-
-impl ActiveViewer {
-    /// Generation scope for validating asynchronous callbacks (e.g. 10 Hz WAN HUD ticks) when
-    /// they execute on the UI thread.
-    pub(crate) fn scope(&self) -> crate::receiver::ViewerScope {
-        self.sink.scope()
-    }
+    lease_stop_claimed: Arc<AtomicBool>,
 }
 
 /// What `SessionHandle::viewer_lifecycle` guards. Nothing that can call out of this module
@@ -884,6 +1332,9 @@ struct ViewerLifecycle {
     pending_startups: usize,
     /// Set if an in-flight startup's compensating `stop_screen_session` failed during exit.
     startup_cleanup_failed: bool,
+    /// Abrupt-disconnect lease cleanups registered under this lock and not yet settled. Exit
+    /// waits for every handle here inside [`EXIT_TEARDOWN_BUDGET`].
+    pending_disconnects: Vec<Arc<DisconnectCleanupHandle>>,
 }
 
 /// One viewer start that exit has to account for. Held from before the start touches the
@@ -928,8 +1379,15 @@ pub(crate) struct SessionHandle {
     startups_settled: Arc<Condvar>,
     viewer_generation: Arc<AtomicU64>,
     pub(crate) seat_client: Option<UnixSeatClient>,
+    lease_stopper: Option<ScreenLeaseStopper>,
     pub(crate) app: AppHandle<ViewerState>,
     _poll_guard: Arc<SeatPollGuard>,
+    #[cfg(test)]
+    before_disconnect_spawn_hook: Option<TestHook>,
+    #[cfg(test)]
+    fail_disconnect_spawn: Arc<AtomicBool>,
+    #[cfg(test)]
+    before_install_hook: Option<BeforeInstallHook>,
 }
 
 impl fmt::Debug for SessionHandle {
@@ -955,6 +1413,7 @@ impl SessionHandle {
         app: AppHandle<ViewerState>,
         poll_shutdown: Arc<AtomicBool>,
     ) -> Self {
+        let lease_stopper = seat_client.clone().map(seat_client_lease_stopper);
         Self {
             host,
             harness_session,
@@ -963,11 +1422,53 @@ impl SessionHandle {
             startups_settled: Arc::default(),
             viewer_generation: Arc::default(),
             seat_client,
+            lease_stopper,
             app,
             _poll_guard: Arc::new(SeatPollGuard {
                 shutdown: poll_shutdown,
             }),
+            #[cfg(test)]
+            before_disconnect_spawn_hook: None,
+            #[cfg(test)]
+            fail_disconnect_spawn: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            before_install_hook: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_lease_stopper(mut self, stopper: ScreenLeaseStopper) -> Self {
+        self.lease_stopper = Some(stopper);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_before_disconnect_spawn_hook(
+        mut self,
+        hook: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        self.before_disconnect_spawn_hook = Some(Arc::new(hook));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_fail_disconnect_spawn(self, fail: bool) -> Self {
+        self.fail_disconnect_spawn.store(fail, Ordering::Release);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_before_install_hook(
+        mut self,
+        hook: impl Fn(&PinnedViewerHandle) + Send + Sync + 'static,
+    ) -> Self {
+        self.before_install_hook = Some(Arc::new(hook));
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn teardown_with_budget_for_test(&self, budget: Duration) -> Option<ExitTeardown> {
+        self.teardown_with_budget(budget)
     }
 
     pub(crate) fn send(&self, cmd: SessionCommand) {
@@ -1051,7 +1552,8 @@ impl SessionHandle {
         answer: ScreenShareAnswer,
     ) -> Result<ViewerSessionGrant, String> {
         let _startup = self.begin_startup()?;
-        let viewer = self.begin_viewer();
+        let viewer = self.begin_viewer(prepared.session_id.clone());
+        let lease_stop_claimed = Arc::clone(&viewer.lease_stop_claimed);
         let (grant, handle) = crate::receiver::commit_and_attach_seat_screen_viewer(
             client,
             prepared,
@@ -1059,12 +1561,18 @@ impl SessionHandle {
             viewer.host.clone(),
             Some(viewer.telemetry.clone()),
         )?;
+        #[cfg(test)]
+        if let Some(hook) = &self.before_install_hook {
+            hook(&handle);
+        }
         if let Err(err) = self.install_pinned_viewer(&grant, handle, viewer) {
-            // The agent holds a viewer lease that nobody presents now: give it back. An exit
-            // that refused the install is still waiting on `_startup`, so it sees this stop.
-            if client
-                .stop_screen_session(Some(grant.session_id.clone()))
-                .is_err()
+            // The agent holds a viewer lease that nobody presents now: give it back, unless a
+            // concurrent disconnect already claimed the single lease stop for this startup. An
+            // exit that refused the install is still waiting on `_startup`, so it sees this stop.
+            if !lease_stop_claimed.swap(true, Ordering::AcqRel)
+                && client
+                    .stop_screen_session(Some(grant.session_id.clone()))
+                    .is_err()
             {
                 _startup.mark_cleanup_failed();
             }
@@ -1083,7 +1591,8 @@ impl SessionHandle {
         transport: PinnedViewerTransport,
     ) -> Result<(), String> {
         let _startup = self.begin_startup()?;
-        let viewer = self.begin_viewer();
+        let viewer = self.begin_viewer(grant.session_id.clone());
+        let lease_stop_claimed = Arc::clone(&viewer.lease_stop_claimed);
         let handle = crate::receiver::spawn_seat_pinned_viewer(
             &grant,
             transport,
@@ -1093,6 +1602,7 @@ impl SessionHandle {
         let installed = self.install_pinned_viewer(&grant, handle, viewer);
         if installed.is_err()
             && self.has_exited()
+            && !lease_stop_claimed.swap(true, Ordering::AcqRel)
             && let Some(client) = &self.seat_client
         {
             // Exit stops the lease of a viewer it finds installed. This one it refused, so
@@ -1140,26 +1650,51 @@ impl SessionHandle {
     }
 
     // Queue the reset before spawn so an early connected/stats callback survives installation.
-    fn begin_viewer(&self) -> StartingViewer {
+    fn begin_viewer(&self, session_id: String) -> StartingViewer {
         let generation = self.detach_viewer();
-        let sink = self.host.for_viewer(ViewerScope::viewer(
-            Arc::clone(&self.viewer_generation),
-            generation,
-        ));
-        let surface = sink.surface.clone();
         let telemetry = Arc::new(TelemetryHub::in_memory());
         let trace = Arc::clone(&telemetry);
         let drops = Arc::new(AtomicU64::new(0));
+        let sink = self.host.for_viewer(
+            ViewerScope::viewer(Arc::clone(&self.viewer_generation), generation),
+            Arc::clone(&drops),
+        );
+        let surface = sink.surface.clone();
         let stopped = Arc::new(ViewerStopped::default());
+        let lease_stop_claimed = Arc::new(AtomicBool::new(false));
         let app = self.app.clone();
+        let disconnect_ctx = DisconnectContext {
+            pinned_viewer: Arc::downgrade(&self.pinned_viewer),
+            viewer_lifecycle: Arc::clone(&self.viewer_lifecycle),
+            viewer_generation: Arc::clone(&self.viewer_generation),
+            fallback_surface: self.host.surface.clone(),
+            lease_stopper: self.lease_stopper.clone(),
+            lease_stop_claimed: Arc::clone(&lease_stop_claimed),
+            app: self.app.clone(),
+            #[cfg(test)]
+            before_spawn_hook: self.before_disconnect_spawn_hook.clone(),
+            #[cfg(test)]
+            fail_spawn: Arc::clone(&self.fail_disconnect_spawn),
+        };
+        let disconnect_sink = Arc::clone(&sink);
         let host = ScopedViewer {
             sink: sink.clone(),
             post_notice: Box::new(move |notice| {
                 app.update_if(move |st, _| notice.apply(st));
             }),
+            on_disconnect: Some(Box::new(move |addr, reason| {
+                disconnect_ctx.on_peer_disconnected(
+                    generation,
+                    &session_id,
+                    &disconnect_sink,
+                    addr,
+                    reason,
+                );
+            })),
             current: Arc::clone(&self.viewer_generation),
             generation,
             drops: Arc::clone(&drops),
+            last_error_notice: Mutex::default(),
             _stop_signal: StopSignal(Arc::clone(&stopped)),
         };
         let current = self.viewer_generation.clone();
@@ -1177,6 +1712,7 @@ impl SessionHandle {
             sink,
             telemetry,
             stopped,
+            lease_stop_claimed,
         }
     }
 
@@ -1194,11 +1730,14 @@ impl SessionHandle {
         } = viewer;
         let handle = Arc::new(handle);
         let weak = Arc::downgrade(&handle);
+        let wan_hud = Arc::new(WanHudStop::default());
         let active = Arc::new(ActiveViewer {
             handle,
             sink: Arc::clone(&sink),
             session_id: grant.session_id.clone(),
+            generation: host.generation,
             stopped,
+            wan_hud: WanHudGuard(wan_hud),
         });
         let refused = {
             let state = lock_or_recover(&self.viewer_lifecycle);
@@ -1212,9 +1751,12 @@ impl SessionHandle {
         // runs Rune's waker, and binding one delivers the presentation confirmations that
         // were buffered before the handle existed. Both are callbacks.
         if refused {
+            active.stop_wan_hud();
             sink.stop();
             Self::retire_viewer(active);
-            return Err("Viewer stopped during startup".into());
+            return Err(host
+                .last_error_notice()
+                .unwrap_or_else(|| "Viewer stopped during startup".into()));
         }
         // A viewer that was retired since the lock was released has a stopped sink, and a
         // stopped sink refuses the bind.
@@ -1223,6 +1765,15 @@ impl SessionHandle {
                 handle.frame_presented(id, at);
             }
         });
+        if !active.is_wan_hud_stopped() && host.active() {
+            crate::receiver::spawn_viewer_wan_hud_ticker(
+                Arc::downgrade(&active),
+                active.scope(),
+                active.wan_hud_stop(),
+                self._poll_guard.shutdown_flag(),
+                self.app.clone(),
+            );
+        }
         let generation = host.generation;
         let current = self.viewer_generation.clone();
         let interactive = grant.permissions == ScreenPermission::Interactive;
@@ -1259,21 +1810,27 @@ impl SessionHandle {
     }
 
     /// Shut down the active pinned viewer (releasing held keys) and join it off the UI thread.
-    pub(crate) fn retire_pinned_viewer(&self) {
+    ///
+    /// Returns a [`ViewerScope`] pinned to the retired generation so async manual-stop
+    /// completions can verify no successor viewer started while `seat.sock` was in flight.
+    pub(crate) fn retire_pinned_viewer(&self) -> ViewerScope {
         let generation = self.detach_viewer();
+        let scope = ViewerScope::viewer(Arc::clone(&self.viewer_generation), generation);
         let surface = self.host.surface.clone();
-        let current = self.viewer_generation.clone();
+        let update_scope = scope.clone();
         self.app.update(move |st, _tx| {
-            if current.load(Ordering::Acquire) == generation {
+            if update_scope.is_current() {
                 st.surface = surface;
                 st.reset_viewer();
             }
         });
+        scope
     }
 
     fn detach_viewer(&self) -> u64 {
         let (generation, previous) = self.take_viewer();
         if let Some(previous) = previous {
+            previous.stop_wan_hud();
             // Outside `viewer_lifecycle`: stopping the sink runs Rune's waker.
             previous.sink.stop();
             Self::retire_viewer(previous);
@@ -1294,6 +1851,7 @@ impl SessionHandle {
 
     /// Ask a detached viewer to stop and let it end off the calling thread.
     fn retire_viewer(viewer: Arc<ActiveViewer>) {
+        viewer.stop_wan_hud();
         viewer.handle.shutdown();
         // Keep the viewer in a slot so a failed thread spawn leaks the handle instead of
         // dropping it inline (which could leave a decode callback holding the final clone).
@@ -1328,17 +1886,28 @@ impl SessionHandle {
     /// touching the wire. A viewer start that comes afterwards is refused before it reaches
     /// the agent.
     pub(crate) fn teardown(&self) -> Option<ExitTeardown> {
-        let deadline = Instant::now() + EXIT_TEARDOWN_BUDGET;
-        let (taken, startups_in_flight) = {
+        self.teardown_with_budget(EXIT_TEARDOWN_BUDGET)
+    }
+
+    fn teardown_with_budget(&self, budget: Duration) -> Option<ExitTeardown> {
+        let deadline = Instant::now() + budget;
+        let (taken, startups_in_flight, pending_disconnects) = {
             let mut state = lock_or_recover(&self.viewer_lifecycle);
             if std::mem::replace(&mut state.exited, true) {
                 return None;
             }
             // Late callbacks from the viewer's threads are ignored from here on.
             self.viewer_generation.fetch_add(1, Ordering::AcqRel);
-            (self.pinned_viewer.swap(None), state.pending_startups > 0)
+            (
+                self.pinned_viewer.swap(None),
+                state.pending_startups > 0,
+                state.pending_disconnects.clone(),
+            )
         };
         self._poll_guard.stop();
+        if let Some(viewer) = taken.as_ref() {
+            viewer.stop_wan_hud();
+        }
         // The harness input channel is released up front too, before anything can wait.
         if let Some(harness) = self.harness_session.as_deref() {
             harness.release_all_now();
@@ -1352,7 +1921,7 @@ impl SessionHandle {
         let seat_client = self
             .seat_client
             .clone()
-            .map(|client| client.with_timeout(EXIT_TEARDOWN_BUDGET));
+            .map(|client| client.with_timeout(budget));
         let mut outcome = run_exit_teardown(viewer, seat_client, deadline, move || {
             if let Some(sink) = sink {
                 sink.stop();
@@ -1364,6 +1933,10 @@ impl SessionHandle {
         }
         if startups_in_flight {
             outcome.startup = self.wait_for_startups(deadline);
+        }
+        if !pending_disconnects.is_empty() {
+            let disconnect_step = wait_for_disconnects(&pending_disconnects, deadline);
+            outcome.seat_stop = merge_exit_step(outcome.seat_stop, disconnect_step);
         }
         if !outcome.complete() {
             eprintln!("plugged-in-desktop: exit teardown did not finish in time: {outcome:?}");
@@ -2167,6 +2740,8 @@ impl ViewerState {
                 fec_recovered: 0,
                 fec_group_size: 8,
                 needs_keyframe: false,
+                push_frame_errors: 0,
+                consecutive_push_frame_errors: 0,
             },
             cursor: CursorOverlayState {
                 visible: true,
@@ -2682,9 +3257,11 @@ mod tests {
         let viewer = ScopedViewer {
             sink: Arc::new(ViewerTestSink),
             post_notice: Box::new(move |notice| tx.send(notice).expect("queue notice")),
+            on_disconnect: None,
             current: Arc::default(),
             generation: 0,
             drops: Arc::default(),
+            last_error_notice: Mutex::default(),
             _stop_signal: StopSignal(Arc::default()),
         };
         let mut st = ViewerState::default();
@@ -2711,9 +3288,11 @@ mod tests {
         let viewer = ScopedViewer {
             sink: Arc::new(ViewerTestSink),
             post_notice: Box::new(|_| panic!("unexpected notice")),
+            on_disconnect: None,
             current: Arc::default(),
             generation: 0,
             drops: Arc::default(),
+            last_error_notice: Mutex::default(),
             _stop_signal: StopSignal(Arc::default()),
         };
         st.viewer_drops = Some(Arc::clone(&viewer.drops));
@@ -3008,15 +3587,16 @@ mod tests {
     #[test]
     fn viewer_stopped_latch_closes_when_the_viewer_threads_let_go_of_their_host() {
         use std::sync::mpsc;
-        use std::time::Duration;
 
         let stopped = Arc::new(ViewerStopped::default());
         let adapter: Arc<dyn ScreenShareHost> = Arc::new(ScopedViewer {
             sink: Arc::new(ViewerTestSink),
             post_notice: Box::new(|_| {}),
+            on_disconnect: None,
             current: Arc::default(),
             generation: 0,
             drops: Arc::default(),
+            last_error_notice: Mutex::default(),
             _stop_signal: StopSignal(Arc::clone(&stopped)),
         });
         // The stand-in viewer thread holds the adapter until it ends, as the viewer thread
@@ -3113,5 +3693,183 @@ mod tests {
         st.send_input_kind(plugged_in_protocol::InputKind::MouseAbs, 0, 300, 400);
         assert_eq!(st.live_input_events_sent(), 1_243);
         assert_eq!(st.input_seq, 3);
+    }
+
+    #[test]
+    fn scoped_viewer_captures_last_notice_and_stats_reason_for_disconnect() {
+        let seen = Arc::new(Mutex::new(Vec::<(SocketAddr, Option<String>)>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let current = Arc::new(AtomicU64::new(3));
+        let viewer = ScopedViewer {
+            sink: Arc::new(ViewerTestSink),
+            post_notice: Box::new(|_| {}),
+            on_disconnect: Some(Box::new(move |addr, reason| {
+                lock_or_recover(&seen_cb).push((addr, reason));
+            })),
+            current: Arc::clone(&current),
+            generation: 3,
+            drops: Arc::default(),
+            last_error_notice: Mutex::default(),
+            _stop_signal: StopSignal(Arc::default()),
+        };
+        let addr: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+
+        viewer.on_notice("Pinned screen viewer setup failed: connection refused".into());
+        viewer.on_peer_disconnected(addr);
+        assert_eq!(
+            lock_or_recover(&seen).as_slice(),
+            &[(
+                addr,
+                Some("Pinned screen viewer setup failed: connection refused".to_owned()),
+            )]
+        );
+
+        // Stats notices (e.g. decoder errors) are also captured for disconnect surfacing.
+        viewer.on_stats(plugged_in_session::SessionStats {
+            status: plugged_in_session::SessionLinkStatus::Degraded,
+            width: 1920,
+            height: 1080,
+            fps: 0.0,
+            bitrate_mbps: 0.0,
+            decode_ms: 0.0,
+            gpu_ms: 0.0,
+            zero_copy: false,
+            used_nv12_renderer: false,
+            frames_rendered: 12,
+            fec_recovered: 0,
+            needs_keyframe: true,
+            notice: Some("Video decode error: bitstream reset".into()),
+        });
+        viewer.on_peer_disconnected(addr);
+        assert_eq!(
+            lock_or_recover(&seen).last(),
+            Some(&(addr, Some("Video decode error: bitstream reset".to_owned())))
+        );
+
+        // Once the generation advances, stale callbacks never invoke `on_disconnect`.
+        current.store(4, Ordering::Release);
+        viewer.on_notice("stale notice".into());
+        viewer.on_peer_disconnected(addr);
+        assert_eq!(lock_or_recover(&seen).len(), 2);
+    }
+
+    #[test]
+    fn scoped_viewer_ignores_informational_notices_and_clears_transient_errors_on_healthy_stats() {
+        let seen = Arc::new(Mutex::new(Vec::<(SocketAddr, Option<String>)>::new()));
+        let seen_cb = Arc::clone(&seen);
+        let posted = Arc::new(Mutex::new(Vec::<String>::new()));
+        let posted_cb = Arc::clone(&posted);
+        let current = Arc::new(AtomicU64::new(5));
+        let viewer = ScopedViewer {
+            sink: Arc::new(ViewerTestSink),
+            post_notice: Box::new(move |notice| {
+                lock_or_recover(&posted_cb).push(notice.message);
+            }),
+            on_disconnect: Some(Box::new(move |addr, reason| {
+                lock_or_recover(&seen_cb).push((addr, reason));
+            })),
+            current: Arc::clone(&current),
+            generation: 5,
+            drops: Arc::default(),
+            last_error_notice: Mutex::default(),
+            _stop_signal: StopSignal(Arc::default()),
+        };
+        let addr: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+        let healthy_stats = plugged_in_session::SessionStats {
+            status: plugged_in_session::SessionLinkStatus::Live,
+            width: 1920,
+            height: 1080,
+            fps: 120.0,
+            bitrate_mbps: 18.0,
+            decode_ms: 1.5,
+            gpu_ms: 0.4,
+            zero_copy: true,
+            used_nv12_renderer: true,
+            frames_rendered: 240,
+            fec_recovered: 0,
+            needs_keyframe: false,
+            notice: None,
+        };
+
+        // (a) Informational network rebind notice is shown in UI, but NEVER becomes a disconnect
+        // reason after healthy stats.
+        viewer.on_notice("Network path rebound cleanly (#1)".into());
+        assert_eq!(
+            lock_or_recover(&posted).as_slice(),
+            &["Network path rebound cleanly (#1)".to_owned()]
+        );
+        viewer.on_stats(healthy_stats.clone());
+        viewer.on_peer_disconnected(addr);
+        assert_eq!(lock_or_recover(&seen).as_slice(), &[(addr, None)]);
+
+        // Transient decode error is cleared once healthy stats (`notice: None`) resume.
+        let mut degraded = healthy_stats.clone();
+        degraded.status = plugged_in_session::SessionLinkStatus::Degraded;
+        degraded.needs_keyframe = true;
+        degraded.notice = Some("Video decode error: bitstream reset".into());
+        viewer.on_stats(degraded);
+        viewer.on_stats(healthy_stats);
+        viewer.on_peer_disconnected(addr);
+        assert_eq!(lock_or_recover(&seen).last(), Some(&(addr, None)));
+
+        // (c) Genuine setup/session error without recovery is preserved on disconnect.
+        viewer.on_notice("Pinned screen viewer setup failed: connection refused".into());
+        viewer.on_peer_disconnected(addr);
+        assert_eq!(
+            lock_or_recover(&seen).last(),
+            Some(&(
+                addr,
+                Some("Pinned screen viewer setup failed: connection refused".to_owned()),
+            ))
+        );
+    }
+
+    #[test]
+    fn viewer_push_frame_error_emits_no_misclassified_flight_recorder_event() {
+        use plugged_in_media::{
+            ColorMatrix, FrameBacking, PixelFormat, VideoFrame, generate_test_card_with_format,
+        };
+
+        let app = rune::App::new(rune::AppSpec::new(
+            "viewer-push-err-telemetry-test",
+            (640.0, 480.0),
+            ViewerState::default,
+            crate::ui::view,
+        ));
+        let handle = app.handle();
+        let host = RuneScreenShareHost::new(
+            NativeSurface::new(),
+            Arc::new(Mutex::new(RuneVideoBridge::without_wgpu())),
+            handle.clone(),
+            ViewerScope::shared(),
+        );
+        let session =
+            SessionHandle::new(host, None, None, handle, Arc::new(AtomicBool::new(false)));
+        let starting = session.begin_viewer("scr-no-vsync-misclass".into());
+
+        let (nv12_bad, _) = generate_test_card_with_format(320, 240, 1, PixelFormat::Nv12);
+        let invalid_frame = VideoFrame {
+            frame_id: 1,
+            width: 0,
+            height: 0,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(nv12_bad),
+        };
+        assert!(
+            !starting
+                .host
+                .on_video_frame(&invalid_frame, false)
+                .presented
+        );
+        assert_eq!(starting.host.drops.load(Ordering::Relaxed), 1);
+        assert_eq!(starting.sink.push_error_snapshot().total, 1);
+        assert!(
+            starting.telemetry.flight_recorder().snapshot().is_empty(),
+            "desktop push_frame errors must not emit misclassified ViewerVsyncMissed events"
+        );
     }
 }
