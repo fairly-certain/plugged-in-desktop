@@ -35,7 +35,7 @@ use plugged_in_seat_client::{PrepareScreenViewerParams, SeatClient, UnixSeatClie
 use plugged_in_session::{
     CursorUpdate, FramePresentation, HostSourceMode, PinnedViewerConfig, PinnedViewerHandle,
     PinnedViewerTransport, ScreenShareHandle, ScreenShareHost, SessionConfig, SessionLinkStatus,
-    SessionStats, SessionTransportKind, TelemetryHub, spawn_pinned_viewer,
+    SessionStats, SessionTransportKind, TelemetryHub,
 };
 use rune::{AppHandle, NativeSurface};
 
@@ -623,15 +623,18 @@ pub(crate) fn spawn_seat_pinned_viewer(
     #[cfg(target_os = "macos")]
     {
         let track = plugged_in_session::audio::desktop_track(&cfg.session_binding_token);
-        if let Ok(audio) = plugged_in_session::mac_audio::playback(track) {
-            return Ok(plugged_in_session::spawn_pinned_viewer_with_audio(
-                cfg,
-                host,
-                audio.wait_for_user(),
-            ));
-        }
+        Ok(match plugged_in_session::mac_audio::playback(track) {
+            Ok(audio) => {
+                plugged_in_session::spawn_pinned_viewer_with_audio(cfg, host, audio.wait_for_user())
+            }
+            Err(error) => {
+                eprintln!("Screen audio playback unavailable: {error}");
+                plugged_in_session::spawn_pinned_viewer_audio_unavailable(cfg, host)
+            }
+        })
     }
-    Ok(spawn_pinned_viewer(cfg, host))
+    #[cfg(not(target_os = "macos"))]
+    Ok(plugged_in_session::spawn_pinned_viewer(cfg, host))
 }
 
 /// Commit a prepared viewer with the host's `ScreenShareAnswer`, then attach the granted
@@ -748,6 +751,8 @@ fn spawn_wan_hud_ticker(
     let _ = std::thread::Builder::new()
         .name("plugged-in-wan-hud".into())
         .spawn(move || {
+            #[cfg(target_os = "macos")]
+            let mut last_sound = None;
             while !shutdown.load(Ordering::Relaxed) {
                 std::thread::sleep(WAN_HUD_TICK);
                 let link = pinned_viewer
@@ -758,7 +763,18 @@ fn spawn_wan_hud_ticker(
                     continue;
                 }
                 let now_us = plugged_in_media::now_monotonic_us();
-                handle.update_if(move |st, _tx| st.on_wan_tick(link, now_us));
+                // An audio timeout must redraw even when the picture and route are static.
+                #[cfg(target_os = "macos")]
+                let sound_changed = {
+                    let sound = pinned_viewer
+                        .load()
+                        .as_ref()
+                        .and_then(|v| v.handle.sound_state());
+                    std::mem::replace(&mut last_sound, sound) != sound
+                };
+                #[cfg(not(target_os = "macos"))]
+                let sound_changed = false;
+                handle.update_if(move |st, _tx| st.on_wan_tick(link, now_us) || sound_changed);
             }
         });
 }

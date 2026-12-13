@@ -122,31 +122,60 @@ fn timing(ms: f64) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn sound_button(state: &ViewerState, p: Paint) -> Option<El> {
-    use plugged_in_session::audio::SoundState;
-    let handle = state
+fn sound_handle(
+    state: &ViewerState,
+) -> Option<std::sync::Arc<plugged_in_session::PinnedViewerHandle>> {
+    state
         .session
         .as_ref()?
         .active_pinned_viewer()
-        .as_ref()?
-        .handle
-        .clone();
+        .as_ref()
+        .map(|viewer| viewer.handle.clone())
+}
+
+#[cfg(target_os = "macos")]
+fn sound_controls(state: &ViewerState, p: Paint) -> Option<(Option<El>, Option<El>)> {
+    let handle = sound_handle(state)?;
     let sound = handle.sound_state()?;
-    let (label, mute) = match sound {
-        SoundState::Off => ("Play sound", false),
-        SoundState::Waiting => ("Waiting for sound", true),
-        SoundState::Receiving => ("Mute", true),
-        SoundState::Muted => ("Unmute", false),
-        SoundState::Stopped => ("Sound stopped", true),
-    };
-    Some(
-        Button::new(label)
+    let controls = sound.controls();
+    let button = controls.action.map(|action| {
+        // Old UI callbacks must neither retain a disconnected viewer nor target its replacement.
+        let original = std::sync::Arc::downgrade(&handle);
+        Button::new(action.label)
             .variant(ButtonVariant::Neutral)
-            .disabled(sound == SoundState::Stopped)
-            .on_press(move |_: &mut ViewerState| handle.set_audio_muted(mute))
+            .on_press(move |state: &mut ViewerState| {
+                if let Some(current) = sound_handle(state)
+                    && original.ptr_eq(&std::sync::Arc::downgrade(&current))
+                    && current
+                        .sound_state()
+                        .and_then(|s| s.controls().action)
+                        .is_some_and(|now| now.muted == action.muted)
+                {
+                    if matches!(
+                        sound,
+                        plugged_in_session::audio::SoundState::Waiting
+                            | plugged_in_session::audio::SoundState::AwaitingHost
+                    ) {
+                        current.cancel_sound_request();
+                    } else {
+                        current.set_audio_muted(action.muted);
+                    }
+                }
+            })
             .build(p.k)
-            .key("screen-computer-sound"),
-    )
+            .key("screen-computer-sound")
+    });
+    let hint = controls.hint.map(|line| {
+        text(line)
+            .key("screen-sound-status")
+            .role("status")
+            .live_region(rune::LiveRegion::Polite)
+            .font(p.body())
+            .color(p.text())
+            .wrap()
+            .w_full()
+    });
+    Some((button, hint))
 }
 
 fn top_bar(state: &ViewerState, p: Paint) -> El {
@@ -178,7 +207,9 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
         );
     }
 
-    row()
+    #[cfg(target_os = "macos")]
+    let (sound_button, sound_hint) = sound_controls(state, p).unwrap_or_default();
+    let bar = row()
         .key("shell-top-bar")
         .w_full()
         .items_center()
@@ -194,7 +225,7 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
         .children({
             #[cfg(target_os = "macos")]
             {
-                sound_button(state, p)
+                sound_button
             }
             #[cfg(target_os = "linux")]
             {
@@ -225,7 +256,12 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
             p.bg_subtle(),
             p,
         ))
-        .child(badge(focus_label, focus_colors.fg, focus_colors.bg, p))
+        .child(badge(focus_label, focus_colors.fg, focus_colors.bg, p));
+    #[cfg(target_os = "macos")]
+    if let Some(hint) = sound_hint {
+        return col().w_full().gap(METRICS.gap_xs).child(bar).child(hint);
+    }
+    bar
 }
 
 /// Live carrier tier badge (`Direct LAN` / `Tailscale Direct` / `Tailscale Relay` /

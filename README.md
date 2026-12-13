@@ -19,16 +19,20 @@ See [the private Plugged-In index](https://github.com/fairly-certain/fairly-cert
 
 ## Try computer sound from Linux to Mac
 
-On Linux, end any existing session. Choose **Share sound** and check
-the output name before choosing **Allow once**. Every app and notification
+Connect to the Linux physical display from the Mac, for example through
+Somewhere's **Devices** page. In the Linux app choose **Share sound**,
+check the output name and choose **Allow once**. Every app and notification
 on that output can be heard. The microphone stays off.
 
-Within 90 seconds, connect to the Linux physical display and choose
-**Play sound** in the Mac viewer. You can start the connection from
-Somewhere's **Devices** page. Standalone playback needs a live viewer
-attached to the agent. **Mute** affects local playback. **Stop sound**
-in the Linux permission window revokes sharing and leaves video running.
-Reconnect with fresh permission to try again.
+Choose **Play sound** in the Mac viewer within 90 seconds. With updated
+viewers you can also ask first, then approve on Linux. **Cancel sound**
+withdraws a pending request. **Retry sound** sends a fresh request after
+a timeout. **Mute** affects local playback only.
+
+**Stop sound** in the Linux permission window revokes sharing and leaves
+video running. Reconnect for a fresh grant after Stop. Disconnecting or
+replacing the share invalidates an open prompt. When the Linux seat is
+idle you can still grant sound for the next approved share.
 
 This preview needs a direct Quinn connection, the updated Linux agent,
 PipeWire, `pw-record`, `pactl`, `stdbuf`, Zenity and Opus. The Mac
