@@ -40,7 +40,7 @@ use plugged_in_session::{
 use rune::{AppHandle, NativeSurface};
 
 use crate::link_hud::LinkRoute;
-use crate::state::{ConnectionStatus, SessionCommand, SessionHandle, ViewerState};
+use crate::state::{ConnectionStatus, SessionCommand, SessionHandle, ShellTab, ViewerState};
 
 const SEAT_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(750);
 const SEAT_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(2000);
@@ -93,7 +93,10 @@ impl RuneScreenShareHost {
             {
                 let lag = u64::try_from(done.elapsed().as_micros()).unwrap_or(0);
                 let at = plugged_in_media::now_monotonic_us().saturating_sub(lag);
-                host.frames().complete(id, timing.submitted_at, at);
+                let confirm = host.frames().complete(id, timing.submitted_at, at);
+                if let Some(confirm) = confirm {
+                    confirm.deliver();
+                }
             }
         }));
         host
@@ -116,7 +119,10 @@ impl RuneScreenShareHost {
     }
 
     pub(crate) fn bind(&self, notify: impl Fn(u32, u64) + Send + Sync + 'static) {
-        self.frames().bind(notify);
+        let pending = self.frames().bind(notify);
+        if let Some(pending) = pending {
+            pending.deliver();
+        }
     }
 
     pub(crate) fn stop(&self) {
@@ -134,26 +140,59 @@ impl RuneScreenShareHost {
     }
 }
 
+fn timing_bucket(ms: f64) -> Option<i64> {
+    if !ms.is_finite() || ms <= 0.0 {
+        None
+    } else if ms < 0.1 {
+        Some(0)
+    } else {
+        Some((ms * 10.0).round() as i64)
+    }
+}
+
+fn quantise(value: f64, scale: f64) -> Option<i64> {
+    value.is_finite().then(|| (value * scale).round() as i64)
+}
+
 /// Apply one coalesced 250 ms `on_stats` snapshot (including any pending control RTT and atomic
-/// live input event counter) onto `ViewerState`.
+/// live input event counter) onto `ViewerState`. Returns `true` only when a currently displayed
+/// field changed so Rune skips redundant full UI rebuilds (e.g. HUD-off viewing or idle skip).
 pub(crate) fn apply_stats_update(
     st: &mut ViewerState,
     stats: SessionStats,
     pending_rtt_ms: Option<f64>,
-) {
+) -> bool {
+    let prev_status = st.status;
+    let prev_rtt = timing_bucket(st.telemetry.rtt_ms);
+    let prev_decode = timing_bucket(st.telemetry.decode_ms);
+    let prev_gpu = timing_bucket(st.telemetry.gpu_ms);
+    let prev_fps = quantise(st.telemetry.fps, 1.0);
+    let prev_bitrate = quantise(st.telemetry.bitrate_mbps, 100.0);
+    let prev_has_stats = st.telemetry.has_stats;
+    let prev_width = st.telemetry.width;
+    let prev_height = st.telemetry.height;
+    let prev_zero_copy = st.telemetry.zero_copy;
+    let prev_frames_nonzero = st.telemetry.frames_rendered > 0;
+    let prev_fec = st.telemetry.fec_recovered;
+    let prev_needs_kf = st.telemetry.needs_keyframe;
+
     st.status = match stats.status {
         SessionLinkStatus::Waiting => ConnectionStatus::Waiting,
         SessionLinkStatus::Live => ConnectionStatus::Live,
         SessionLinkStatus::IdleSkipping => ConnectionStatus::IdleSkipping,
         SessionLinkStatus::Degraded => ConnectionStatus::Degraded,
     };
-    if let Some(note) = stats.notice {
+    let notice_changed = if let Some(note) = stats.notice {
+        let changed = st.notice.as_deref() != Some(note.as_str());
         st.notice = Some(note);
-    }
+        changed
+    } else {
+        false
+    };
     if let Some(rtt_ms) = pending_rtt_ms {
         st.telemetry.rtt_ms = rtt_ms;
     }
-    st.sync_input_events_sent();
+    let input_changed = st.sync_input_events_sent();
     st.telemetry.width = stats.width;
     st.telemetry.height = stats.height;
     st.sync_cursor_offset();
@@ -167,6 +206,45 @@ pub(crate) fn apply_stats_update(
     st.telemetry.frames_rendered = stats.frames_rendered;
     st.telemetry.fec_recovered = stats.fec_recovered;
     st.telemetry.needs_keyframe = stats.needs_keyframe;
+
+    let top_bar_changed = notice_changed || prev_rtt != timing_bucket(st.telemetry.rtt_ms);
+    if top_bar_changed {
+        return true;
+    }
+    match st.tab {
+        ShellTab::Viewer => {
+            if (prev_status == ConnectionStatus::Waiting)
+                != (st.status == ConnectionStatus::Waiting)
+            {
+                return true;
+            }
+            if st.status == ConnectionStatus::Waiting {
+                return false;
+            }
+            let hud_changed = st.show_hud
+                && (prev_status != st.status
+                    || prev_frames_nonzero != (st.telemetry.frames_rendered > 0)
+                    || prev_zero_copy != st.telemetry.zero_copy
+                    || prev_has_stats != st.telemetry.has_stats
+                    || prev_width != st.telemetry.width
+                    || prev_height != st.telemetry.height
+                    || prev_fps != quantise(st.telemetry.fps, 1.0)
+                    || prev_bitrate != quantise(st.telemetry.bitrate_mbps, 100.0)
+                    || prev_decode != timing_bucket(st.telemetry.decode_ms)
+                    || prev_gpu != timing_bucket(st.telemetry.gpu_ms)
+                    || prev_fec != st.telemetry.fec_recovered
+                    || input_changed);
+            let waterfall_changed = st.waterfall.visible
+                && (prev_has_stats != st.telemetry.has_stats
+                    || prev_fec != st.telemetry.fec_recovered
+                    || prev_needs_kf != st.telemetry.needs_keyframe
+                    || prev_decode != timing_bucket(st.telemetry.decode_ms)
+                    || prev_gpu != timing_bucket(st.telemetry.gpu_ms));
+            hud_changed || waterfall_changed
+        }
+        ShellTab::Peers => input_changed,
+        ShellTab::Topology | ShellTab::Onboarding => false,
+    }
 }
 
 impl ScreenShareHost for RuneScreenShareHost {
@@ -178,7 +256,11 @@ impl ScreenShareHost for RuneScreenShareHost {
         self.frames()
             .begin(frame.frame_id, is_warmup, Instant::now());
         let result = bridge.push_frame(&self.surface, frame);
-        self.frames().finish(result.is_ok());
+        let confirm = self.frames().finish(result.is_ok());
+        drop(bridge);
+        if let Some(confirm) = confirm {
+            confirm.deliver();
+        }
         match result {
             Ok(res) => FramePresentation {
                 presented: true,
@@ -231,9 +313,8 @@ impl ScreenShareHost for RuneScreenShareHost {
 
     fn on_stats(&self, stats: SessionStats) {
         let pending_rtt_ms = self.take_pending_rtt_ms();
-        self.handle.update(move |st, _tx| {
-            apply_stats_update(st, stats, pending_rtt_ms);
-        });
+        self.handle
+            .update_if(move |st, _tx| apply_stats_update(st, stats, pending_rtt_ms));
     }
 
     fn on_cursor(&self, cursor: CursorUpdate) {
@@ -1338,6 +1419,60 @@ mod tests {
         host.on_rtt_ms(88.0);
         host.on_peer_disconnected(SocketAddr::from(([127, 0, 0, 1], 24940)));
         assert_eq!(host.take_pending_rtt_ms(), None);
+    }
+
+    #[test]
+    fn apply_stats_update_skips_redundant_rebuilds_when_hud_hidden_or_metrics_unchanged() {
+        let mut st = ViewerState::scene_viewer_live();
+        st.show_hud = false;
+        st.waterfall.visible = false;
+        st.telemetry.rtt_ms = 4.1;
+
+        let base = SessionStats {
+            status: SessionLinkStatus::Live,
+            width: 1920,
+            height: 1080,
+            fps: 120.0,
+            bitrate_mbps: 24.5,
+            decode_ms: 1.8,
+            gpu_ms: 0.4,
+            zero_copy: true,
+            used_nv12_renderer: false,
+            frames_rendered: 5_000,
+            fec_recovered: 0,
+            needs_keyframe: false,
+            notice: None,
+        };
+        // With HUD and waterfall hidden, changing hidden video stats without a visible RTT/status/notice
+        // delta updates state without triggering a full Rune UI rebuild.
+        assert!(
+            !apply_stats_update(&mut st, base.clone(), Some(4.12)),
+            "HUD-off stats tick with unchanged rounded RTT (4.1 ms) must skip UI rebuild"
+        );
+        assert_eq!(st.telemetry.frames_rendered, 5_000);
+        assert!(
+            apply_stats_update(&mut st, base.clone(), Some(4.3)),
+            "visible top-bar RTT change (4.1 -> 4.3 ms) must rebuild"
+        );
+
+        // With HUD visible, identical ticks skip rebuild while visible metric deltas rebuild.
+        st.show_hud = true;
+        assert!(
+            !apply_stats_update(&mut st, base.clone(), None),
+            "unchanged HUD-on stats tick must skip UI rebuild"
+        );
+        let mut next = base.clone();
+        next.fps = 118.0;
+        assert!(
+            apply_stats_update(&mut st, next, None),
+            "visible HUD fps change must trigger UI rebuild"
+        );
+
+        // On Peers tab, new forwarded input events trigger a rebuild while unchanged ticks skip.
+        st.tab = ShellTab::Peers;
+        assert!(!apply_stats_update(&mut st, base.clone(), None));
+        st.send_input_kind(plugged_in_protocol::InputKind::MouseAbs, 0, 100, 200);
+        assert!(apply_stats_update(&mut st, base, None));
     }
 
     mod live {

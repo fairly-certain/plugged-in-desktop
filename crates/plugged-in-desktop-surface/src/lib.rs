@@ -316,6 +316,10 @@ pub struct RuneVideoBridge {
     /// Tracks explicit DRM modifiers rejected asynchronously by Rune's Vulkan importer.
     #[cfg(target_os = "linux")]
     rejected_dmabuf_modifiers: Arc<DmabufRejectTracker>,
+    /// Cached Vulkan DMA-BUF import format list once Rune registers its import target,
+    /// avoiding 240/s global-mutex clones on the 120 Hz Linux frame hot path.
+    #[cfg(target_os = "linux")]
+    cached_dmabuf_formats: Option<Vec<(u32, u64)>>,
 }
 
 impl std::fmt::Debug for RuneVideoBridge {
@@ -340,6 +344,8 @@ impl RuneVideoBridge {
             wgpu_fallback_init_failed: false,
             #[cfg(target_os = "linux")]
             rejected_dmabuf_modifiers: Arc::new(DmabufRejectTracker::default()),
+            #[cfg(target_os = "linux")]
+            cached_dmabuf_formats: None,
         })
     }
 
@@ -353,6 +359,8 @@ impl RuneVideoBridge {
             wgpu_fallback_init_failed: false,
             #[cfg(target_os = "linux")]
             rejected_dmabuf_modifiers: Arc::new(DmabufRejectTracker::default()),
+            #[cfg(target_os = "linux")]
+            cached_dmabuf_formats: None,
         }
     }
 
@@ -365,7 +373,7 @@ impl RuneVideoBridge {
 
     #[cfg(target_os = "linux")]
     fn try_push_linux_dmabuf(
-        &self,
+        &mut self,
         surface: &NativeSurface,
         frame: &VideoFrame,
         dma: &plugged_in_media::linux::LinuxDmabufFrame,
@@ -391,13 +399,16 @@ impl RuneVideoBridge {
                 validated.modifier
             ));
         }
-        let has_target = rune_media::native_surface::linux::import_target().is_some();
-        let formats = if has_target {
-            rune_media::native_surface::linux::import_formats()
-        } else {
-            Vec::new()
+        if self.cached_dmabuf_formats.is_none()
+            && rune_media::native_surface::linux::import_target().is_some()
+        {
+            self.cached_dmabuf_formats = Some(rune_media::native_surface::linux::import_formats());
+        }
+        let allowed = match self.cached_dmabuf_formats.as_deref() {
+            Some(formats) => is_dmabuf_modifier_allowed(validated.modifier, true, formats),
+            None => is_dmabuf_modifier_allowed(validated.modifier, false, &[]),
         };
-        if !is_dmabuf_modifier_allowed(validated.modifier, has_target, &formats) {
+        if !allowed {
             return Err(format!(
                 "Rune Vulkan device does not advertise NV12 DMA-BUF modifier {:#x}",
                 validated.modifier
@@ -417,7 +428,10 @@ impl RuneVideoBridge {
             dma.clone(),
             Arc::clone(&self.rejected_dmabuf_modifiers),
         )?;
-        surface.push_dmabuf(dmabuf, u64::from(frame.frame_id))?;
+        if let Err(err) = surface.push_dmabuf(dmabuf, u64::from(frame.frame_id)) {
+            self.cached_dmabuf_formats = None;
+            return Err(err);
+        }
         Ok(SurfacePushResult {
             used_zero_copy: true,
             used_nv12_renderer: false,
