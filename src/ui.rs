@@ -121,6 +121,34 @@ fn timing(ms: f64) -> String {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn sound_button(state: &ViewerState, p: Paint) -> Option<El> {
+    use plugged_in_session::audio::SoundState;
+    let handle = state
+        .session
+        .as_ref()?
+        .active_pinned_viewer()
+        .as_ref()?
+        .handle
+        .clone();
+    let sound = handle.sound_state()?;
+    let (label, mute) = match sound {
+        SoundState::Off => ("Play sound", false),
+        SoundState::Waiting => ("Waiting for sound", true),
+        SoundState::Receiving => ("Mute", true),
+        SoundState::Muted => ("Unmute", false),
+        SoundState::Stopped => ("Sound stopped", true),
+    };
+    Some(
+        Button::new(label)
+            .variant(ButtonVariant::Neutral)
+            .disabled(sound == SoundState::Stopped)
+            .on_press(move |_: &mut ViewerState| handle.set_audio_muted(mute))
+            .build(p.k)
+            .key("screen-computer-sound"),
+    )
+}
+
 fn top_bar(state: &ViewerState, p: Paint) -> El {
     let t = &state.telemetry;
     let focus_remote = state.focus_is_remote();
@@ -163,6 +191,32 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
         .child(text("Plugged-In").font(p.title()).color(p.text()))
         .child(tabs)
         .child(el().grow(1.0))
+        .children({
+            #[cfg(target_os = "macos")]
+            {
+                sound_button(state, p)
+            }
+            #[cfg(target_os = "linux")]
+            {
+                state.seat_agent_connected.then(|| {
+                    Button::new("Share sound")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|_: &mut ViewerState| {
+                            std::thread::spawn(|| {
+                                if let Err(error) = crate::share_sound::run() {
+                                    eprintln!("{error}");
+                                }
+                            });
+                        })
+                        .build(p.k)
+                        .key("host-share-sound")
+                })
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                None::<El>
+            }
+        })
         .child(carrier_badge(&t.route, p))
         .children(relayed_pill(&t.route, p))
         .child(badge(

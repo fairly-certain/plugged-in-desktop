@@ -620,6 +620,17 @@ pub(crate) fn spawn_seat_pinned_viewer(
     )?
     .with_power(PowerCoordinator::with_backend(native_power_backend()));
     cfg.telemetry = telemetry;
+    #[cfg(target_os = "macos")]
+    {
+        let track = plugged_in_session::audio::desktop_track(&cfg.session_binding_token);
+        if let Ok(audio) = plugged_in_session::mac_audio::playback(track) {
+            return Ok(plugged_in_session::spawn_pinned_viewer_with_audio(
+                cfg,
+                host,
+                audio.wait_for_user(),
+            ));
+        }
+    }
     Ok(spawn_pinned_viewer(cfg, host))
 }
 

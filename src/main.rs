@@ -26,6 +26,8 @@ mod host_timings;
 mod keymap;
 mod link_hud;
 mod receiver;
+#[cfg(target_os = "linux")]
+mod share_sound;
 mod state;
 mod theme;
 mod ui;
@@ -401,6 +403,22 @@ fn spawn_bench_harness(
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args().skip(1).eq(["--check-sound-seat"]) {
+        if let Err(error) = share_sound::require_idle_seat() {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args().skip(1).eq(["--share-sound"]) {
+        if let Err(reason) = share_sound::run() {
+            eprintln!("{reason}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().skip(1).eq(["--host-frame-timings"]) {
         if let Err(reason) = host_timings::export() {
             eprintln!("{reason}");
