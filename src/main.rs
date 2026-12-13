@@ -38,7 +38,7 @@ use std::time::{Duration, Instant};
 
 use plugged_in_protocol::{InputEvent, InputKind, ScrollPhase};
 use plugged_in_session::SessionConfig;
-use rune::{App, AppHandle, AppSpec, NativeSurface};
+use rune::{App, AppHandle, AppSpec, KeyboardDispatch, NativeSurface, PointerDispatch};
 
 use crate::state::{HostSourceMode, SessionCommand, SessionHandle, ViewerState};
 use crate::theme::METRICS;
@@ -437,7 +437,13 @@ fn main() {
     }
 
     let cli = parse_cli();
-    let app = App::new(spec);
+    // Immediate input dispatch drains keystrokes and pointer clicks on receipt without waiting for
+    // the next display-link vblank (~8.3 ms P50 / ~15.8 ms P95 saved on every interactive event),
+    // while keeping visual presentation display-link paced (no per-frame `wake_urgent` or
+    // `frame_latency(1)`, which would bypass `PresentDrain` or starve 60/120 Hz Metal drawables).
+    let app = App::new(spec)
+        .keyboard_dispatch(KeyboardDispatch::Immediate)
+        .pointer_dispatch(PointerDispatch::Immediate);
     let handle = app.handle();
     let surface = NativeSurface::new();
     let listen_label = cli.session.as_ref().map(|c| c.listen_addr.to_string());

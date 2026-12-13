@@ -3790,6 +3790,7 @@ dependencies = [
 name = "plugged-in-desktop"
 version = "0.2.0"
 dependencies = [
+ "arc-swap",
  "plugged-in-desktop-surface",
  "plugged-in-media",
  "plugged-in-platform",

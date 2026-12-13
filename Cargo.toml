@@ -40,6 +40,7 @@ default = []
 macos-fast-udp = ["plugged-in-session/macos-fast-udp"]
 
 [dependencies]
+arc-swap = "1"
 serde_json = "1"
 plugged-in-desktop-surface = { path = "crates/plugged-in-desktop-surface" }
 plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "670bf65d96f1942e870ed423d31ee5ae2c4e37d6" }

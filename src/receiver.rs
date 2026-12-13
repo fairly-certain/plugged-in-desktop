@@ -15,9 +15,11 @@ mod presentation;
 
 use presentation::Presentations;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwapOption;
 
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_media::VideoFrame;
@@ -45,6 +47,9 @@ const SEAT_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(2000);
 const SEAT_IO_TIMEOUT: Duration = Duration::from_secs(4);
 /// 10 Hz WAN HUD tick: live `CarrierTier` / `NetworkPath` poll plus one waterfall bin.
 const WAN_HUD_TICK: Duration = Duration::from_millis(100);
+/// Sentinel `AtomicU64` bit pattern (quiet NaN, never equal to any finite `f64::to_bits()`) for
+/// `RuneScreenShareHost::pending_rtt_ms_bits` when no coalesced RTT sample is pending.
+const RTT_UNSET_BITS: u64 = u64::MAX;
 
 /// Each viewer owns its surface and observer. Only the GPU bridge is shared.
 pub(crate) struct RuneScreenShareHost {
@@ -57,6 +62,10 @@ pub(crate) struct RuneScreenShareHost {
     /// to at most one pending Rune UI update closure and never queue a relayout backlog.
     pending_cursor: Arc<Mutex<Option<CursorUpdate>>>,
     cursor_update_scheduled: Arc<AtomicBool>,
+    /// Latest finite control RTT (ms) stored lock-free as `f64::to_bits()` (`RTT_UNSET_BITS`
+    /// when unset) and drained into the 250 ms `on_stats` UI update instead of scheduling ~8 Hz
+    /// unsynchronized `app.update(...)` view rebuilds.
+    pending_rtt_ms_bits: AtomicU64,
 }
 
 impl RuneScreenShareHost {
@@ -73,6 +82,7 @@ impl RuneScreenShareHost {
             presentations: Mutex::default(),
             pending_cursor: Arc::default(),
             cursor_update_scheduled: Arc::default(),
+            pending_rtt_ms_bits: AtomicU64::new(RTT_UNSET_BITS),
         });
         // The bridge helper deduplicates by ID before checking the draw time.
         let weak = Arc::downgrade(&host);
@@ -110,9 +120,53 @@ impl RuneScreenShareHost {
     }
 
     pub(crate) fn stop(&self) {
+        self.pending_rtt_ms_bits
+            .store(RTT_UNSET_BITS, Ordering::Release);
         self.frames().stop();
         self.surface.clear();
     }
+
+    pub(crate) fn take_pending_rtt_ms(&self) -> Option<f64> {
+        let bits = self
+            .pending_rtt_ms_bits
+            .swap(RTT_UNSET_BITS, Ordering::AcqRel);
+        (bits != RTT_UNSET_BITS).then(|| f64::from_bits(bits))
+    }
+}
+
+/// Apply one coalesced 250 ms `on_stats` snapshot (including any pending control RTT and atomic
+/// live input event counter) onto `ViewerState`.
+pub(crate) fn apply_stats_update(
+    st: &mut ViewerState,
+    stats: SessionStats,
+    pending_rtt_ms: Option<f64>,
+) {
+    st.status = match stats.status {
+        SessionLinkStatus::Waiting => ConnectionStatus::Waiting,
+        SessionLinkStatus::Live => ConnectionStatus::Live,
+        SessionLinkStatus::IdleSkipping => ConnectionStatus::IdleSkipping,
+        SessionLinkStatus::Degraded => ConnectionStatus::Degraded,
+    };
+    if let Some(note) = stats.notice {
+        st.notice = Some(note);
+    }
+    if let Some(rtt_ms) = pending_rtt_ms {
+        st.telemetry.rtt_ms = rtt_ms;
+    }
+    st.sync_input_events_sent();
+    st.telemetry.width = stats.width;
+    st.telemetry.height = stats.height;
+    st.sync_cursor_offset();
+    st.telemetry.has_stats = true;
+    st.telemetry.fps = stats.fps;
+    st.telemetry.bitrate_mbps = stats.bitrate_mbps;
+    st.telemetry.decode_ms = stats.decode_ms;
+    st.telemetry.gpu_ms = stats.gpu_ms;
+    st.telemetry.zero_copy = stats.zero_copy;
+    st.telemetry.used_nv12_renderer = stats.used_nv12_renderer;
+    st.telemetry.frames_rendered = stats.frames_rendered;
+    st.telemetry.fec_recovered = stats.fec_recovered;
+    st.telemetry.needs_keyframe = stats.needs_keyframe;
 }
 
 impl ScreenShareHost for RuneScreenShareHost {
@@ -161,6 +215,8 @@ impl ScreenShareHost for RuneScreenShareHost {
     }
 
     fn on_peer_disconnected(&self, listen_addr: SocketAddr) {
+        self.pending_rtt_ms_bits
+            .store(RTT_UNSET_BITS, Ordering::Release);
         self.frames().disconnect();
         self.surface.clear();
         self.handle.update(move |st, _tx| {
@@ -174,30 +230,9 @@ impl ScreenShareHost for RuneScreenShareHost {
     }
 
     fn on_stats(&self, stats: SessionStats) {
-        let status = match stats.status {
-            SessionLinkStatus::Waiting => ConnectionStatus::Waiting,
-            SessionLinkStatus::Live => ConnectionStatus::Live,
-            SessionLinkStatus::IdleSkipping => ConnectionStatus::IdleSkipping,
-            SessionLinkStatus::Degraded => ConnectionStatus::Degraded,
-        };
+        let pending_rtt_ms = self.take_pending_rtt_ms();
         self.handle.update(move |st, _tx| {
-            st.status = status;
-            if let Some(note) = stats.notice {
-                st.notice = Some(note);
-            }
-            st.telemetry.width = stats.width;
-            st.telemetry.height = stats.height;
-            st.sync_cursor_offset();
-            st.telemetry.has_stats = true;
-            st.telemetry.fps = stats.fps;
-            st.telemetry.bitrate_mbps = stats.bitrate_mbps;
-            st.telemetry.decode_ms = stats.decode_ms;
-            st.telemetry.gpu_ms = stats.gpu_ms;
-            st.telemetry.zero_copy = stats.zero_copy;
-            st.telemetry.used_nv12_renderer = stats.used_nv12_renderer;
-            st.telemetry.frames_rendered = stats.frames_rendered;
-            st.telemetry.fec_recovered = stats.fec_recovered;
-            st.telemetry.needs_keyframe = stats.needs_keyframe;
+            apply_stats_update(st, stats, pending_rtt_ms);
         });
     }
 
@@ -234,9 +269,10 @@ impl ScreenShareHost for RuneScreenShareHost {
     }
 
     fn on_rtt_ms(&self, rtt_ms: f64) {
-        self.handle.update(move |st, _tx| {
-            st.telemetry.rtt_ms = rtt_ms;
-        });
+        if rtt_ms.is_finite() {
+            self.pending_rtt_ms_bits
+                .store(rtt_ms.to_bits(), Ordering::Release);
+        }
     }
 
     fn on_host_state(
@@ -612,7 +648,7 @@ fn spawn_seat_poller(
 /// records one waterfall bin per tick. Sleeps without touching the UI while no viewer or
 /// harness session exists.
 fn spawn_wan_hud_ticker(
-    pinned_viewer: Arc<Mutex<Option<crate::state::ActiveViewer>>>,
+    pinned_viewer: Arc<ArcSwapOption<crate::state::ActiveViewer>>,
     has_harness: bool,
     handle: AppHandle<ViewerState>,
     shutdown: Arc<AtomicBool>,
@@ -623,9 +659,8 @@ fn spawn_wan_hud_ticker(
             while !shutdown.load(Ordering::Relaxed) {
                 std::thread::sleep(WAN_HUD_TICK);
                 let link = pinned_viewer
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .as_ref()
+                    .load()
+                    .as_deref()
                     .map(|v| (v.handle.carrier_tier(), v.handle.network_path()));
                 if link.is_none() && !has_harness {
                     continue;
@@ -664,14 +699,8 @@ pub(crate) fn spawn_session(
     surface: NativeSurface,
     handle: AppHandle<ViewerState>,
 ) -> SessionHandle {
-    #[cfg(target_os = "linux")]
-    let bridge = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .ok()
-        .and_then(|rt| rt.block_on(RuneVideoBridge::new()).ok())
-        .unwrap_or_else(RuneVideoBridge::without_wgpu);
-    #[cfg(not(target_os = "linux"))]
+    // Linux NV12 DMA-BUF frames now present zero-copy directly via Rune's `push_dmabuf`, and
+    // `RuneVideoBridge` initializes `HeadlessVideoRenderer` lazily only if fallback is needed.
     let bridge = RuneVideoBridge::without_wgpu();
 
     let gpu_label = bridge.gpu_adapter_label();
@@ -745,25 +774,25 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
     let handle = &session.app;
     match cmd {
         SessionCommand::ForwardInput(ev) => {
-            if let Some(viewer) = session.active_pinned_viewer() {
+            if let Some(viewer) = session.active_pinned_viewer().as_deref() {
                 // View-only grants never forward input (the host also hard-refuses it).
-                if viewer.allow_input() {
-                    viewer.forward_input(ev);
+                if viewer.handle.allow_input() {
+                    viewer.handle.forward_input(ev);
                 }
             } else if let Some(harness) = session.harness_session.as_deref() {
                 harness.send(plugged_in_session::SessionCommand::ForwardInput(ev));
             }
         }
         SessionCommand::ReleaseAllNow => {
-            if let Some(viewer) = session.active_pinned_viewer() {
-                viewer.release_all_now();
+            if let Some(viewer) = session.active_pinned_viewer().as_deref() {
+                viewer.handle.release_all_now();
             } else if let Some(harness) = session.harness_session.as_deref() {
                 harness.release_all_now();
             }
         }
         SessionCommand::ForceKeyframe => {
-            if let Some(viewer) = session.active_pinned_viewer() {
-                viewer.force_keyframe();
+            if let Some(viewer) = session.active_pinned_viewer().as_deref() {
+                viewer.handle.force_keyframe();
             } else if let Some(harness) = session.harness_session.as_deref() {
                 harness.send(plugged_in_session::SessionCommand::ForceKeyframe);
             }
@@ -791,8 +820,8 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
             }
         }
         SessionCommand::Stress(directive) => {
-            if let Some(viewer) = session.active_pinned_viewer() {
-                if !viewer.send_stress_directive(&directive) {
+            if let Some(viewer) = session.active_pinned_viewer().as_deref() {
+                if !viewer.handle.send_stress_directive(&directive) {
                     post_notice(
                         handle,
                         "Stress directive not sent: the pinned VO control leg is not up yet."
@@ -1248,6 +1277,67 @@ mod tests {
         let err = commit_seat_screen_viewer_grant(&GrantlessSeatClient, "scr-grantless", answer)
             .expect_err("missing grant must fail closed");
         assert!(err.contains("without a ViewerSessionGrant"), "{err}");
+    }
+
+    #[test]
+    fn on_rtt_ms_coalesces_lock_free_into_on_stats_and_syncs_input_count() {
+        let app = rune::App::new(rune::AppSpec::new(
+            "rtt-coalesce-test",
+            (640.0, 480.0),
+            ViewerState::default,
+            crate::ui::view,
+        ));
+        let host = RuneScreenShareHost::new(
+            NativeSurface::new(),
+            Arc::new(Mutex::new(RuneVideoBridge::without_wgpu())),
+            app.handle(),
+        );
+        assert_eq!(host.take_pending_rtt_ms(), None);
+
+        // Multiple high-frequency RTT samples coalesce latest-wins; non-finite values are ignored.
+        host.on_rtt_ms(12.5);
+        host.on_rtt_ms(4.25);
+        host.on_rtt_ms(f64::NAN);
+        host.on_rtt_ms(f64::INFINITY);
+        host.on_rtt_ms(3.75);
+        let drained = host.take_pending_rtt_ms();
+        assert_eq!(drained, Some(3.75));
+        assert_eq!(host.take_pending_rtt_ms(), None);
+
+        // Applying one stats tick updates RTT and flushes the atomic live input counter together.
+        let mut st = ViewerState::scene_viewer_live();
+        st.send_input_kind(plugged_in_protocol::InputKind::MouseAbs, 0, 10, 20);
+        st.send_input_kind(plugged_in_protocol::InputKind::MouseAbs, 0, 15, 25);
+        assert_eq!(st.input_events_sent, 1_240);
+        assert_eq!(st.live_input_events_sent(), 1_242);
+
+        let stats = SessionStats {
+            status: SessionLinkStatus::Live,
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            bitrate_mbps: 14.5,
+            decode_ms: 1.8,
+            gpu_ms: 0.4,
+            zero_copy: true,
+            used_nv12_renderer: false,
+            frames_rendered: 500,
+            fec_recovered: 1,
+            needs_keyframe: false,
+            notice: None,
+        };
+        apply_stats_update(&mut st, stats, drained);
+        assert!((st.telemetry.rtt_ms - 3.75).abs() < 1e-9);
+        assert_eq!(st.input_events_sent, 1_242);
+        assert!(st.telemetry.zero_copy);
+
+        // Disconnecting / stopping clears any stale pending RTT.
+        host.on_rtt_ms(99.0);
+        host.stop();
+        assert_eq!(host.take_pending_rtt_ms(), None);
+        host.on_rtt_ms(88.0);
+        host.on_peer_disconnected(SocketAddr::from(([127, 0, 0, 1], 24940)));
+        assert_eq!(host.take_pending_rtt_ms(), None);
     }
 
     mod live {

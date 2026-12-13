@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use arc_swap::{ArcSwapOption, Guard};
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_protocol::{
     ActiveSeatSession, CursorOwner, CursorShape, DisplayRect, DisplayTopology, Edge, FormFactor,
@@ -623,8 +624,12 @@ pub(crate) struct SessionHandle {
     /// Explicit opt-in CLI harness (`--listen` / `--host` / bench flags); `None` in production
     /// seat mode, which binds no unauthenticated UDP listener.
     pub(crate) harness_session: Option<Arc<ScreenShareHandle>>,
-    /// Active agent-authorized dual-channel (`VO` + `VI`) pinned viewer.
-    pub(crate) pinned_viewer: Arc<Mutex<Option<ActiveViewer>>>,
+    /// Active agent-authorized dual-channel (`VO` + `VI`) pinned viewer, read lock-free on every
+    /// input event and 10 Hz WAN HUD tick without cloning `PinnedViewerHandle`.
+    pub(crate) pinned_viewer: Arc<ArcSwapOption<ActiveViewer>>,
+    /// Serialises rare viewer install/retire transitions against `viewer_generation` (never locked
+    /// on the input or telemetry hot paths).
+    viewer_lifecycle: Arc<Mutex<()>>,
     viewer_generation: Arc<AtomicU64>,
     pub(crate) seat_client: Option<UnixSeatClient>,
     pub(crate) app: AppHandle<ViewerState>,
@@ -657,7 +662,8 @@ impl SessionHandle {
         Self {
             host,
             harness_session,
-            pinned_viewer: Arc::new(Mutex::new(None)),
+            pinned_viewer: Arc::new(ArcSwapOption::empty()),
+            viewer_lifecycle: Arc::new(Mutex::new(())),
             viewer_generation: Arc::default(),
             seat_client,
             app,
@@ -677,12 +683,11 @@ impl SessionHandle {
         self.harness_session.is_some()
     }
 
-    /// Clone of the active pinned viewer handle, if any.
+    /// Lock-free read guard to the active pinned viewer, if any (zero `Mutex` lock, zero handle
+    /// clone on every input event).
     #[must_use]
-    pub(crate) fn active_pinned_viewer(&self) -> Option<PinnedViewerHandle> {
-        lock_or_recover(&self.pinned_viewer)
-            .as_ref()
-            .map(|v| (*v.handle).clone())
+    pub(crate) fn active_pinned_viewer(&self) -> Guard<Option<Arc<ActiveViewer>>> {
+        self.pinned_viewer.load()
     }
 
     /// Bind viewer `VO` + `VI` endpoints and send `PrepareScreenViewer` over `seat.sock`.
@@ -806,10 +811,10 @@ impl SessionHandle {
         handle: PinnedViewerHandle,
         viewer: StartingViewer,
     ) -> Result<(), String> {
-        let mut slot = lock_or_recover(&self.pinned_viewer);
+        let guard = lock_or_recover(&self.viewer_lifecycle);
         let handle = Arc::new(handle);
         if !viewer.host.active() {
-            drop(slot);
+            drop(guard);
             viewer.sink.stop();
             self.retire_handle(handle);
             return Err("Viewer stopped during startup".into());
@@ -820,11 +825,11 @@ impl SessionHandle {
                 handle.frame_presented(id, at);
             }
         });
-        *slot = Some(ActiveViewer {
+        self.pinned_viewer.store(Some(Arc::new(ActiveViewer {
             handle,
             sink: viewer.sink,
-        });
-        drop(slot);
+        })));
+        drop(guard);
         let generation = viewer.host.generation;
         let current = self.viewer_generation.clone();
         let interactive = grant.permissions == ScreenPermission::Interactive;
@@ -882,14 +887,14 @@ impl SessionHandle {
     }
 
     fn take_viewer(&self) -> (u64, Option<Arc<PinnedViewerHandle>>) {
-        let mut slot = lock_or_recover(&self.pinned_viewer);
+        let _guard = lock_or_recover(&self.viewer_lifecycle);
         let generation = self
             .viewer_generation
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        let previous = slot.take().map(|viewer| {
+        let previous = self.pinned_viewer.swap(None).map(|viewer| {
             viewer.sink.stop();
-            viewer.handle
+            Arc::clone(&viewer.handle)
         });
         (generation, previous)
     }
@@ -951,7 +956,10 @@ pub(crate) struct ViewerState {
     /// Toggleable 10 Hz waterfall diagnostics / stress HUD (ADR-006).
     pub(crate) waterfall: WaterfallHud,
     pub(crate) input_forwarding: bool,
+    /// HUD/UI display snapshot of forwarded input events, synced from `input_events_sent_live`
+    /// on the 250 ms `on_stats` tick so pointer/drag/wheel events stay `Tx::live_only()`.
     pub(crate) input_events_sent: u64,
+    pub(crate) input_events_sent_live: AtomicU64,
     pub(crate) input_seq: u64,
     pub(crate) host_source: HostSourceMode,
     pub(crate) host_target: Option<String>,
@@ -1002,6 +1010,7 @@ impl Default for ViewerState {
             waterfall: WaterfallHud::default(),
             input_forwarding: true,
             input_events_sent: 0,
+            input_events_sent_live: AtomicU64::new(0),
             input_seq: 0,
             host_source: HostSourceMode::Display,
             host_target: None,
@@ -1329,8 +1338,27 @@ impl ViewerState {
         self.input_seq
     }
 
+    /// Live count of forwarded input events (updated atomically without dirtying view state).
+    #[must_use]
+    pub(crate) fn live_input_events_sent(&self) -> u64 {
+        self.input_events_sent_live.load(Ordering::Relaxed)
+    }
+
+    /// Synchronize the atomic live input counter into the HUD display snapshot (`on_stats` 250 ms
+    /// tick or explicit HUD/tab toggle). Returns `true` if the displayed count changed.
+    pub(crate) fn sync_input_events_sent(&mut self) -> bool {
+        let live = self.live_input_events_sent();
+        if self.input_events_sent != live {
+            self.input_events_sent = live;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Forward an input event when `input_forwarding` is enabled (only incrementing `input_seq`
-    /// for events actually dispatched).
+    /// for events actually dispatched). Updates the atomic live counter without mutating the
+    /// HUD display snapshot so pointer/drag/wheel handlers remain `Tx::live_only()`.
     pub(crate) fn send_input_kind(
         &mut self,
         kind: plugged_in_protocol::InputKind,
@@ -1344,7 +1372,7 @@ impl ViewerState {
         let seq = self.next_input_seq();
         let ts = plugged_in_media::now_monotonic_us();
         let ev = InputEvent::new(seq, ts, kind, code, val_a, val_b);
-        self.input_events_sent = self.input_events_sent.saturating_add(1);
+        self.input_events_sent_live.fetch_add(1, Ordering::Relaxed);
         if let Some(sess) = &self.session {
             sess.send(SessionCommand::ForwardInput(ev));
         }
@@ -1465,6 +1493,7 @@ impl ViewerState {
             show_hud: true,
             input_forwarding: true,
             input_events_sent: 1_240,
+            input_events_sent_live: AtomicU64::new(1_240),
             appearance: ColorScheme::Dark,
             listen_addr: None,
             ..Self::default()
@@ -2102,5 +2131,32 @@ mod tests {
             st.export_flight_bundle(),
             PathBuf::from("/tmp/viewer.flight.bundle.json")
         );
+    }
+
+    #[test]
+    fn send_input_kind_updates_atomic_counter_and_defers_hud_snapshot_until_sync() {
+        let mut st = ViewerState::scene_viewer_live();
+        assert_eq!(st.input_events_sent, 1_240);
+        assert_eq!(st.live_input_events_sent(), 1_240);
+
+        st.send_input_kind(plugged_in_protocol::InputKind::MouseAbs, 0, 100, 200);
+        st.send_input_kind(plugged_in_protocol::InputKind::MouseButton, 0, 1, 0);
+        st.send_input_kind(plugged_in_protocol::InputKind::ScrollDiscrete, 0, 0, 120);
+
+        // HUD snapshot stays unchanged during per-event input so Tx::live_only() holds.
+        assert_eq!(st.input_events_sent, 1_240);
+        assert_eq!(st.live_input_events_sent(), 1_243);
+        assert_eq!(st.input_seq, 3);
+
+        // Syncing on the 250 ms stats tick updates the HUD display snapshot once.
+        assert!(st.sync_input_events_sent());
+        assert_eq!(st.input_events_sent, 1_243);
+        assert!(!st.sync_input_events_sent());
+
+        // Disabled forwarding does not increment either counter.
+        st.set_input_forwarding(false);
+        st.send_input_kind(plugged_in_protocol::InputKind::MouseAbs, 0, 300, 400);
+        assert_eq!(st.live_input_events_sent(), 1_243);
+        assert_eq!(st.input_seq, 3);
     }
 }

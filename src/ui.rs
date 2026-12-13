@@ -50,6 +50,7 @@ pub(crate) fn handle_shortcut(state: &mut ViewerState, ev: &KeyEvent, tx: &mut T
     }
     if ev.is_command('3') {
         state.tab = ShellTab::Peers;
+        state.sync_input_events_sent();
         return true;
     }
     if ev.is_command('4') {
@@ -58,6 +59,7 @@ pub(crate) fn handle_shortcut(state: &mut ViewerState, ev: &KeyEvent, tx: &mut T
     }
     if ev.is_command('i') {
         state.show_hud = !state.show_hud;
+        state.sync_input_events_sent();
         return true;
     }
     if ev.is_command('d') && ev.mods.shift {
@@ -141,6 +143,7 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
                 })
                 .on_press(move |s: &mut ViewerState| {
                     s.tab = tab;
+                    s.sync_input_events_sent();
                 })
                 .build(p.k)
                 .key(tab.key()),
@@ -586,6 +589,7 @@ fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx:
             if *pressed && local_hud_mod && *key == PhysicalKeyCode::KeyI {
                 if !tx.key_repeat() {
                     state.show_hud = !state.show_hud;
+                    state.sync_input_events_sent();
                 }
                 return true;
             }
@@ -625,6 +629,7 @@ fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx:
                 };
                 let val_a = i32::from(*pressed);
                 state.send_input_kind(kind, u16::from(hid_code), val_a, 0);
+                tx.live_only();
                 return true;
             }
             false
@@ -632,6 +637,7 @@ fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx:
         PhysicalInput::FocusLost => {
             // Safety invariant: always send an ungated redundant ReleaseAll burst on FocusLost!
             state.send_release_all_ungated();
+            tx.live_only();
             true
         }
         PhysicalInput::Modifiers(_) => false,
@@ -714,7 +720,6 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
         .on_physical_input(handle_viewer_physical_input)
         .on_pointer_move_local(|s: &mut ViewerState, pe: PointerEvent, tx: &mut Tx| {
             let glyph_before = s.cursor.glyph();
-            let sent_before = s.input_events_sent;
             if let Some((nx, ny, ax, ay)) = local_to_stream_norm(
                 pe.x,
                 pe.y,
@@ -731,19 +736,22 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
                 }
                 s.send_input_kind(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
             }
-            let hud_unchanged = !s.show_hud || s.input_events_sent == sent_before;
-            if s.cursor.glyph() == glyph_before && hud_unchanged {
+            // `send_input_kind` updates the atomic live counter without mutating the HUD snapshot
+            // (synced on the 250 ms `on_stats` tick), so pointer motion stays zero-rebuild even
+            // when `show_hud == true`.
+            if s.cursor.glyph() == glyph_before {
                 tx.live_only();
             }
         })
-        .on_drag(
-            |s: &mut ViewerState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+        .on_drag(|s: &mut ViewerState, d: &mut Drag, tx: &mut Tx| {
+            match d.phase {
                 Phase::Down => s.send_input_kind(InputKind::MouseButton, 0, 1, 0),
                 Phase::Up => s.send_input_kind(InputKind::MouseButton, 0, 0, 0),
                 Phase::Move => {}
-            },
-        )
-        .on_wheel(|s: &mut ViewerState, w: WheelEvent, _tx: &mut Tx| {
+            }
+            tx.live_only();
+        })
+        .on_wheel(|s: &mut ViewerState, w: WheelEvent, tx: &mut Tx| {
             if w.precise {
                 let phase = match w.phase {
                     GesturePhase::Began => ScrollPhase::Began as u16,
@@ -773,6 +781,7 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
                     .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
                 s.send_input_kind(InputKind::ScrollDiscrete, 0, dx, dy);
             }
+            tx.live_only();
             true
         })
         .child(
@@ -1966,6 +1975,116 @@ mod tests {
         assert_eq!(
             rt.stats.rebuilds, rebuilds,
             "local pointer move with unchanged glyph and hidden HUD must not rebuild the view"
+        );
+    }
+
+    #[test]
+    fn local_pointer_move_drag_and_wheel_use_live_only_with_hud_visible() {
+        let s = ViewerState::scene_viewer_live();
+        assert!(s.show_hud, "viewer-live starts with show_hud == true");
+        let mut rt = Runtime::new(s, view, (1280.0, 780.0), Env::new(true, 2.0));
+        rt.check_live_only(false);
+        let _ = rt.frame(0.0);
+        let _ = rt.frame(1.0 / 60.0);
+
+        let (cx, cy) = rt.find("viewer-capture").expect("viewer-capture mounted");
+        // Focus viewer-capture once so initial focus change is already committed.
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        let _ = rt.frame(2.0 / 60.0);
+
+        let rebuilds = rt.stats.rebuilds;
+        let hud_sent_before = rt.state.input_events_sent;
+        let live_sent_before = rt.state.live_input_events_sent();
+        let origin_before = rt.state.cursor_offset.get();
+
+        // Pointer motion with show_hud == true: zero rebuilds, cursor moves via Live.
+        rt.pointer_move(cx + 40.0, cy + 25.0);
+        rt.pointer_move(cx + 80.0, cy + 50.0);
+        let _ = rt.frame(3.0 / 60.0);
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds,
+            "pointer motion must stay live_only even when show_hud == true"
+        );
+        assert_ne!(rt.state.cursor_offset.get(), origin_before);
+
+        // Drag down starts pressing state; continuous drag moves and release stay live_only.
+        rt.pointer_down(cx + 80.0, cy + 50.0);
+        let _ = rt.frame(4.0 / 60.0);
+        let drag_rebuilds = rt.stats.rebuilds;
+        rt.pointer_move(cx + 100.0, cy + 62.0);
+        rt.pointer_move(cx + 110.0, cy + 70.0);
+        let _ = rt.frame(5.0 / 60.0);
+        assert_eq!(
+            rt.stats.rebuilds, drag_rebuilds,
+            "continuous drag motion must stay live_only when show_hud == true"
+        );
+        rt.pointer_up(cx + 110.0, cy + 70.0);
+        let _ = rt.frame(6.0 / 60.0);
+
+        // Wheel scroll with show_hud == true: zero rebuilds.
+        let wheel_rebuilds = rt.stats.rebuilds;
+        rt.wheel(cx + 110.0, cy + 70.0, -3.0);
+        let _ = rt.frame(7.0 / 60.0);
+        assert_eq!(
+            rt.stats.rebuilds, wheel_rebuilds,
+            "wheel scroll must stay live_only when show_hud == true"
+        );
+
+        assert!(
+            rt.state.live_input_events_sent() > live_sent_before,
+            "atomic live input counter must advance across pointer/drag/wheel"
+        );
+        assert_eq!(
+            rt.state.input_events_sent, hud_sent_before,
+            "HUD display snapshot stays frozen until the 250 ms stats sync"
+        );
+
+        // Re-enable Rune's debug live_only verifier across a >250 ms jump: zero stale-view warnings.
+        rt.check_live_only(true);
+        rt.pointer_move(cx + 120.0, cy + 80.0);
+        rt.wheel(cx + 120.0, cy + 80.0, 2.0);
+        let _ = rt.frame(0.5);
+        assert!(
+            rt.live_only_warnings().is_empty(),
+            "live_only handlers must produce zero view divergence warnings: {:?}",
+            rt.live_only_warnings()
+        );
+
+        // Simulated 250 ms stats sync publishes the accumulated atomic count into HUD state.
+        assert!(rt.state.sync_input_events_sent());
+        assert_eq!(
+            rt.state.input_events_sent,
+            rt.state.live_input_events_sent()
+        );
+    }
+
+    #[test]
+    fn local_pointer_move_rebuilds_when_hidden_cursor_glyph_appears() {
+        let mut s = ViewerState::scene_viewer_live();
+        s.cursor.visible = false;
+        let mut rt = Runtime::new(s, view, (1280.0, 780.0), Env::new(true, 2.0));
+        rt.check_live_only(false);
+        let _ = rt.frame(0.0);
+        let _ = rt.frame(1.0 / 60.0);
+        assert!(rt.find("hardware-cursor-overlay").is_none());
+        let rebuilds_before_appear = rt.stats.rebuilds;
+
+        let (cx, cy) = rt.find("viewer-capture").expect("viewer-capture mounted");
+        rt.pointer_move(cx + 30.0, cy + 20.0);
+        let _ = rt.frame(2.0 / 60.0);
+        assert!(
+            rt.stats.rebuilds > rebuilds_before_appear,
+            "first pointer move showing hidden cursor must rebuild to mount hardware-cursor-overlay"
+        );
+        assert!(rt.find("hardware-cursor-overlay").is_some());
+
+        let rebuilds_after_appear = rt.stats.rebuilds;
+        rt.pointer_move(cx + 60.0, cy + 35.0);
+        let _ = rt.frame(3.0 / 60.0);
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds_after_appear,
+            "subsequent pointer moves with mounted glyph and show_hud == true must not rebuild"
         );
     }
 
