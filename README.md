@@ -48,6 +48,16 @@ scenes still run. Exit code 1 means a stage failed. Each process has a
 20-second timeout (override with `--timeout 1` through `--timeout 300`).
 The runner discards app logs and removes temporary trees and scripts.
 
+## Reading host frame timings
+
+For the Somewhere visible-window benchmark, run the trusted desktop binary
+with `--host-frame-timings` and supply one exact session ID on stdin. The
+existing seat permissions apply. The command emits only numeric host frame
+IDs, source timestamps and available stage durations in microseconds. An
+unavailable or mismatched session fails without falling back to another
+session. No window opens. The source timestamp can be capture time when
+the source has no presentation timestamp.
+
 ## Reading viewer diagnostics
 
 The HUD reports the current session’s drop callbacks, recovered frames and

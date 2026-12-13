@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+mod host_timings;
 mod keymap;
 mod link_hud;
 mod receiver;
@@ -400,6 +401,13 @@ fn spawn_bench_harness(
 }
 
 fn main() {
+    if std::env::args().skip(1).eq(["--host-frame-timings"]) {
+        if let Err(reason) = host_timings::export() {
+            eprintln!("{reason}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut spec = AppSpec::new(
         "Plugged-In",
         (METRICS.window_w, METRICS.window_h),
