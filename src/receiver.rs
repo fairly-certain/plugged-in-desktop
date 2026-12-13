@@ -20,7 +20,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use plugged_in_desktop_surface::RuneVideoBridge;
+use plugged_in_desktop_surface::{RuneVideoBridge, STALE_SURFACE_GENERATION_ERROR};
 use plugged_in_media::VideoFrame;
 use plugged_in_platform::{
     NetworkCoordinator, PowerCoordinator, native_network_backend, native_power_backend,
@@ -89,6 +89,9 @@ pub(crate) struct RuneScreenShareHost {
     pub(crate) waker: OnceLock<rune::Waker>,
     scope: ViewerScope,
     bridge: Arc<Mutex<RuneVideoBridge>>,
+    /// Bridge surface generation this viewer's frames belong to. `None` for a host that is
+    /// never replaced (the CLI harness), whose frames are pushed without a generation check.
+    surface_gen: Option<u64>,
     presentations: Mutex<Presentations>,
     handle: AppHandle<ViewerState>,
     drops: Option<Arc<AtomicU64>>,
@@ -124,10 +127,22 @@ impl RuneScreenShareHost {
         scope: ViewerScope,
         drops: Option<Arc<AtomicU64>>,
     ) -> Arc<Self> {
+        Self::new_for_generation(surface, bridge, handle, scope, drops, None)
+    }
+
+    fn new_for_generation(
+        surface: NativeSurface,
+        bridge: Arc<Mutex<RuneVideoBridge>>,
+        handle: AppHandle<ViewerState>,
+        scope: ViewerScope,
+        drops: Option<Arc<AtomicU64>>,
+        surface_gen: Option<u64>,
+    ) -> Arc<Self> {
         let host = Arc::new(Self {
             surface,
             scope,
             bridge,
+            surface_gen,
             handle,
             drops,
             last_error_notice: Mutex::default(),
@@ -162,12 +177,20 @@ impl RuneScreenShareHost {
         if let Some(waker) = self.waker.get() {
             surface.set_waker(waker.clone());
         }
-        Self::new_with_drops(
+        // The new viewer takes over the shared bridge. From here on the bridge refuses frames
+        // that a retired viewer delivers late.
+        let surface_gen = self
+            .bridge
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .advance_surface_generation();
+        Self::new_for_generation(
             surface,
             self.bridge.clone(),
             self.handle.clone(),
             scope,
             Some(drops),
+            Some(surface_gen),
         )
     }
 
@@ -559,7 +582,21 @@ impl ScreenShareHost for RuneScreenShareHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = Instant::now();
         self.frames().begin(frame.frame_id, is_warmup, now);
-        let result = bridge.push_frame(&self.surface, frame);
+        let result = match self.surface_gen {
+            Some(surface_gen) => {
+                bridge.push_frame_for_generation(&self.surface, frame, surface_gen)
+            }
+            None => bridge.push_frame(&self.surface, frame),
+        };
+        if let Err(err) = &result
+            && err.starts_with(STALE_SURFACE_GENERATION_ERROR)
+        {
+            // A late frame from a viewer that has been replaced. The bridge left the surface
+            // and its own state alone. Drop the frame quietly: it is not a presentation error,
+            // so it adds no error count, drop count, notice or disconnect reason.
+            self.frames().finish(false);
+            return FramePresentation::default();
+        }
         let (confirm, push_notice, cleared_notice) = {
             let mut frames = self.frames();
             let confirm = frames.finish(result.is_ok());
@@ -2774,6 +2811,119 @@ mod tests {
             "Replacement session".into(),
         )(&mut st));
         assert_eq!(st.notice.as_deref(), Some("Replacement session"));
+    }
+
+    #[test]
+    fn late_frame_from_replaced_viewer_is_dropped_without_touching_its_successor() {
+        use plugged_in_media::{
+            ColorMatrix, FrameBacking, PixelFormat, generate_test_card_with_format,
+        };
+
+        let app = rune::App::new(rune::AppSpec::new(
+            "stale-surface-generation-test",
+            (640.0, 480.0),
+            ViewerState::default,
+            crate::ui::view,
+        ));
+        let bridge = Arc::new(Mutex::new(RuneVideoBridge::without_wgpu()));
+        let shared = RuneScreenShareHost::new(
+            NativeSurface::new(),
+            Arc::clone(&bridge),
+            app.handle(),
+            ViewerScope::shared(),
+        );
+        let frame = |frame_id: u32, width: u32, height: u32| {
+            let (nv12, _) = generate_test_card_with_format(320, 240, frame_id, PixelFormat::Nv12);
+            VideoFrame {
+                frame_id,
+                width,
+                height,
+                pixel_format: PixelFormat::Nv12,
+                matrix: ColorMatrix::Bt709Full,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::CpuNv12(nv12),
+            }
+        };
+        let good = |frame_id: u32| frame(frame_id, 320, 240);
+        let latest = |host: &RuneScreenShareHost| host.surface.latest().map(|shown| shown.id);
+        let bridge_state = || {
+            let bridge = bridge.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                bridge.surface_generation(),
+                bridge.renderer_generation(),
+                bridge.gpu_adapter_label(),
+            )
+        };
+
+        // The shared CLI harness host has no surface generation and pushes unchecked.
+        assert!(shared.surface_gen.is_none());
+        assert!(shared.on_video_frame(&good(1), false).presented);
+        assert_eq!(bridge_state().0, 0);
+
+        // Viewer A takes the bridge.
+        let current = Arc::new(AtomicU64::new(1));
+        let drops_a = Arc::new(AtomicU64::new(0));
+        let viewer_a = shared.for_viewer(
+            ViewerScope::viewer(Arc::clone(&current), 1),
+            Arc::clone(&drops_a),
+        );
+        assert_eq!(viewer_a.surface_gen, Some(1));
+        assert!(viewer_a.on_video_frame(&good(10), false).presented);
+        assert_eq!(latest(&viewer_a), Some(10));
+
+        // Viewer B replaces A and presents.
+        current.store(2, Ordering::Release);
+        let drops_b = Arc::new(AtomicU64::new(0));
+        let viewer_b = shared.for_viewer(
+            ViewerScope::viewer(Arc::clone(&current), 2),
+            Arc::clone(&drops_b),
+        );
+        assert_eq!(viewer_b.surface_gen, Some(2));
+        assert!(viewer_b.on_video_frame(&good(20), false).presented);
+        let installed = bridge_state();
+        assert_eq!(installed.0, 2);
+
+        // Delayed frames from A arrive after B is installed: a good one, and one that would
+        // be a real presentation error if the bridge looked at it.
+        for late in [good(11), frame(12, 0, 0)] {
+            let res = viewer_a.on_video_frame(&late, false);
+            assert!(!res.presented);
+            assert!(!res.zero_copy && !res.used_nv12_renderer);
+        }
+
+        // Nothing was painted, on either surface, and the bridge is as B left it.
+        assert_eq!(latest(&viewer_a), Some(10));
+        assert_eq!(latest(&viewer_b), Some(20));
+        assert_eq!(bridge_state(), installed);
+        // No error count, UI notice, disconnect reason or drop count, on either viewer.
+        for host in [&viewer_a, &viewer_b] {
+            assert_eq!(host.push_error_snapshot(), PushErrorSnapshot::default());
+            assert_eq!(host.last_push_error(), None);
+            assert_eq!(host.active_disconnect_reason(), None);
+        }
+        assert_eq!(drops_a.load(Ordering::Relaxed), 0);
+        assert_eq!(drops_b.load(Ordering::Relaxed), 0);
+
+        // B keeps presenting, and so does the shared harness host.
+        assert!(viewer_b.on_video_frame(&good(21), false).presented);
+        assert_eq!(latest(&viewer_b), Some(21));
+        assert!(shared.on_video_frame(&good(2), false).presented);
+
+        // A real failure on the current viewer is still reported.
+        assert!(!viewer_b.on_video_frame(&frame(22, 0, 0), false).presented);
+        assert_eq!(
+            viewer_b.push_error_snapshot(),
+            PushErrorSnapshot {
+                consecutive: 1,
+                total: 1,
+                notices_emitted: 1,
+            }
+        );
+        assert_eq!(drops_b.load(Ordering::Relaxed), 1);
+        assert!(viewer_b.active_disconnect_reason().is_some());
+        assert_eq!(viewer_a.push_error_snapshot(), PushErrorSnapshot::default());
     }
 
     #[test]

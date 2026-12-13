@@ -11,7 +11,8 @@ use std::sync::Arc;
 
 use plugged_in_protocol::{
     CarrierTier, NetworkPath, RELAYED_LOW_BANDWIDTH_LABEL, RELAYED_MAX_BITRATE_BPS,
-    RELAYED_MAX_FPS, RelayFallbackPolicy, StressDirective, StressPreset, is_https_relayed,
+    RELAYED_MAX_FPS, RelayFallbackPolicy, StressDirective, StressPreset,
+    is_capped_recovery_relayed,
 };
 use plugged_in_session::telemetry::TraceEvent;
 use plugged_in_session::{
@@ -53,8 +54,8 @@ impl LinkRoute {
     /// `network_path`). `IrohRelay` carries `capped_recovery` while clamped.
     #[must_use]
     pub(crate) fn live(tier: CarrierTier, path: NetworkPath) -> Self {
-        let relayed_low_bandwidth =
-            RELAY_POLICY == RelayFallbackPolicy::CappedRecovery && is_https_relayed(tier, &path);
+        let relayed_low_bandwidth = RELAY_POLICY == RelayFallbackPolicy::CappedRecovery
+            && (tier.is_capped_recovery() || is_capped_recovery_relayed(tier, &path));
         Self {
             tier: tier.with_capped_recovery(relayed_low_bandwidth),
             path,
@@ -370,9 +371,13 @@ mod tests {
         assert_eq!(derp.tier, CarrierTier::TailscaleRelay);
         assert!(derp.capped_recovery());
 
-        // UDP peer relay and every direct tier stay uncapped.
+        let peer_relay =
+            LinkRoute::live(CarrierTier::TailscaleRelay, NetworkPath::TailscalePeerRelay);
+        assert!(peer_relay.capped_recovery());
+        assert_eq!(peer_relay.recovery_pill(), Some("Relayed · Low-Bandwidth"));
+
+        // Direct tiers stay uncapped.
         for (tier, path) in [
-            (CarrierTier::TailscaleRelay, NetworkPath::TailscalePeerRelay),
             (CarrierTier::DirectLan, NetworkPath::DirectLan),
             (CarrierTier::TailscaleDirect, NetworkPath::TailscaleDirect),
             (CarrierTier::IrohDirect, NetworkPath::Unavailable),
