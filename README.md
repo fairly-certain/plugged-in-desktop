@@ -17,6 +17,23 @@ Standalone native desktop & mobile frontends wrapping [`plugged-in`](../plugged-
 
 See [the private Plugged-In index](https://github.com/fairly-certain/fairly-certain-internal/tree/main/products/plugged-in) for full architecture specs, ADRs, and the phased implementation roadmap.
 
+## Try computer sound from Linux to Mac
+
+On Linux, end any existing session. Choose **Share sound** and check
+the output name before choosing **Allow once**. Every app and notification
+on that output can be heard. The microphone stays off.
+
+Within 90 seconds, connect to the Linux physical display and choose
+**Play sound** in the Mac viewer. You can start the connection from
+Somewhere's **Devices** page. Standalone playback needs a live viewer
+attached to the agent. **Mute** affects local playback. **Stop sound**
+in the Linux permission window revokes sharing and leaves video running.
+Reconnect with fresh permission to try again.
+
+This preview needs a direct Quinn connection, the updated Linux agent,
+PipeWire, `pw-record`, `pactl`, `stdbuf`, Zenity and Opus. The Mac
+installer bundles and signs Homebrew Opus when available.
+
 ## Desktop fixture smoke test
 
 Run from this checkout with existing debug binaries here and in the sibling

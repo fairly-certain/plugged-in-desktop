@@ -154,6 +154,24 @@ cat >"$STAGE_APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
+# Hardened builds need a library signed by the same team. Keep sound
+# optional on developer machines without the Homebrew Opus package.
+if [[ "$(uname -m)" == "arm64" ]]; then
+  opus_root=/opt/homebrew/opt/opus
+else
+  opus_root=/usr/local/opt/opus
+fi
+if [[ -f "$opus_root/lib/libopus.0.dylib" && -f "$opus_root/COPYING" ]]; then
+  mkdir -p "$STAGE_APP/Contents/Frameworks"
+  opus_lib="$STAGE_APP/Contents/Frameworks/libopus.0.dylib"
+  cp -L "$opus_root/lib/libopus.0.dylib" "$opus_lib"
+  chmod 755 "$opus_lib"
+  cp "$opus_root/COPYING" "$STAGE_APP/Contents/Resources/Opus-COPYING.txt"
+  codesign --force --sign "$CODESIGN_IDENTITY" "$opus_lib"
+else
+  echo "Opus unavailable. Installing without bundled computer sound." >&2
+fi
+
 if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
   codesign --force --deep --identifier "$BUNDLE_ID" --sign "-" "$STAGE_APP" >/dev/null
 else
