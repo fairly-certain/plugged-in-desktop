@@ -441,9 +441,19 @@ fn main() {
     // the next display-link vblank (~8.3 ms P50 / ~15.8 ms P95 saved on every interactive event),
     // while keeping visual presentation display-link paced (no per-frame `wake_urgent` or
     // `frame_latency(1)`, which would bypass `PresentDrain` or starve 60/120 Hz Metal drawables).
+    //
+    // Closing the window quits the app, and Rune then runs `on_close` followed by `on_quit`.
+    // Both run the same synchronous, bounded teardown; the second call does nothing.
     let app = App::new(spec)
         .keyboard_dispatch(KeyboardDispatch::Immediate)
-        .pointer_dispatch(PointerDispatch::Immediate);
+        .pointer_dispatch(PointerDispatch::Immediate)
+        .on_focus(|s, focused, _| s.on_window_focus(focused))
+        .on_close(|s, _| {
+            let _ = s.teardown_for_exit();
+        })
+        .on_quit(|s, _| {
+            let _ = s.teardown_for_exit();
+        });
     let handle = app.handle();
     let surface = NativeSurface::new();
     let listen_label = cli.session.as_ref().map(|c| c.listen_addr.to_string());

@@ -11,28 +11,31 @@ use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::{ArcSwapOption, Guard};
 use plugged_in_desktop_surface::RuneVideoBridge;
 use plugged_in_protocol::{
     ActiveSeatSession, CursorOwner, CursorShape, DisplayRect, DisplayTopology, Edge, FormFactor,
-    InputEvent, PermissionEntry, PermissionKind, PermissionReport, PermissionStatus,
+    InputEvent, InputKind, PermissionEntry, PermissionKind, PermissionReport, PermissionStatus,
     SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission, ScreenShareAnswer,
-    SeatDescriptor, SeatReadiness, SeatRole, ViewerSessionGrant, cursor_overlay_top_left_px,
+    SeatDescriptor, SeatReadiness, SeatRole, ViewerSessionGrant, cursor_overlay_top_left_px, hid,
 };
 use plugged_in_protocol::{CarrierTier, NetworkPath, StressDirective, StressPreset};
-use plugged_in_seat_client::{UnixSeatClient, default_seat_socket_path};
+use plugged_in_seat_client::{SeatClient, UnixSeatClient, default_seat_socket_path};
 pub(crate) use plugged_in_session::HostSourceMode;
 use plugged_in_session::{
     CursorUpdate, PinnedViewerHandle, PinnedViewerTransport, ScreenShareHandle, ScreenShareHost,
     TelemetryHub, WaterfallSnapshot,
 };
-use rune::{AppHandle, ColorScheme, Live, NativeSurface, TextEdit};
+use rune::{AppHandle, ColorScheme, Live, Mods, NativeSurface, PhysicalKeyCode, TextEdit};
 
 use crate::link_hud::{FlightBundleSnapshot, LinkRoute, WaterfallHud};
-use crate::receiver::{PreparedSeatScreenViewer, RuneScreenShareHost};
+use crate::receiver::{
+    EXIT_TEARDOWN_BUDGET, ExitStep, ExitTeardown, PreparedSeatScreenViewer, RuneScreenShareHost,
+    ViewerExit, ViewerScope, run_exit_teardown,
+};
 use plugged_in_desktop_surface::geometry::fit_rect;
 
 /// Top-level workspace tab in `plugged-in-desktop`.
@@ -437,6 +440,169 @@ pub(crate) fn fixture_seat_descriptor(
     }
 }
 
+/// `true` for the eight USB HID modifier usages (left/right Ctrl, Shift, Alt, GUI).
+const fn is_modifier_hid(code: u16) -> bool {
+    code >= hid::KEY_LEFT_CTRL as u16 && code <= hid::KEY_RIGHT_GUI as u16
+}
+
+/// Bit of one modifier usage in [`RemoteHeld::confirmed`]: bit 0 is Left Ctrl, bit 7 Right
+/// GUI. `code` must be a modifier usage.
+const fn modifier_bit(code: u16) -> u8 {
+    1 << (code - hid::KEY_LEFT_CTRL as u16)
+}
+
+/// Family of one modifier usage, as a [`modifier_families`] bit. The left and right key of a
+/// pair share it. `code` must be a modifier usage.
+const fn modifier_family(code: u16) -> u8 {
+    1 << ((code - hid::KEY_LEFT_CTRL as u16) % 4)
+}
+
+/// The modifier families a `Modifiers` snapshot reports down, one bit each in HID order:
+/// Ctrl, Shift, Alt, GUI. GUI is `logo` (Command on macOS, Super elsewhere). `cmd` is not a
+/// key of its own: it repeats `logo` on macOS and `ctrl` elsewhere.
+const fn modifier_families(mods: Mods) -> u8 {
+    (mods.ctrl as u8)
+        | ((mods.shift as u8) << 1)
+        | ((mods.alt as u8) << 2)
+        | ((mods.logo as u8) << 3)
+}
+
+/// Keys and buttons this viewer has pressed on the remote host and not released yet.
+///
+/// Every forwarded `KeyDown` and button press is recorded here. A release goes out only for
+/// something the host really holds, so a `ReleaseAll` is never followed by a stray `KeyUp` and
+/// a key the host never saw go down is never released.
+#[derive(Debug, Default)]
+pub(crate) struct RemoteHeld {
+    /// HID usages that are down on the host.
+    keys: Vec<u16>,
+    /// Modifiers that are still down on this keyboard but that a local shortcut released on the
+    /// host. They go down again in front of the next forwarded key, and are dropped silently
+    /// when the key comes up here.
+    parked: Vec<u16>,
+    /// The primary mouse button is down on the host.
+    button: bool,
+    /// Modifier families down in the last `Modifiers` snapshot (see [`modifier_families`]).
+    families_down: u8,
+    /// Modifier usages (see [`modifier_bit`]) known to belong to their HID family on this
+    /// keyboard: their press raised that family in a snapshot, or the family was already
+    /// down. Only these are reconciled against a snapshot.
+    confirmed: u8,
+    /// The modifier that went down last, until the snapshot that follows its press.
+    last_modifier: Option<u16>,
+}
+
+impl RemoteHeld {
+    /// The host holds at least one key or button.
+    #[must_use]
+    pub(crate) fn any(&self) -> bool {
+        self.button || !self.keys.is_empty()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn key_down(&self, code: u16) -> bool {
+        self.keys.contains(&code)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn button_down(&self) -> bool {
+        self.button
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn parked(&self, code: u16) -> bool {
+        self.parked.contains(&code)
+    }
+
+    /// Nothing is held any more and nothing is known about this keyboard (focus loss, tab
+    /// switch, disconnect).
+    fn clear(&mut self) {
+        self.keys.clear();
+        self.parked.clear();
+        self.button = false;
+        self.families_down = 0;
+        self.confirmed = 0;
+        self.last_modifier = None;
+    }
+
+    /// A key went down on the host for the first time. A modifier waits for the snapshot
+    /// that follows its press. Until then it counts as one of its family only when that
+    /// family is already down, which is the other key of the pair.
+    fn note_key_down(&mut self, code: u16) {
+        if !is_modifier_hid(code) {
+            return;
+        }
+        self.last_modifier = Some(code);
+        self.confirmed &= !modifier_bit(code);
+        if self.families_down & modifier_family(code) != 0 {
+            self.confirmed |= modifier_bit(code);
+        }
+    }
+
+    /// The host released everything, but this window keeps the keyboard: remember the
+    /// modifiers that are still physically down.
+    fn park_modifiers(&mut self) {
+        self.button = false;
+        for code in self.keys.drain(..) {
+            if is_modifier_hid(code) && !self.parked.contains(&code) {
+                self.parked.push(code);
+            }
+        }
+    }
+}
+
+/// What the viewer put on the input wire, in order (test observation only).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WireInput {
+    Event {
+        kind: InputKind,
+        code: u16,
+        val_a: i32,
+    },
+    ReleaseAll,
+}
+
+#[cfg(test)]
+impl WireInput {
+    pub(crate) const fn key_down(code: u16) -> Self {
+        Self::Event {
+            kind: InputKind::KeyDown,
+            code,
+            val_a: 1,
+        }
+    }
+
+    pub(crate) const fn key_up(code: u16) -> Self {
+        Self::Event {
+            kind: InputKind::KeyUp,
+            code,
+            val_a: 0,
+        }
+    }
+
+    pub(crate) const fn button(pressed: bool) -> Self {
+        Self::Event {
+            kind: InputKind::MouseButton,
+            code: 0,
+            val_a: pressed as i32,
+        }
+    }
+
+    pub(crate) const fn is_pointer_position(&self) -> bool {
+        matches!(
+            self,
+            Self::Event {
+                kind: InputKind::MouseAbs,
+                ..
+            }
+        )
+    }
+}
+
 /// Commands dispatched from Rune UI callbacks to the session + `seat.sock` adapter.
 #[derive(Debug)]
 pub(crate) enum SessionCommand {
@@ -481,7 +647,8 @@ pub(crate) enum SessionCommand {
         grant: Box<ViewerSessionGrant>,
         transport: Box<PinnedViewerTransport>,
     },
-    /// Release held inputs, shut down the pinned viewer and the optional harness session.
+    /// Run the bounded exit teardown ([`SessionHandle::teardown`]): release held inputs, stop
+    /// the viewer's `seat.sock` lease, shut down the pinned viewer and the harness session.
     Shutdown,
     RequestPermission(PermissionKind),
     RevealAgentInFinder,
@@ -492,9 +659,16 @@ struct SeatPollGuard {
     shutdown: Arc<AtomicBool>,
 }
 
+impl SeatPollGuard {
+    /// Stop the `seat.sock` poller and the WAN HUD ticker at their next wake.
+    fn stop(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+    }
+}
+
 impl Drop for SeatPollGuard {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.stop();
     }
 }
 
@@ -525,6 +699,52 @@ struct ScopedViewer {
     current: Arc<AtomicU64>,
     generation: u64,
     drops: Arc<AtomicU64>,
+    /// Closes the viewer's [`ViewerStopped`] latch when the viewer's threads drop their
+    /// last clone of this adapter.
+    _stop_signal: StopSignal,
+}
+
+/// Latch that closes when a viewer's own threads have ended.
+///
+/// `PinnedViewerHandle` joins its thread only when its last clone drops, and the WAN HUD
+/// ticker or a presentation callback can hold a clone at that moment. Whoever waits for the
+/// viewer must not depend on being the one that drops last. The viewer thread and its decode
+/// thread hold the only lasting clones of the [`ScopedViewer`] adapter, and let go of them
+/// when the viewer loop has returned. The adapter carries a [`StopSignal`], so the latch
+/// closes exactly then: nothing of this viewer can call back into the app any more.
+#[derive(Default)]
+pub(crate) struct ViewerStopped {
+    stopped: Mutex<bool>,
+    changed: Condvar,
+}
+
+impl ViewerStopped {
+    /// Block until the viewer's threads have ended. Any number of threads may wait.
+    pub(crate) fn wait(&self) {
+        let mut stopped = lock_or_recover(&self.stopped);
+        while !*stopped {
+            stopped = self
+                .changed
+                .wait(stopped)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_stopped(&self) -> bool {
+        *lock_or_recover(&self.stopped)
+    }
+}
+
+/// Closes its [`ViewerStopped`] latch when dropped.
+struct StopSignal(Arc<ViewerStopped>);
+
+impl Drop for StopSignal {
+    fn drop(&mut self) {
+        *lock_or_recover(&self.0.stopped) = true;
+        self.0.changed.notify_all();
+    }
 }
 
 impl ScopedViewer {
@@ -608,12 +828,85 @@ impl ScreenShareHost for ScopedViewer {
 pub(crate) struct ActiveViewer {
     pub(crate) handle: Arc<PinnedViewerHandle>,
     sink: Arc<RuneScreenShareHost>,
+    /// The agent's lease for this viewer. Exit teardown stops exactly this session.
+    session_id: String,
+    /// Closes when the viewer's threads have ended, whoever still holds `handle`.
+    stopped: Arc<ViewerStopped>,
+}
+
+impl ActiveViewer {
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn has_stopped(&self) -> bool {
+        self.stopped.is_stopped()
+    }
+}
+
+impl ViewerExit for ActiveViewer {
+    fn release_held_inputs(&self) {
+        self.handle.release_all_now();
+    }
+
+    fn request_shutdown(&self) {
+        self.handle.shutdown();
+    }
+
+    fn wait_stopped(&self) {
+        self.stopped.wait();
+    }
 }
 
 struct StartingViewer {
     host: Arc<ScopedViewer>,
     sink: Arc<RuneScreenShareHost>,
     telemetry: Arc<TelemetryHub>,
+    stopped: Arc<ViewerStopped>,
+}
+
+impl ActiveViewer {
+    /// Generation scope for validating asynchronous callbacks (e.g. 10 Hz WAN HUD ticks) when
+    /// they execute on the UI thread.
+    pub(crate) fn scope(&self) -> crate::receiver::ViewerScope {
+        self.sink.scope()
+    }
+}
+
+/// What `SessionHandle::viewer_lifecycle` guards. Nothing that can call out of this module
+/// (a seat request, a sink stop, a presentation callback, a join) runs while it is locked.
+#[derive(Default)]
+struct ViewerLifecycle {
+    /// Set once by [`SessionHandle::teardown`]. Makes close followed by quit run the teardown
+    /// once, refuses a viewer start that comes after it and the install of one already in
+    /// flight.
+    exited: bool,
+    /// Viewer starts between their registration and their install or lease give-back. Exit
+    /// waits for this to reach zero.
+    pending_startups: usize,
+    /// Set if an in-flight startup's compensating `stop_screen_session` failed during exit.
+    startup_cleanup_failed: bool,
+}
+
+/// One viewer start that exit has to account for. Held from before the start touches the
+/// agent until its viewer is installed, or refused and its lease given back.
+struct StartupGuard {
+    lifecycle: Arc<Mutex<ViewerLifecycle>>,
+    settled: Arc<Condvar>,
+}
+
+impl StartupGuard {
+    fn mark_cleanup_failed(&self) {
+        let mut state = lock_or_recover(&self.lifecycle);
+        state.startup_cleanup_failed = true;
+    }
+}
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        let mut state = lock_or_recover(&self.lifecycle);
+        state.pending_startups = state.pending_startups.saturating_sub(1);
+        drop(state);
+        self.settled.notify_all();
+    }
 }
 
 /// Cloneable UI-to-session + `seat.sock` command handle (`Debug + Clone`).
@@ -627,9 +920,12 @@ pub(crate) struct SessionHandle {
     /// Active agent-authorized dual-channel (`VO` + `VI`) pinned viewer, read lock-free on every
     /// input event and 10 Hz WAN HUD tick without cloning `PinnedViewerHandle`.
     pub(crate) pinned_viewer: Arc<ArcSwapOption<ActiveViewer>>,
-    /// Serialises rare viewer install/retire transitions against `viewer_generation` (never locked
-    /// on the input or telemetry hot paths).
-    viewer_lifecycle: Arc<Mutex<()>>,
+    /// Serialises rare viewer install/retire/exit transitions against `viewer_generation`
+    /// (never locked on the input or telemetry hot paths, and never held across a callback
+    /// or a seat request).
+    viewer_lifecycle: Arc<Mutex<ViewerLifecycle>>,
+    /// Signalled when a viewer start in flight ends (see [`StartupGuard`]).
+    startups_settled: Arc<Condvar>,
     viewer_generation: Arc<AtomicU64>,
     pub(crate) seat_client: Option<UnixSeatClient>,
     pub(crate) app: AppHandle<ViewerState>,
@@ -663,7 +959,8 @@ impl SessionHandle {
             host,
             harness_session,
             pinned_viewer: Arc::new(ArcSwapOption::empty()),
-            viewer_lifecycle: Arc::new(Mutex::new(())),
+            viewer_lifecycle: Arc::default(),
+            startups_settled: Arc::default(),
             viewer_generation: Arc::default(),
             seat_client,
             app,
@@ -739,6 +1036,21 @@ impl SessionHandle {
             .seat_client
             .as_ref()
             .ok_or_else(|| "seat.sock path unavailable on this platform".to_owned())?;
+        self.commit_viewer_with(client, prepared, answer)
+    }
+
+    /// [`Self::commit_seat_screen_viewer`] against `client`.
+    ///
+    /// The start is registered before it touches the agent. Exit refuses a start that comes
+    /// after it, and waits for one already in flight until its viewer is installed, or
+    /// refused and its lease given back.
+    pub(crate) fn commit_viewer_with<C: SeatClient>(
+        &self,
+        client: &C,
+        prepared: PreparedSeatScreenViewer,
+        answer: ScreenShareAnswer,
+    ) -> Result<ViewerSessionGrant, String> {
+        let _startup = self.begin_startup()?;
         let viewer = self.begin_viewer();
         let (grant, handle) = crate::receiver::commit_and_attach_seat_screen_viewer(
             client,
@@ -747,7 +1059,17 @@ impl SessionHandle {
             viewer.host.clone(),
             Some(viewer.telemetry.clone()),
         )?;
-        self.install_pinned_viewer(&grant, handle, viewer)?;
+        if let Err(err) = self.install_pinned_viewer(&grant, handle, viewer) {
+            // The agent holds a viewer lease that nobody presents now: give it back. An exit
+            // that refused the install is still waiting on `_startup`, so it sees this stop.
+            if client
+                .stop_screen_session(Some(grant.session_id.clone()))
+                .is_err()
+            {
+                _startup.mark_cleanup_failed();
+            }
+            return Err(err);
+        }
         Ok(grant)
     }
 
@@ -760,6 +1082,7 @@ impl SessionHandle {
         grant: ViewerSessionGrant,
         transport: PinnedViewerTransport,
     ) -> Result<(), String> {
+        let _startup = self.begin_startup()?;
         let viewer = self.begin_viewer();
         let handle = crate::receiver::spawn_seat_pinned_viewer(
             &grant,
@@ -767,17 +1090,67 @@ impl SessionHandle {
             viewer.host.clone(),
             Some(viewer.telemetry.clone()),
         )?;
-        self.install_pinned_viewer(&grant, handle, viewer)
+        let installed = self.install_pinned_viewer(&grant, handle, viewer);
+        if installed.is_err()
+            && self.has_exited()
+            && let Some(client) = &self.seat_client
+        {
+            // Exit stops the lease of a viewer it finds installed. This one it refused, so
+            // the lease is given back here, while exit still waits on `_startup`.
+            if client
+                .stop_screen_session(Some(grant.session_id.clone()))
+                .is_err()
+            {
+                _startup.mark_cleanup_failed();
+            }
+        }
+        installed
+    }
+
+    /// Register a viewer start, or refuse it once the app is exiting.
+    fn begin_startup(&self) -> Result<StartupGuard, String> {
+        let mut state = lock_or_recover(&self.viewer_lifecycle);
+        if state.exited {
+            return Err("Plugged-In is closing: no viewer is started".into());
+        }
+        state.pending_startups += 1;
+        Ok(StartupGuard {
+            lifecycle: Arc::clone(&self.viewer_lifecycle),
+            settled: Arc::clone(&self.startups_settled),
+        })
+    }
+
+    /// [`Self::teardown`] has begun: the app is closing.
+    #[must_use]
+    pub(crate) fn has_exited(&self) -> bool {
+        lock_or_recover(&self.viewer_lifecycle).exited
+    }
+
+    /// A check that `viewer_lifecycle` is free at the moment it is called (test observation
+    /// only).
+    #[cfg(test)]
+    pub(crate) fn lifecycle_probe(&self) -> Box<dyn Fn() -> bool + Send + Sync> {
+        let lifecycle = Arc::clone(&self.viewer_lifecycle);
+        Box::new(move || {
+            !matches!(
+                lifecycle.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        })
     }
 
     // Queue the reset before spawn so an early connected/stats callback survives installation.
     fn begin_viewer(&self) -> StartingViewer {
         let generation = self.detach_viewer();
-        let sink = self.host.for_viewer();
+        let sink = self.host.for_viewer(ViewerScope::viewer(
+            Arc::clone(&self.viewer_generation),
+            generation,
+        ));
         let surface = sink.surface.clone();
         let telemetry = Arc::new(TelemetryHub::in_memory());
         let trace = Arc::clone(&telemetry);
         let drops = Arc::new(AtomicU64::new(0));
+        let stopped = Arc::new(ViewerStopped::default());
         let app = self.app.clone();
         let host = ScopedViewer {
             sink: sink.clone(),
@@ -787,6 +1160,7 @@ impl SessionHandle {
             current: Arc::clone(&self.viewer_generation),
             generation,
             drops: Arc::clone(&drops),
+            _stop_signal: StopSignal(Arc::clone(&stopped)),
         };
         let current = self.viewer_generation.clone();
         self.app.update(move |st, _| {
@@ -802,6 +1176,7 @@ impl SessionHandle {
             host: Arc::new(host),
             sink,
             telemetry,
+            stopped,
         }
     }
 
@@ -811,26 +1186,44 @@ impl SessionHandle {
         handle: PinnedViewerHandle,
         viewer: StartingViewer,
     ) -> Result<(), String> {
-        let guard = lock_or_recover(&self.viewer_lifecycle);
+        let StartingViewer {
+            host,
+            sink,
+            stopped,
+            ..
+        } = viewer;
         let handle = Arc::new(handle);
-        if !viewer.host.active() {
-            drop(guard);
-            viewer.sink.stop();
-            self.retire_handle(handle);
+        let weak = Arc::downgrade(&handle);
+        let active = Arc::new(ActiveViewer {
+            handle,
+            sink: Arc::clone(&sink),
+            session_id: grant.session_id.clone(),
+            stopped,
+        });
+        let refused = {
+            let state = lock_or_recover(&self.viewer_lifecycle);
+            let refused = !host.active() || state.exited;
+            if !refused {
+                self.pinned_viewer.store(Some(Arc::clone(&active)));
+            }
+            refused
+        };
+        // `viewer_lifecycle` is free from here on. Stopping a sink clears its surface, which
+        // runs Rune's waker, and binding one delivers the presentation confirmations that
+        // were buffered before the handle existed. Both are callbacks.
+        if refused {
+            sink.stop();
+            Self::retire_viewer(active);
             return Err("Viewer stopped during startup".into());
         }
-        let weak = Arc::downgrade(&handle);
-        viewer.sink.bind(move |id, at| {
+        // A viewer that was retired since the lock was released has a stopped sink, and a
+        // stopped sink refuses the bind.
+        sink.bind(move |id, at| {
             if let Some(handle) = weak.upgrade() {
                 handle.frame_presented(id, at);
             }
         });
-        self.pinned_viewer.store(Some(Arc::new(ActiveViewer {
-            handle,
-            sink: viewer.sink,
-        })));
-        drop(guard);
-        let generation = viewer.host.generation;
+        let generation = host.generation;
         let current = self.viewer_generation.clone();
         let interactive = grant.permissions == ScreenPermission::Interactive;
         let summary = SeatViewerSummary {
@@ -880,40 +1273,124 @@ impl SessionHandle {
 
     fn detach_viewer(&self) -> u64 {
         let (generation, previous) = self.take_viewer();
-        if let Some(prev) = previous {
-            self.retire_handle(prev);
+        if let Some(previous) = previous {
+            // Outside `viewer_lifecycle`: stopping the sink runs Rune's waker.
+            previous.sink.stop();
+            Self::retire_viewer(previous);
         }
         generation
     }
 
-    fn take_viewer(&self) -> (u64, Option<Arc<PinnedViewerHandle>>) {
-        let _guard = lock_or_recover(&self.viewer_lifecycle);
+    /// Advance the generation and take the installed viewer out. Runs no callback: the caller
+    /// stops and retires the viewer after the lock is released.
+    fn take_viewer(&self) -> (u64, Option<Arc<ActiveViewer>>) {
+        let _state = lock_or_recover(&self.viewer_lifecycle);
         let generation = self
             .viewer_generation
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        let previous = self.pinned_viewer.swap(None).map(|viewer| {
-            viewer.sink.stop();
-            Arc::clone(&viewer.handle)
-        });
-        (generation, previous)
+        (generation, self.pinned_viewer.swap(None))
     }
 
-    fn retire_handle(&self, handle: Arc<PinnedViewerHandle>) {
-        handle.shutdown();
-        let _ = std::thread::Builder::new()
+    /// Ask a detached viewer to stop and let it end off the calling thread.
+    fn retire_viewer(viewer: Arc<ActiveViewer>) {
+        viewer.handle.shutdown();
+        // Keep the viewer in a slot so a failed thread spawn leaks the handle instead of
+        // dropping it inline (which could leave a decode callback holding the final clone).
+        let slot = Arc::new(Mutex::new(Some(viewer)));
+        let joiner = Arc::clone(&slot);
+        let spawned = std::thread::Builder::new()
             .name("plugged-in-viewer-retire".into())
             .spawn(move || {
-                drop(handle);
+                // Keep the handle until the viewer's own threads have ended. A presentation
+                // callback on one of them must never be the one that drops the last clone:
+                // the drop joins the viewer thread, which is itself joining that thread.
+                let viewer = lock_or_recover(&joiner).take();
+                if let Some(viewer) = viewer {
+                    viewer.stopped.wait();
+                    drop(viewer);
+                }
             });
+        if spawned.is_err() {
+            std::mem::forget(lock_or_recover(&slot).take());
+        }
     }
 
-    /// Shut down the active pinned viewer and join it on the calling thread (app quit).
-    pub(crate) fn shutdown_pinned_viewer_blocking(&self) {
-        let (_, previous) = self.take_viewer();
-        if let Some(prev) = previous {
-            prev.shutdown();
-            drop(prev);
+    /// Window close, app quit or [`SessionCommand::Shutdown`]: release held inputs, stop this
+    /// viewer's `seat.sock` lease and shut the viewer down, all inside
+    /// [`EXIT_TEARDOWN_BUDGET`] on the calling thread.
+    ///
+    /// A viewer start that is in flight (it may hold a lease, with no viewer installed yet)
+    /// is refused at its install and gives its lease back. This call waits for that inside
+    /// the same budget.
+    ///
+    /// Runs once. Close is followed by quit, and the second call returns `None` without
+    /// touching the wire. A viewer start that comes afterwards is refused before it reaches
+    /// the agent.
+    pub(crate) fn teardown(&self) -> Option<ExitTeardown> {
+        let deadline = Instant::now() + EXIT_TEARDOWN_BUDGET;
+        let (taken, startups_in_flight) = {
+            let mut state = lock_or_recover(&self.viewer_lifecycle);
+            if std::mem::replace(&mut state.exited, true) {
+                return None;
+            }
+            // Late callbacks from the viewer's threads are ignored from here on.
+            self.viewer_generation.fetch_add(1, Ordering::AcqRel);
+            (self.pinned_viewer.swap(None), state.pending_startups > 0)
+        };
+        self._poll_guard.stop();
+        // The harness input channel is released up front too, before anything can wait.
+        if let Some(harness) = self.harness_session.as_deref() {
+            harness.release_all_now();
+        }
+        let sink = taken.as_ref().map(|viewer| Arc::clone(&viewer.sink));
+        let viewer = taken.map(|viewer| {
+            let session_id = viewer.session_id.clone();
+            (viewer, session_id)
+        });
+        // The lease stop gets the same bound as the wait, in place of the 4 s poll timeout.
+        let seat_client = self
+            .seat_client
+            .clone()
+            .map(|client| client.with_timeout(EXIT_TEARDOWN_BUDGET));
+        let mut outcome = run_exit_teardown(viewer, seat_client, deadline, move || {
+            if let Some(sink) = sink {
+                sink.stop();
+            }
+        });
+        self.host.stop();
+        if let Some(harness) = self.harness_session.as_deref() {
+            harness.shutdown();
+        }
+        if startups_in_flight {
+            outcome.startup = self.wait_for_startups(deadline);
+        }
+        if !outcome.complete() {
+            eprintln!("plugged-in-desktop: exit teardown did not finish in time: {outcome:?}");
+        }
+        Some(outcome)
+    }
+
+    /// Wait until `deadline` for the viewer starts that were in flight when exit began. No
+    /// new one can register, and each of them drops its [`StartupGuard`] after its install
+    /// was refused and its lease given back.
+    fn wait_for_startups(&self, deadline: Instant) -> ExitStep {
+        let mut state = lock_or_recover(&self.viewer_lifecycle);
+        while state.pending_startups > 0 {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return ExitStep::TimedOut;
+            }
+            state = self
+                .startups_settled
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if state.startup_cleanup_failed {
+            ExitStep::Failed
+        } else {
+            ExitStep::Done
         }
     }
 
@@ -961,6 +1438,16 @@ pub(crate) struct ViewerState {
     pub(crate) input_events_sent: u64,
     pub(crate) input_events_sent_live: AtomicU64,
     pub(crate) input_seq: u64,
+    /// Keys and buttons held on the host. The view never reads it, so key and button
+    /// handlers stay `Tx::live_only()`.
+    pub(crate) remote_held: RemoteHeld,
+    /// Physical keys a local shortcut took on their first press. A key stays here until it
+    /// comes up, so its auto-repeats and its release never reach the host, whatever the
+    /// modifiers do in between. The view never reads it.
+    pub(crate) consumed_keys: Vec<PhysicalKeyCode>,
+    /// Everything sent to the input wire, in order (test observation only).
+    #[cfg(test)]
+    pub(crate) wire_log: Vec<WireInput>,
     pub(crate) host_source: HostSourceMode,
     pub(crate) host_target: Option<String>,
     pub(crate) peer_addr_input: TextEdit,
@@ -1012,6 +1499,10 @@ impl Default for ViewerState {
             input_events_sent: 0,
             input_events_sent_live: AtomicU64::new(0),
             input_seq: 0,
+            remote_held: RemoteHeld::default(),
+            consumed_keys: Vec::new(),
+            #[cfg(test)]
+            wire_log: Vec::new(),
             host_source: HostSourceMode::Display,
             host_target: None,
             peer_addr_input: TextEdit::new("192.168.0.65:24940"),
@@ -1041,6 +1532,9 @@ impl ViewerState {
     pub(crate) fn reset_viewer(&mut self) {
         self.status = ConnectionStatus::Waiting;
         self.video_peer_connected = false;
+        // The session these keys were held in is gone. A retired viewer released them on the
+        // host when it shut down. A disconnect goes through `release_all_remote` first.
+        self.remote_held.clear();
         self.cursor.clear_on_disconnect();
         self.seat_viewer = None;
         self.viewer_drops = None;
@@ -1359,6 +1853,9 @@ impl ViewerState {
     /// Forward an input event when `input_forwarding` is enabled (only incrementing `input_seq`
     /// for events actually dispatched). Updates the atomic live counter without mutating the
     /// HUD display snapshot so pointer/drag/wheel handlers remain `Tx::live_only()`.
+    ///
+    /// Keys and the mouse button go through [`Self::forward_key`] and [`Self::forward_button`],
+    /// which keep [`RemoteHeld`] in step with the host.
     pub(crate) fn send_input_kind(
         &mut self,
         kind: plugged_in_protocol::InputKind,
@@ -1373,17 +1870,211 @@ impl ViewerState {
         let ts = plugged_in_media::now_monotonic_us();
         let ev = InputEvent::new(seq, ts, kind, code, val_a, val_b);
         self.input_events_sent_live.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        self.wire_log.push(WireInput::Event { kind, code, val_a });
         if let Some(sess) = &self.session {
             sess.send(SessionCommand::ForwardInput(ev));
         }
     }
 
-    /// Safety invariant: ungated redundant `ReleaseAll` burst so `FocusLost`, disabling
-    /// forwarding, disconnect, or shutdown can NEVER strand remote held keys/modifiers.
-    pub(crate) fn send_release_all_ungated(&mut self) {
+    /// Forward one physical key edge and keep the host's key state symmetric. Returns whether
+    /// an event went out.
+    ///
+    /// A release is sent only for a key the host holds. The release of a key that a local
+    /// shortcut took, that went down before the canvas had focus, or that a `ReleaseAll`
+    /// already released, is dropped.
+    pub(crate) fn forward_key(&mut self, code: u16, pressed: bool) -> bool {
+        if pressed {
+            if !self.input_forwarding {
+                return false;
+            }
+            if self.remote_held.parked.contains(&code) {
+                // Auto-repeat of a parked modifier. It goes down again with the next real key.
+                return false;
+            }
+            self.press_parked_modifiers();
+            if !self.remote_held.keys.contains(&code) {
+                self.remote_held.keys.push(code);
+                self.remote_held.note_key_down(code);
+            }
+            self.send_input_kind(InputKind::KeyDown, code, 1, 0);
+            return true;
+        }
+        if let Some(i) = self.remote_held.parked.iter().position(|c| *c == code) {
+            self.remote_held.parked.swap_remove(i);
+            return false;
+        }
+        let Some(i) = self.remote_held.keys.iter().position(|c| *c == code) else {
+            return false;
+        };
+        self.remote_held.keys.swap_remove(i);
+        self.send_input_kind(InputKind::KeyUp, code, 0, 0);
+        true
+    }
+
+    /// Modifiers a local shortcut released on the host are still down on this keyboard. Press
+    /// them again before the next key, so `Cmd+I` then `C` with Cmd held is `Cmd+C` on the
+    /// host and never a bare `C`.
+    fn press_parked_modifiers(&mut self) {
+        let mut parked = std::mem::take(&mut self.remote_held.parked);
+        for code in parked.drain(..) {
+            self.remote_held.keys.push(code);
+            self.send_input_kind(InputKind::KeyDown, code, 1, 0);
+        }
+        self.remote_held.parked = parked;
+    }
+
+    /// Bring held and parked modifiers back in line with a `Modifiers` snapshot. Returns
+    /// whether a release went out.
+    ///
+    /// The `KeyUp` of a modifier can be lost. A held modifier then stays down on the host,
+    /// and a parked one goes down again in front of the next key. When a snapshot shows a
+    /// family going up, every key of that family is up: a held one is released on the host
+    /// and a parked one is forgotten. While the family stays down nothing changes, because
+    /// the snapshot does not say which side is still held.
+    ///
+    /// Keys are forwarded by position, and a local layout can give a modifier key another
+    /// family (`altwin:swap_alt_win`). So only a modifier whose own press raised its HID
+    /// family in a snapshot is reconciled. A key the layout maps elsewhere keeps waiting for
+    /// its own `KeyUp`.
+    pub(crate) fn reconcile_modifiers(&mut self, mods: Mods) -> bool {
+        let now = modifier_families(mods);
+        let held = &mut self.remote_held;
+        let before = std::mem::replace(&mut held.families_down, now);
+        let raised = now & !before;
+        if let Some(code) = held.last_modifier.take() {
+            if raised & modifier_family(code) != 0 {
+                held.confirmed |= modifier_bit(code);
+            } else if raised != 0 {
+                // Its press raised another family: this layout maps the key elsewhere.
+                held.confirmed &= !modifier_bit(code);
+            }
+        }
+        let went_up = before & !now;
+        if went_up == 0 {
+            return false;
+        }
+        let confirmed = held.confirmed;
+        let is_up = |code: u16| {
+            is_modifier_hid(code)
+                && confirmed & modifier_bit(code) != 0
+                && went_up & modifier_family(code) != 0
+        };
+        held.parked.retain(|code| !is_up(*code));
+        let released: Vec<u16> = held.keys.iter().copied().filter(|c| is_up(*c)).collect();
+        for code in &released {
+            self.forward_key(*code, false);
+        }
+        !released.is_empty()
+    }
+
+    /// Whether a local shortcut took `key` on its first press and the key is still down.
+    #[must_use]
+    pub(crate) fn key_consumed(&self, key: PhysicalKeyCode) -> bool {
+        self.consumed_keys.contains(&key)
+    }
+
+    /// A local shortcut took the first press of `key`. The key stays consumed until
+    /// [`Self::release_consumed_key`] sees it come up.
+    pub(crate) fn consume_key(&mut self, key: PhysicalKeyCode) {
+        if !self.consumed_keys.contains(&key) {
+            self.consumed_keys.push(key);
+        }
+    }
+
+    /// `key` came up, or went down again with no shortcut on it. Returns whether a shortcut
+    /// had taken it.
+    pub(crate) fn release_consumed_key(&mut self, key: PhysicalKeyCode) -> bool {
+        let Some(i) = self.consumed_keys.iter().position(|k| *k == key) else {
+            return false;
+        };
+        self.consumed_keys.swap_remove(i);
+        true
+    }
+
+    /// Press or release the primary mouse button on the host. Returns whether an event went
+    /// out. A release is sent only for a press the host holds.
+    pub(crate) fn forward_button(&mut self, pressed: bool) -> bool {
+        if pressed {
+            if !self.input_forwarding || self.remote_held.button {
+                return false;
+            }
+            self.remote_held.button = true;
+            self.send_input_kind(InputKind::MouseButton, 0, 1, 0);
+            return true;
+        }
+        if !std::mem::take(&mut self.remote_held.button) {
+            return false;
+        }
+        self.send_input_kind(InputKind::MouseButton, 0, 0, 0);
+        true
+    }
+
+    /// Ungated redundant `ReleaseAll` burst. Callers go through [`Self::release_all_remote`]
+    /// or [`Self::release_for_local_shortcut`] so [`RemoteHeld`] stays in step.
+    fn send_release_all_ungated(&mut self) {
+        #[cfg(test)]
+        self.wire_log.push(WireInput::ReleaseAll);
         if let Some(sess) = &self.session {
             sess.send(SessionCommand::ReleaseAllNow);
         }
+    }
+
+    /// Safety invariant: `FocusLost`, leaving the Viewer tab, disabling forwarding, or the
+    /// stream going away can NEVER strand held keys, modifiers or buttons on the host. Always
+    /// sends, whatever [`RemoteHeld`] believes.
+    pub(crate) fn release_all_remote(&mut self) {
+        self.remote_held.clear();
+        self.send_release_all_ungated();
+    }
+
+    /// A local shortcut is about to act and its key never reaches the host. When the host
+    /// already holds something (the shortcut's own modifiers), release it first. Returns
+    /// whether a `ReleaseAll` went out.
+    ///
+    /// The canvas keeps the keyboard, so modifiers that are still down are parked: their
+    /// release here is dropped, and they go down again in front of the next forwarded key.
+    pub(crate) fn release_for_local_shortcut(&mut self) -> bool {
+        if !self.remote_held.any() {
+            return false;
+        }
+        self.remote_held.park_modifiers();
+        self.send_release_all_ungated();
+        true
+    }
+
+    /// Switch the workspace tab. Leaving the Viewer unmounts the canvas, which can no longer
+    /// hear a release, so everything held on the host is released first.
+    pub(crate) fn set_tab(&mut self, tab: ShellTab) {
+        if self.tab == ShellTab::Viewer && tab != ShellTab::Viewer {
+            self.release_all_remote();
+        }
+        self.tab = tab;
+        self.sync_input_events_sent();
+    }
+
+    /// The window gained or lost focus. Losing it releases everything on the host at once,
+    /// whichever element had the keyboard.
+    pub(crate) fn on_window_focus(&mut self, focused: bool) {
+        if !focused {
+            self.on_keyboard_lost();
+        }
+    }
+
+    /// This window, or the canvas in it, lost the keyboard. Everything on the host is
+    /// released at once. No key that is down now reports its release here, so the keys a
+    /// shortcut took are forgotten too.
+    pub(crate) fn on_keyboard_lost(&mut self) {
+        self.consumed_keys.clear();
+        self.release_all_remote();
+    }
+
+    /// Window close or app quit. Runs the session's bounded exit teardown. Both hooks call
+    /// this and the second call does nothing (`None`).
+    pub(crate) fn teardown_for_exit(&mut self) -> Option<ExitTeardown> {
+        self.consumed_keys.clear();
+        self.remote_held.clear();
+        self.session.as_ref().and_then(SessionHandle::teardown)
     }
 
     /// Toggle input forwarding; turning forwarding OFF always fires an ungated `ReleaseAll`.
@@ -1391,7 +2082,7 @@ impl ViewerState {
         let was_enabled = self.input_forwarding;
         self.input_forwarding = enabled;
         if was_enabled && !enabled {
-            self.send_release_all_ungated();
+            self.release_all_remote();
         }
     }
 
@@ -1994,6 +2685,7 @@ mod tests {
             current: Arc::default(),
             generation: 0,
             drops: Arc::default(),
+            _stop_signal: StopSignal(Arc::default()),
         };
         let mut st = ViewerState::default();
         viewer.on_notice("network rebind #1".into());
@@ -2022,6 +2714,7 @@ mod tests {
             current: Arc::default(),
             generation: 0,
             drops: Arc::default(),
+            _stop_signal: StopSignal(Arc::default()),
         };
         st.viewer_drops = Some(Arc::clone(&viewer.drops));
         viewer.on_drop_event("wire_whole_frame_lost", 0, Some(1), "");
@@ -2131,6 +2824,268 @@ mod tests {
             st.export_flight_bundle(),
             PathBuf::from("/tmp/viewer.flight.bundle.json")
         );
+    }
+
+    const CMD: u16 = hid::KEY_LEFT_GUI as u16;
+    const SHIFT: u16 = hid::KEY_LEFT_SHIFT as u16;
+    const KEY_A: u16 = hid::KEY_A as u16;
+    const KEY_C: u16 = hid::KEY_C as u16;
+    const KEY_I: u16 = hid::KEY_I as u16;
+
+    #[test]
+    fn tab_switch_and_window_focus_loss_release_everything_at_once() {
+        let mut st = ViewerState::scene_viewer_live();
+        assert!(st.forward_key(SHIFT, true));
+        assert!(st.forward_key(KEY_A, true));
+        assert!(st.forward_button(true));
+        assert!(st.remote_held.key_down(SHIFT) && st.remote_held.button_down());
+        st.wire_log.clear();
+
+        // Leaving the Viewer unmounts the canvas: one ReleaseAll, before the tab changes.
+        st.set_tab(ShellTab::Topology);
+        assert_eq!(st.tab, ShellTab::Topology);
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+        assert!(!st.remote_held.any());
+
+        // The physical releases that follow have nothing left to release on the host.
+        assert!(!st.forward_key(KEY_A, false));
+        assert!(!st.forward_key(SHIFT, false));
+        assert!(!st.forward_button(false));
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+
+        // Moving between other tabs, or back to the Viewer, sends nothing.
+        st.set_tab(ShellTab::Peers);
+        st.set_tab(ShellTab::Viewer);
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+
+        // Window focus loss releases at once, held keys or not. Focus gain sends nothing.
+        assert!(st.forward_key(KEY_A, true));
+        st.wire_log.clear();
+        st.on_window_focus(false);
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+        assert!(!st.remote_held.any());
+        st.on_window_focus(true);
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+        st.on_window_focus(false);
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll, WireInput::ReleaseAll]);
+    }
+
+    #[test]
+    fn local_shortcut_releases_forwarded_modifiers_and_never_leaks_an_unpaired_edge() {
+        // Cmd goes to the host, then Cmd+I is taken locally.
+        let mut st = ViewerState::scene_viewer_live();
+        assert!(st.forward_key(CMD, true));
+        assert!(st.release_for_local_shortcut());
+        assert_eq!(
+            st.wire_log,
+            [WireInput::key_down(CMD), WireInput::ReleaseAll]
+        );
+        assert!(!st.remote_held.any());
+        assert!(
+            !st.release_for_local_shortcut(),
+            "auto-repeat of the shortcut has nothing left to release"
+        );
+        // I comes up, then Cmd: the host has no press for either, so neither is sent.
+        assert!(!st.forward_key(KEY_I, false));
+        assert!(!st.forward_key(CMD, false));
+        assert_eq!(st.wire_log.len(), 2);
+
+        // Cmd stays down after the shortcut and C follows: the host must see Cmd+C, never a
+        // bare C, and every press gets exactly one release.
+        st.wire_log.clear();
+        assert!(st.forward_key(CMD, true));
+        assert!(st.release_for_local_shortcut());
+        assert!(!st.forward_key(KEY_I, false));
+        assert!(st.forward_key(KEY_C, true));
+        assert!(st.forward_key(KEY_C, false));
+        assert!(st.forward_key(CMD, false));
+        assert_eq!(
+            st.wire_log,
+            [
+                WireInput::key_down(CMD),
+                WireInput::ReleaseAll,
+                WireInput::key_down(CMD),
+                WireInput::key_down(KEY_C),
+                WireInput::key_up(KEY_C),
+                WireInput::key_up(CMD),
+            ]
+        );
+        assert!(!st.remote_held.any());
+
+        // A non-modifier held through the shortcut is released by the ReleaseAll and is not
+        // pressed again; its own release is dropped.
+        st.wire_log.clear();
+        assert!(st.forward_key(KEY_A, true));
+        assert!(st.forward_key(CMD, true));
+        assert!(st.release_for_local_shortcut());
+        assert!(!st.forward_key(KEY_A, false));
+        assert!(!st.forward_key(CMD, false));
+        assert_eq!(
+            st.wire_log,
+            [
+                WireInput::key_down(KEY_A),
+                WireInput::key_down(CMD),
+                WireInput::ReleaseAll,
+            ]
+        );
+
+        // Nothing was forwarded (forwarding is off): the shortcut sends no ReleaseAll.
+        st.set_input_forwarding(false);
+        st.wire_log.clear();
+        assert!(!st.forward_key(CMD, true));
+        assert!(!st.release_for_local_shortcut());
+        assert!(!st.forward_key(CMD, false));
+        assert!(st.wire_log.is_empty());
+    }
+
+    #[test]
+    fn modifier_snapshot_reconciles_only_keys_that_raised_their_own_family() {
+        const ALT: u16 = hid::KEY_LEFT_ALT as u16;
+        let alt = Mods {
+            alt: true,
+            ..Mods::default()
+        };
+        let logo = Mods {
+            logo: true,
+            ..Mods::default()
+        };
+        let alt_and_logo = Mods { alt: true, ..logo };
+
+        // Plain layout: the Alt key raises `alt`. Its KeyUp is lost, and the snapshot that
+        // shows `alt` up releases it on the host.
+        let mut st = ViewerState::scene_viewer_live();
+        assert!(st.forward_key(ALT, true));
+        assert!(!st.reconcile_modifiers(alt));
+        assert!(st.reconcile_modifiers(Mods::default()));
+        assert_eq!(
+            st.wire_log,
+            [WireInput::key_down(ALT), WireInput::key_up(ALT)]
+        );
+        assert!(!st.remote_held.any());
+
+        // `altwin:swap_alt_win`: here the Alt key raises `logo` and the Super key raises
+        // `alt`. Keys go to the host by position, so a family going up says nothing about
+        // them. The Alt key comes up, `logo` goes up, and the Super key the host holds as
+        // Left GUI must stay down.
+        st.wire_log.clear();
+        assert!(st.forward_key(ALT, true));
+        assert!(!st.reconcile_modifiers(logo));
+        assert!(st.forward_key(CMD, true));
+        assert!(!st.reconcile_modifiers(alt_and_logo));
+        assert!(st.forward_key(ALT, false));
+        assert!(!st.reconcile_modifiers(alt));
+        assert!(st.remote_held.key_down(CMD));
+        assert!(st.forward_key(CMD, false));
+        assert!(!st.reconcile_modifiers(Mods::default()));
+        assert_eq!(
+            st.wire_log,
+            [
+                WireInput::key_down(ALT),
+                WireInput::key_down(CMD),
+                WireInput::key_up(ALT),
+                WireInput::key_up(CMD),
+            ]
+        );
+    }
+
+    #[test]
+    fn losing_the_keyboard_forgets_shortcut_keys_and_releases_the_host() {
+        let mut st = ViewerState::scene_viewer_live();
+        st.consume_key(PhysicalKeyCode::KeyI);
+        st.consume_key(PhysicalKeyCode::KeyI);
+        assert!(st.key_consumed(PhysicalKeyCode::KeyI));
+        assert!(st.forward_key(KEY_A, true));
+        st.wire_log.clear();
+
+        // No key that is down now reports its release to this window.
+        st.on_window_focus(false);
+        assert!(!st.key_consumed(PhysicalKeyCode::KeyI));
+        assert!(!st.release_consumed_key(PhysicalKeyCode::KeyI));
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+        assert!(!st.remote_held.any());
+    }
+
+    #[test]
+    fn viewer_stopped_latch_closes_when_the_viewer_threads_let_go_of_their_host() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let stopped = Arc::new(ViewerStopped::default());
+        let adapter: Arc<dyn ScreenShareHost> = Arc::new(ScopedViewer {
+            sink: Arc::new(ViewerTestSink),
+            post_notice: Box::new(|_| {}),
+            current: Arc::default(),
+            generation: 0,
+            drops: Arc::default(),
+            _stop_signal: StopSignal(Arc::clone(&stopped)),
+        });
+        // The stand-in viewer thread holds the adapter until it ends, as the viewer thread
+        // and its decode thread do.
+        let (end, ended) = mpsc::channel::<()>();
+        let viewer_thread = std::thread::spawn(move || {
+            let _ = ended.recv();
+            drop(adapter);
+        });
+        let (report, joined) = mpsc::channel();
+        let waiter = {
+            let stopped = Arc::clone(&stopped);
+            std::thread::spawn(move || {
+                stopped.wait();
+                let _ = report.send(());
+            })
+        };
+
+        // Nothing but the end of the viewer thread closes the latch.
+        assert!(joined.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(!stopped.is_stopped());
+        end.send(()).expect("end the viewer thread");
+        joined
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the wait ends with the viewer thread");
+        assert!(stopped.is_stopped());
+        viewer_thread.join().expect("viewer thread");
+        waiter.join().expect("waiter");
+        // A later wait returns at once.
+        stopped.wait();
+    }
+
+    #[test]
+    fn button_release_is_sent_once_and_only_for_a_press_the_host_holds() {
+        let mut st = ViewerState::scene_viewer_live();
+        assert!(!st.forward_button(false), "no press on the host yet");
+        assert!(st.forward_button(true));
+        assert!(st.forward_button(false));
+        assert!(!st.forward_button(false));
+        assert_eq!(
+            st.wire_log,
+            [WireInput::button(true), WireInput::button(false)]
+        );
+
+        // Turning forwarding off mid-drag releases with ReleaseAll, and the late Up is dropped.
+        st.wire_log.clear();
+        assert!(st.forward_button(true));
+        st.set_input_forwarding(false);
+        assert!(!st.forward_button(false));
+        assert_eq!(
+            st.wire_log,
+            [WireInput::button(true), WireInput::ReleaseAll]
+        );
+
+        // A disconnect forgets what was held: the old session released it on shutdown.
+        st.set_input_forwarding(true);
+        assert!(st.forward_button(true));
+        assert!(st.forward_key(KEY_A, true));
+        st.reset_viewer();
+        assert!(!st.remote_held.any());
+    }
+
+    #[test]
+    fn exit_teardown_is_a_no_op_twice_without_a_session() {
+        let mut st = ViewerState::scene_viewer_live();
+        assert!(st.forward_key(KEY_A, true));
+        assert!(st.teardown_for_exit().is_none(), "on_close in fixture mode");
+        assert!(st.teardown_for_exit().is_none(), "on_quit in fixture mode");
+        assert!(!st.remote_held.any());
     }
 
     #[test]
