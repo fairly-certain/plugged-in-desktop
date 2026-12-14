@@ -107,6 +107,7 @@ impl ConnectionStatus {
     }
 
     /// `true` while a stream is attached and the viewer canvas shows it.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn has_stream(self) -> bool {
         matches!(self, Self::Live | Self::IdleSkipping | Self::Degraded)
@@ -1588,6 +1589,12 @@ impl ScreenShareHost for ScopedViewer {
             on_disconnect(addr, reason);
         } else {
             self.sink.on_peer_disconnected(addr);
+        }
+    }
+
+    fn on_recovery_state(&self, status: plugged_in_session::RecoveryStatus) {
+        if self.active() {
+            self.sink.on_recovery_state(status);
         }
     }
 
@@ -3225,6 +3232,7 @@ impl ViewerState {
     ///
     /// A stats tick never calls this: telemetry that trails a lost session says nothing
     /// about a new one.
+    #[cfg(test)]
     pub(crate) fn note_connected(&mut self) {
         self.note_connected_for_scope(&ViewerScope::shared());
     }
@@ -5486,7 +5494,8 @@ mod tests {
 
         // Through the viewer state: Dismiss, a stop and a connected stream each revoke the
         // request that is in flight.
-        let ends: [(&str, fn(&mut ViewerState)); 3] = [
+        type StateAction = fn(&mut ViewerState);
+        let ends: [(&str, StateAction); 3] = [
             ("Dismiss", ViewerState::dismiss_disconnect),
             ("Stop Screen Share", ViewerState::stop_seat_screen_session),
             ("a connected stream", ViewerState::note_connected),
@@ -5587,15 +5596,7 @@ mod tests {
 
     #[test]
     fn early_peer_connected_from_starting_reconnect_viewer_does_not_revoke_its_own_window() {
-        let rt = rune::TestRuntime::new(ViewerState::scene_viewer_live(), |_, _| rune::el());
-        let bridge = Arc::new(Mutex::new(RuneVideoBridge::without_wgpu()));
-        let host = RuneScreenShareHost::new(
-            NativeSurface::new(),
-            bridge,
-            rt.handle(),
-            ViewerScope::shared(),
-        );
-        let session = SessionHandle::new(rt.handle(), host);
+        let session = test_session("early-peer-connect-reconnect-window");
 
         let window = session.open_reconnect_window(7);
         let starting_gen = session

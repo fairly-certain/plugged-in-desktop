@@ -571,7 +571,7 @@ mod tests {
             )?;
             assert_eq!(peer.read(&mut [0])?, 0);
         }
-        for ack in [b'E', b'T', b'?'] {
+        for ack in *b"ET?" {
             let (agent, mut peer) = UnixStream::pair()?;
             let mut replied = false;
             let result = authorise(

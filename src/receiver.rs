@@ -337,6 +337,7 @@ pub(crate) fn apply_stats_update_with_push_errors(
 
     let link_status = match stats.status {
         SessionLinkStatus::Waiting => ConnectionStatus::Waiting,
+        SessionLinkStatus::Reconnecting => ConnectionStatus::Reconnecting,
         SessionLinkStatus::Live => ConnectionStatus::Live,
         SessionLinkStatus::IdleSkipping => ConnectionStatus::IdleSkipping,
         SessionLinkStatus::Degraded => ConnectionStatus::Degraded,
@@ -670,10 +671,6 @@ pub(crate) fn peer_connected_update(
 
 /// Progress of a recovery that keeps the session (a path or pin change), as its owner reports
 /// it.
-#[allow(
-    dead_code,
-    reason = "reported by the pin-cascade recovery owner (wired in Phase 5b)"
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RecoveryStatus {
     /// Attempt `attempt` of `max_attempts` is running (`max_attempts == 0`: no known limit).
@@ -690,6 +687,35 @@ pub(crate) enum RecoveryStatus {
     Disconnected { reason: String },
 }
 
+impl RecoveryStatus {
+    pub(crate) fn from_session(status: plugged_in_session::RecoveryStatus) -> Option<Self> {
+        use plugged_in_session::RecoveryPhase;
+        match status.phase {
+            RecoveryPhase::Reconnecting => Some(Self::Reconnecting {
+                attempt: status.attempt,
+                max_attempts: status.max_attempts,
+                next_retry_ms: status.next_retry_ms,
+                reason: status.reason,
+            }),
+            RecoveryPhase::AwaitingFirstFrame => Some(Self::Reconnecting {
+                attempt: status.attempt,
+                max_attempts: status.max_attempts,
+                next_retry_ms: None,
+                reason: status
+                    .reason
+                    .or_else(|| Some("Awaiting fresh video frame".into())),
+            }),
+            RecoveryPhase::Recovered => Some(Self::Live),
+            RecoveryPhase::FailedTerminal => Some(Self::Disconnected {
+                reason: status
+                    .reason
+                    .unwrap_or_else(|| "Screen recovery exhausted".into()),
+            }),
+            RecoveryPhase::Idle | RecoveryPhase::Cancelled => None,
+        }
+    }
+}
+
 /// The queued UI update for a recovery report of the viewer in `scope`. Returns whether the
 /// view must re-run.
 ///
@@ -700,10 +726,6 @@ pub(crate) enum RecoveryStatus {
 /// `Reconnecting` it finds. It never revives a session that was stopped or lost in the
 /// meantime. A report queued by a viewer that has since been replaced changes nothing, and
 /// neither does one for a session the user dismissed.
-#[allow(
-    dead_code,
-    reason = "queued by the pin-cascade recovery owner (wired in Phase 5b)"
-)]
 pub(crate) fn recovery_status_update(
     scope: ViewerScope,
     status: RecoveryStatus,
@@ -949,6 +971,13 @@ impl ScreenShareHost for RuneScreenShareHost {
         self.surface.clear();
         let update = disconnect_update(self.scope.clone(), listen_addr, reason, None);
         self.handle.update(move |st, _tx| update(st));
+    }
+
+    fn on_recovery_state(&self, status: plugged_in_session::RecoveryStatus) {
+        if let Some(mapped) = RecoveryStatus::from_session(status) {
+            let update = recovery_status_update(self.scope.clone(), mapped);
+            self.handle.update_if(move |st, _tx| update(st));
+        }
     }
 
     fn on_stats(&self, stats: SessionStats) {
@@ -3632,7 +3661,8 @@ mod tests {
             st
         };
 
-        let put_aside: [(&str, fn(&mut ViewerState)); 3] = [
+        type StateAction = fn(&mut ViewerState);
+        let put_aside: [(&str, StateAction); 3] = [
             ("Dismiss", ViewerState::dismiss_disconnect),
             ("Stop Session", ViewerState::stop_seat_session),
             ("Stop Screen Share", ViewerState::stop_seat_screen_session),
