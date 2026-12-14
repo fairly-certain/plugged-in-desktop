@@ -14,7 +14,7 @@ use plugged_in_protocol::{
     SeatReadiness,
 };
 use rune::{
-    ColorScheme, Cx, Drag, El, GesturePhase, KeyEvent, Phase, PhysicalInput, PhysicalKeyCode,
+    ColorScheme, Cx, Drag, El, GesturePhase, KeyEvent, Mods, Phase, PhysicalInput, PhysicalKeyCode,
     PointerEvent, SurfaceFit, Tx, WheelEvent, col, el, row, text,
 };
 use rune_kit::{Button, ButtonVariant, TextInput};
@@ -40,21 +40,21 @@ pub(crate) fn handle_shortcut(state: &mut ViewerState, ev: &KeyEvent, tx: &mut T
     if tx.key_repeat() {
         return false;
     }
+    // `set_tab` releases everything held on the host before the canvas unmounts.
     if ev.is_command('1') {
-        state.tab = ShellTab::Viewer;
+        state.set_tab(ShellTab::Viewer);
         return true;
     }
     if ev.is_command('2') {
-        state.tab = ShellTab::Topology;
+        state.set_tab(ShellTab::Topology);
         return true;
     }
     if ev.is_command('3') {
-        state.tab = ShellTab::Peers;
-        state.sync_input_events_sent();
+        state.set_tab(ShellTab::Peers);
         return true;
     }
     if ev.is_command('4') {
-        state.tab = ShellTab::Onboarding;
+        state.set_tab(ShellTab::Onboarding);
         return true;
     }
     if ev.is_command('i') {
@@ -198,10 +198,7 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
                 } else {
                     ButtonVariant::Neutral
                 })
-                .on_press(move |s: &mut ViewerState| {
-                    s.tab = tab;
-                    s.sync_input_events_sent();
-                })
+                .on_press(move |s: &mut ViewerState| s.set_tab(tab))
                 .build(p.k)
                 .key(tab.key()),
         );
@@ -664,61 +661,100 @@ fn hardware_cursor_overlay(state: &ViewerState, p: Paint) -> Option<El> {
     )
 }
 
+/// A diagnostic shortcut the focused viewer canvas keeps for itself. Its key never reaches
+/// the host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalShortcut {
+    ToggleHud,
+    ToggleWaterfall,
+    /// `r` / `n` / `k` / `x` / `e`, as [`apply_stress_hotkey`] takes them.
+    Stress(char),
+    DumpFlightRecorder,
+}
+
+/// The local shortcut on `key` with `mods` held: `Cmd` (macOS) or `Ctrl` (elsewhere) with `I`,
+/// or with `Shift` and one of `L`, `R`, `N`, `K`, `X`, `E`, `D`.
+fn local_shortcut(key: PhysicalKeyCode, mods: Mods) -> Option<LocalShortcut> {
+    let local_mod = if cfg!(target_os = "macos") {
+        mods.cmd
+    } else {
+        mods.ctrl
+    };
+    if !local_mod {
+        return None;
+    }
+    if key == PhysicalKeyCode::KeyI {
+        return Some(LocalShortcut::ToggleHud);
+    }
+    if !mods.shift {
+        return None;
+    }
+    match key {
+        PhysicalKeyCode::KeyL => Some(LocalShortcut::ToggleWaterfall),
+        PhysicalKeyCode::KeyR => Some(LocalShortcut::Stress('r')),
+        PhysicalKeyCode::KeyN => Some(LocalShortcut::Stress('n')),
+        PhysicalKeyCode::KeyK => Some(LocalShortcut::Stress('k')),
+        PhysicalKeyCode::KeyX => Some(LocalShortcut::Stress('x')),
+        PhysicalKeyCode::KeyE => Some(LocalShortcut::Stress('e')),
+        PhysicalKeyCode::KeyD => Some(LocalShortcut::DumpFlightRecorder),
+        _ => None,
+    }
+}
+
+fn apply_local_shortcut(state: &mut ViewerState, shortcut: LocalShortcut) {
+    match shortcut {
+        LocalShortcut::ToggleHud => {
+            state.show_hud = !state.show_hud;
+            state.sync_input_events_sent();
+        }
+        LocalShortcut::ToggleWaterfall => state.waterfall.toggle(),
+        LocalShortcut::Stress(key) => {
+            let _ = apply_stress_hotkey(state, key);
+        }
+        LocalShortcut::DumpFlightRecorder => {
+            let _ = state.dump_flight_recorder("manual_hotkey");
+        }
+    }
+}
+
 fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx: &mut Tx) -> bool {
     match ev {
         PhysicalInput::Key {
-            key, pressed, mods, ..
+            key,
+            pressed,
+            mods,
+            repeat,
+            ..
         } => {
-            // Intercept local Cmd+I (macOS) / Ctrl+I (non-macOS) HUD toggle on key-down only
-            // so we never strobe on auto-repeat or swallow an unrelated release of `I`.
-            let local_hud_mod = if cfg!(target_os = "macos") {
-                mods.cmd
-            } else {
-                mods.ctrl
-            };
-            if *pressed && local_hud_mod && *key == PhysicalKeyCode::KeyI {
-                if !tx.key_repeat() {
-                    state.show_hud = !state.show_hud;
-                    state.sync_input_events_sent();
-                }
-                return true;
-            }
-            if *pressed && local_hud_mod && mods.shift && *key == PhysicalKeyCode::KeyL {
-                if !tx.key_repeat() {
-                    state.waterfall.toggle();
-                }
-                return true;
-            }
-            if *pressed && local_hud_mod && mods.shift {
-                let stress_key = match key {
-                    PhysicalKeyCode::KeyR => Some('r'),
-                    PhysicalKeyCode::KeyN => Some('n'),
-                    PhysicalKeyCode::KeyK => Some('k'),
-                    PhysicalKeyCode::KeyX => Some('x'),
-                    PhysicalKeyCode::KeyE => Some('e'),
-                    _ => None,
-                };
-                if let Some(c) = stress_key {
-                    if !tx.key_repeat() {
-                        let _ = apply_stress_hotkey(state, c);
-                    }
+            // Who gets a key is decided on its first press and holds until the key comes up.
+            // The modifiers can change while it repeats: letting go of Cmd/Ctrl must not
+            // turn the repeats of a shortcut key into typing on the host, and pressing
+            // Cmd/Ctrl must not turn the repeats of a typed key into a shortcut.
+            if *pressed && !*repeat {
+                if let Some(shortcut) = local_shortcut(*key, *mods) {
+                    state.consume_key(*key);
+                    // The shortcut's modifiers went to the host when they were pressed.
+                    // Release them before acting, so the host is not left with
+                    // Cmd/Ctrl/Shift down and no key to go with them.
+                    state.release_for_local_shortcut();
+                    apply_local_shortcut(state, shortcut);
                     return true;
                 }
-            }
-            if *pressed && local_hud_mod && mods.shift && *key == PhysicalKeyCode::KeyD {
-                if !tx.key_repeat() {
-                    let _ = state.dump_flight_recorder("manual_hotkey");
-                }
+                // A new press with no shortcut on it belongs to the host, even when the
+                // release of an earlier shortcut on this key was never seen.
+                state.release_consumed_key(*key);
+            } else if (*pressed && state.key_consumed(*key))
+                || (!*pressed && state.release_consumed_key(*key))
+            {
+                // A repeat or the release of a key a shortcut took. The host never saw it
+                // go down.
+                tx.live_only();
                 return true;
             }
             if let Some(hid_code) = keycode_to_hid(*key) {
-                let kind = if *pressed {
-                    InputKind::KeyDown
-                } else {
-                    InputKind::KeyUp
-                };
-                let val_a = i32::from(*pressed);
-                state.send_input_kind(kind, u16::from(hid_code), val_a, 0);
+                // `forward_key` drops a release the host has no press for, such as one a
+                // `ReleaseAll` already released.
+                state.forward_key(u16::from(hid_code), *pressed);
                 tx.live_only();
                 return true;
             }
@@ -726,11 +762,44 @@ fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx:
         }
         PhysicalInput::FocusLost => {
             // Safety invariant: always send an ungated redundant ReleaseAll burst on FocusLost!
-            state.send_release_all_ungated();
+            state.on_keyboard_lost();
             tx.live_only();
             true
         }
-        PhysicalInput::Modifiers(_) => false,
+        PhysicalInput::Modifiers(mods) => {
+            // The snapshot is the only word on a modifier whose `KeyUp` was lost. Others may
+            // want it too, so it is not consumed.
+            state.reconcile_modifiers(*mods);
+            false
+        }
+    }
+}
+
+/// Primary-button gesture on the viewer canvas.
+fn handle_viewer_drag(state: &mut ViewerState, d: &Drag) {
+    match d.phase {
+        Phase::Down => {
+            // The host cursor goes under the press first, then the button goes down. A press
+            // can arrive with no pointer move before it (the click that activates the window).
+            // A press on the letterbox bars has no host position and is not forwarded.
+            if let Some((_, _, ax, ay)) = local_to_stream_norm(
+                d.x,
+                d.y,
+                state.viewport_size[0],
+                state.viewport_size[1],
+                state.telemetry.width,
+                state.telemetry.height,
+            ) {
+                state.send_input_kind(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
+                state.forward_button(true);
+            }
+        }
+        // Up also ends a cancelled gesture (the window lost focus, the pointer was taken
+        // away), so the button the host holds always comes up.
+        Phase::Up => {
+            state.forward_button(false);
+        }
+        Phase::Move => {}
     }
 }
 
@@ -834,11 +903,7 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
             }
         })
         .on_drag(|s: &mut ViewerState, d: &mut Drag, tx: &mut Tx| {
-            match d.phase {
-                Phase::Down => s.send_input_kind(InputKind::MouseButton, 0, 1, 0),
-                Phase::Up => s.send_input_kind(InputKind::MouseButton, 0, 0, 0),
-                Phase::Move => {}
-            }
+            handle_viewer_drag(s, d);
             tx.live_only();
         })
         .on_wheel(|s: &mut ViewerState, w: WheelEvent, tx: &mut Tx| {
@@ -1862,6 +1927,7 @@ pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::state::WireInput;
     use rune::{Env, Runtime};
 
     #[test]
@@ -2347,6 +2413,527 @@ mod tests {
         let _ = rt_peers.frame(0.0);
         assert!(rt_peers.find("kvm-accessibility-banner").is_some());
         assert!(rt_peers.find("kvm-grant-accessibility").is_some());
+    }
+
+    fn key_event(key: PhysicalKeyCode, pressed: bool, repeat: bool, mods: Mods) -> PhysicalInput {
+        PhysicalInput::Key {
+            key,
+            mods,
+            pressed,
+            repeat,
+            text: None,
+            consumed_mods: Mods::default(),
+        }
+    }
+
+    /// The first press of `key`, or its release.
+    fn physical_key(key: PhysicalKeyCode, pressed: bool, mods: Mods) -> PhysicalInput {
+        key_event(key, pressed, false, mods)
+    }
+
+    /// One auto-repeat of `key`, which is still held.
+    fn repeated_key(key: PhysicalKeyCode, mods: Mods) -> PhysicalInput {
+        key_event(key, true, true, mods)
+    }
+
+    /// The Command key of this platform: ⌘ on macOS, Ctrl elsewhere.
+    fn command_key() -> PhysicalKeyCode {
+        if cfg!(target_os = "macos") {
+            PhysicalKeyCode::SuperLeft
+        } else {
+            PhysicalKeyCode::ControlLeft
+        }
+    }
+
+    /// What Rune reports while only Command is held: `cmd` with `logo` on macOS, `cmd` with
+    /// `ctrl` elsewhere.
+    fn command_mods() -> Mods {
+        if cfg!(target_os = "macos") {
+            Mods {
+                cmd: true,
+                logo: true,
+                ..Mods::default()
+            }
+        } else {
+            Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            }
+        }
+    }
+
+    const SHIFT: Mods = Mods {
+        shift: true,
+        cmd: false,
+        alt: false,
+        ctrl: false,
+        logo: false,
+    };
+
+    fn with_shift(mods: Mods) -> Mods {
+        Mods {
+            shift: true,
+            ..mods
+        }
+    }
+
+    fn hid_of(key: PhysicalKeyCode) -> u16 {
+        u16::from(keycode_to_hid(key).expect("mapped key"))
+    }
+
+    fn key_ups(rt: &Runtime<ViewerState>) -> usize {
+        rt.state
+            .wire_log
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e,
+                    WireInput::Event {
+                        kind: InputKind::KeyUp,
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
+    /// A viewer with the canvas mounted and focused by one finished click, and an empty wire
+    /// log. Returns the canvas centre.
+    fn focused_viewer(state: ViewerState) -> (Runtime<ViewerState>, f32, f32) {
+        let mut rt = Runtime::new(state, view, (1280.0, 780.0), Env::new(true, 2.0));
+        let _ = rt.frame(0.0);
+        let (cx, cy) = rt.find("viewer-capture").expect("viewer-capture mounted");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        let _ = rt.frame(1.0 / 60.0);
+        assert!(
+            !rt.state.remote_held.any(),
+            "a finished click leaves nothing held on the host"
+        );
+        rt.state.wire_log.clear();
+        (rt, cx, cy)
+    }
+
+    /// Deliver one physical event to the focused canvas.
+    fn send(rt: &mut Runtime<ViewerState>, event: PhysicalInput) {
+        rt.physical_input(event);
+        let _ = rt.frame(1.0 / 60.0);
+    }
+
+    /// One edge of a modifier key as the host delivers it: the key event, which still
+    /// carries the modifiers held before it, then the snapshot of the modifiers held after.
+    fn modifier_edge(
+        rt: &mut Runtime<ViewerState>,
+        key: PhysicalKeyCode,
+        pressed: bool,
+        before: Mods,
+        after: Mods,
+    ) {
+        send(rt, physical_key(key, pressed, before));
+        send(rt, PhysicalInput::Modifiers(after));
+    }
+
+    #[test]
+    fn intercepted_hud_shortcut_releases_its_modifier_and_sends_no_unpaired_key_up() {
+        let (mut rt, _, _) = focused_viewer(ViewerState::scene_viewer_live());
+        let command = hid_of(command_key());
+        let none = Mods::default();
+        let hud_before = rt.state.show_hud;
+
+        // The modifier goes down first and is forwarded, as any key is.
+        modifier_edge(&mut rt, command_key(), true, none, command_mods());
+        assert_eq!(rt.state.wire_log, [WireInput::key_down(command)]);
+
+        // `I` is taken locally. The host is released before the HUD toggles.
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyI, true, command_mods()),
+        );
+        assert_ne!(rt.state.show_hud, hud_before, "the shortcut still acts");
+        assert_eq!(
+            rt.state.wire_log,
+            [WireInput::key_down(command), WireInput::ReleaseAll]
+        );
+
+        // `I` and the modifier come up: the host has no press left for either.
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyI, false, command_mods()),
+        );
+        modifier_edge(&mut rt, command_key(), false, command_mods(), none);
+        assert_eq!(
+            rt.state.wire_log,
+            [WireInput::key_down(command), WireInput::ReleaseAll],
+            "no KeyUp without a KeyDown reaches the host"
+        );
+        assert!(!rt.state.remote_held.any());
+        assert!(rt.state.consumed_keys.is_empty());
+    }
+
+    #[test]
+    fn shortcut_key_stays_local_while_it_repeats_after_its_modifier_comes_up() {
+        let (mut rt, _, _) = focused_viewer(ViewerState::scene_viewer_live());
+        let command = hid_of(command_key());
+        let key_i = hid_of(PhysicalKeyCode::KeyI);
+        let none = Mods::default();
+        let hud_before = rt.state.show_hud;
+
+        modifier_edge(&mut rt, command_key(), true, none, command_mods());
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyI, true, command_mods()),
+        );
+        let hud_toggled = rt.state.show_hud;
+        assert_ne!(hud_toggled, hud_before);
+        let taken = [WireInput::key_down(command), WireInput::ReleaseAll];
+        assert_eq!(rt.state.wire_log, taken);
+
+        // `I` repeats with Command still down: the shortcut does not strobe.
+        send(&mut rt, repeated_key(PhysicalKeyCode::KeyI, command_mods()));
+        assert_eq!(rt.state.show_hud, hud_toggled);
+
+        // Command comes up first. `I` is still held and keeps repeating, now with no
+        // modifier: the host must not see it typed.
+        modifier_edge(&mut rt, command_key(), false, command_mods(), none);
+        for _ in 0..3 {
+            send(&mut rt, repeated_key(PhysicalKeyCode::KeyI, none));
+        }
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyI, false, none));
+        assert_eq!(
+            rt.state.wire_log, taken,
+            "no repeat and no release of the shortcut key reaches the host"
+        );
+        assert_eq!(rt.state.show_hud, hud_toggled);
+        assert!(!rt.state.remote_held.any());
+        assert!(rt.state.consumed_keys.is_empty());
+
+        // The next press of `I` is a new decision: with no modifier it is typed.
+        rt.state.wire_log.clear();
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyI, true, none));
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyI, false, none));
+        assert_eq!(
+            rt.state.wire_log,
+            [WireInput::key_down(key_i), WireInput::key_up(key_i)]
+        );
+    }
+
+    #[test]
+    fn typed_key_stays_on_the_host_while_it_repeats_after_the_modifier_goes_down() {
+        let (mut rt, _, _) = focused_viewer(ViewerState::scene_viewer_live());
+        let command = hid_of(command_key());
+        let key_i = hid_of(PhysicalKeyCode::KeyI);
+        let none = Mods::default();
+        let hud_before = rt.state.show_hud;
+
+        // `I` is typed and repeats on the host.
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyI, true, none));
+        send(&mut rt, repeated_key(PhysicalKeyCode::KeyI, none));
+        // Command goes down while `I` is still repeating. The repeats now carry Command, but
+        // this press of `I` was the host's: no shortcut, and nothing is released.
+        modifier_edge(&mut rt, command_key(), true, none, command_mods());
+        send(&mut rt, repeated_key(PhysicalKeyCode::KeyI, command_mods()));
+        assert_eq!(rt.state.show_hud, hud_before, "a repeat starts no shortcut");
+        assert!(
+            !rt.state.wire_log.contains(&WireInput::ReleaseAll),
+            "nothing is released under a key the host holds: {:?}",
+            rt.state.wire_log
+        );
+        assert!(rt.state.remote_held.key_down(key_i));
+        assert!(rt.state.remote_held.key_down(command));
+        assert!(rt.state.consumed_keys.is_empty());
+
+        // Both come up and each press gets exactly one release.
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyI, false, command_mods()),
+        );
+        modifier_edge(&mut rt, command_key(), false, command_mods(), none);
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::key_down(key_i),
+                WireInput::key_down(key_i),
+                WireInput::key_down(command),
+                WireInput::key_down(key_i),
+                WireInput::key_up(key_i),
+                WireInput::key_up(command),
+            ]
+        );
+        assert!(!rt.state.remote_held.any());
+    }
+
+    #[test]
+    fn lost_modifier_key_up_is_reconciled_from_the_modifier_snapshot() {
+        let (mut rt, _, _) = focused_viewer(ViewerState::scene_viewer_live());
+        let command = hid_of(command_key());
+        let shift = hid_of(PhysicalKeyCode::ShiftLeft);
+        let key_a = hid_of(PhysicalKeyCode::KeyA);
+        let key_c = hid_of(PhysicalKeyCode::KeyC);
+        let none = Mods::default();
+
+        // Command is parked by the HUD shortcut and then comes up, but its KeyUp is lost.
+        // Only the snapshot says so.
+        modifier_edge(&mut rt, command_key(), true, none, command_mods());
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyI, true, command_mods()),
+        );
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyI, false, command_mods()),
+        );
+        assert!(rt.state.remote_held.parked(command));
+        send(&mut rt, PhysicalInput::Modifiers(none));
+        assert!(!rt.state.remote_held.parked(command));
+
+        // The next ordinary key is a bare `C`. Command does not go down again.
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyC, true, none));
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyC, false, none));
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::key_down(command),
+                WireInput::ReleaseAll,
+                WireInput::key_down(key_c),
+                WireInput::key_up(key_c),
+            ]
+        );
+        assert!(!rt.state.remote_held.any());
+
+        // A modifier the host holds: Shift goes down, `A` is typed, and the KeyUp of Shift is
+        // lost. The snapshot releases it on the host.
+        rt.state.wire_log.clear();
+        modifier_edge(&mut rt, PhysicalKeyCode::ShiftLeft, true, none, SHIFT);
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyA, true, SHIFT));
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyA, false, SHIFT));
+        send(&mut rt, PhysicalInput::Modifiers(none));
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::key_down(shift),
+                WireInput::key_down(key_a),
+                WireInput::key_up(key_a),
+                WireInput::key_up(shift),
+            ]
+        );
+        assert!(!rt.state.remote_held.any());
+    }
+
+    #[test]
+    fn command_shift_shortcut_forgets_only_the_modifier_that_came_up() {
+        let (mut rt, _, _) = focused_viewer(ViewerState::scene_viewer_live());
+        let command = hid_of(command_key());
+        let shift = hid_of(PhysicalKeyCode::ShiftLeft);
+        let key_c = hid_of(PhysicalKeyCode::KeyC);
+        let none = Mods::default();
+        let both = with_shift(command_mods());
+        let hud_before = rt.state.show_hud;
+
+        // Command+Shift+I: both modifiers are on the host when the shortcut takes `I`.
+        modifier_edge(&mut rt, command_key(), true, none, command_mods());
+        modifier_edge(
+            &mut rt,
+            PhysicalKeyCode::ShiftLeft,
+            true,
+            command_mods(),
+            both,
+        );
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyI, true, both));
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyI, false, both));
+        assert_ne!(rt.state.show_hud, hud_before);
+        assert!(rt.state.remote_held.parked(command) && rt.state.remote_held.parked(shift));
+
+        // Shift comes up and its KeyUp is lost. Command stays down.
+        send(&mut rt, PhysicalInput::Modifiers(command_mods()));
+        assert!(rt.state.remote_held.parked(command));
+        assert!(!rt.state.remote_held.parked(shift));
+
+        // `C` follows with Command held: the host sees Command+C, not Command+Shift+C.
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyC, true, command_mods()),
+        );
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyC, false, command_mods()),
+        );
+        modifier_edge(&mut rt, command_key(), false, command_mods(), none);
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::key_down(command),
+                WireInput::key_down(shift),
+                WireInput::ReleaseAll,
+                WireInput::key_down(command),
+                WireInput::key_down(key_c),
+                WireInput::key_up(key_c),
+                WireInput::key_up(command),
+            ]
+        );
+        assert!(!rt.state.remote_held.any());
+    }
+
+    #[test]
+    fn both_shift_keys_keep_their_sides_until_the_family_comes_up() {
+        let left = hid_of(PhysicalKeyCode::ShiftLeft);
+        let right = hid_of(PhysicalKeyCode::ShiftRight);
+        let none = Mods::default();
+        // Either side can be the one whose KeyUp is lost.
+        for (lost, lost_hid, seen, seen_hid) in [
+            (
+                PhysicalKeyCode::ShiftLeft,
+                left,
+                PhysicalKeyCode::ShiftRight,
+                right,
+            ),
+            (
+                PhysicalKeyCode::ShiftRight,
+                right,
+                PhysicalKeyCode::ShiftLeft,
+                left,
+            ),
+        ] {
+            let (mut rt, _, _) = focused_viewer(ViewerState::scene_viewer_live());
+            // Left goes down and raises the family. Right follows: the family is already
+            // down, so the host sends no new snapshot.
+            modifier_edge(&mut rt, PhysicalKeyCode::ShiftLeft, true, none, SHIFT);
+            send(
+                &mut rt,
+                physical_key(PhysicalKeyCode::ShiftRight, true, SHIFT),
+            );
+            let both_down = [WireInput::key_down(left), WireInput::key_down(right)];
+            assert_eq!(rt.state.wire_log, both_down);
+
+            // `lost` comes up and its KeyUp is lost. Shift is still down, and a snapshot
+            // that says so cannot tell which side: both stay held.
+            send(&mut rt, PhysicalInput::Modifiers(SHIFT));
+            assert_eq!(rt.state.wire_log, both_down, "lost {lost:?}");
+            assert!(rt.state.remote_held.key_down(left) && rt.state.remote_held.key_down(right));
+
+            // `seen` comes up with its KeyUp. The family is up now, so `lost` is up too.
+            modifier_edge(&mut rt, seen, false, SHIFT, none);
+            assert_eq!(
+                rt.state.wire_log,
+                [
+                    WireInput::key_down(left),
+                    WireInput::key_down(right),
+                    WireInput::key_up(seen_hid),
+                    WireInput::key_up(lost_hid),
+                ],
+                "lost {lost:?}"
+            );
+            assert!(!rt.state.remote_held.any());
+        }
+    }
+
+    #[test]
+    fn switching_tab_with_keys_held_on_the_canvas_releases_them() {
+        let (mut rt, _, _) = focused_viewer(ViewerState::scene_viewer_live());
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        rt.physical_input(physical_key(PhysicalKeyCode::ShiftLeft, true, shift));
+        rt.physical_input(physical_key(PhysicalKeyCode::KeyA, true, shift));
+        let _ = rt.frame(2.0 / 60.0);
+        assert_eq!(rt.state.wire_log.len(), 2);
+        assert!(rt.state.remote_held.any());
+
+        let (x, y) = rt.find("tab-topology").expect("topology tab button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        let _ = rt.frame(3.0 / 60.0);
+        assert_eq!(rt.state.tab, ShellTab::Topology);
+        assert!(!rt.state.remote_held.any());
+        let after: Vec<_> = rt.state.wire_log[2..]
+            .iter()
+            .filter(|e| !e.is_pointer_position())
+            .collect();
+        assert!(
+            !after.is_empty() && after.iter().all(|e| **e == WireInput::ReleaseAll),
+            "leaving the Viewer sends ReleaseAll and nothing else: {after:?}"
+        );
+
+        // The keys come up with the canvas gone: nothing is left to release, nothing is sent.
+        let sent = rt.state.wire_log.len();
+        rt.physical_input(physical_key(PhysicalKeyCode::KeyA, false, shift));
+        rt.physical_input(physical_key(
+            PhysicalKeyCode::ShiftLeft,
+            false,
+            Mods::default(),
+        ));
+        let _ = rt.frame(4.0 / 60.0);
+        assert_eq!(rt.state.wire_log.len(), sent);
+        assert_eq!(key_ups(&rt), 0);
+    }
+
+    #[test]
+    fn canvas_drag_places_the_cursor_first_and_focus_loss_releases_the_button() {
+        let (mut rt, cx, cy) = focused_viewer(ViewerState::scene_viewer_live());
+        let button_ups = |rt: &Runtime<ViewerState>| {
+            rt.state
+                .wire_log
+                .iter()
+                .filter(|e| **e == WireInput::button(false))
+                .count()
+        };
+
+        rt.pointer_down(cx + 12.0, cy + 8.0);
+        let _ = rt.frame(2.0 / 60.0);
+        let press = rt
+            .state
+            .wire_log
+            .iter()
+            .position(|e| *e == WireInput::button(true))
+            .expect("the press is forwarded");
+        assert!(
+            press > 0 && rt.state.wire_log[press - 1].is_pointer_position(),
+            "the host cursor goes under the press before the button goes down: {:?}",
+            rt.state.wire_log
+        );
+        assert!(rt.state.remote_held.button_down());
+
+        // The window loses focus mid-drag. Rune ends the gesture and the canvas hears
+        // FocusLost: the host no longer holds the button.
+        rt.window_focus(false);
+        let _ = rt.frame(3.0 / 60.0);
+        assert!(!rt.state.remote_held.any());
+        assert!(rt.state.wire_log[press..].contains(&WireInput::ReleaseAll));
+        let ups = button_ups(&rt);
+        assert!(ups <= 1, "at most one release for one press");
+
+        // The physical release arrives later and is not sent a second time.
+        rt.pointer_up(cx + 12.0, cy + 8.0);
+        let _ = rt.frame(4.0 / 60.0);
+        assert_eq!(button_ups(&rt), ups);
+        assert!(!rt.state.remote_held.any());
+    }
+
+    #[test]
+    fn press_on_the_letterbox_bars_is_not_forwarded() {
+        // A portrait stream in the landscape canvas leaves wide bars left and right.
+        let mut portrait = ViewerState::scene_viewer_live();
+        portrait.telemetry.width = 1080;
+        portrait.telemetry.height = 1920;
+        let (mut rt, cx, cy) = focused_viewer(portrait);
+
+        let [w, h] = rt.state.viewport_size;
+        assert!(
+            local_to_stream_norm(20.0, h * 0.5, w, h, 1080, 1920).is_none(),
+            "x = 20 is on the left bar of a {w} x {h} canvas"
+        );
+        let bar_x = cx - w * 0.5 + 20.0;
+        rt.pointer_down(bar_x, cy);
+        let _ = rt.frame(2.0 / 60.0);
+        rt.pointer_up(bar_x, cy);
+        let _ = rt.frame(3.0 / 60.0);
+        assert!(
+            rt.state.wire_log.is_empty(),
+            "a click with no host position must not press at the old cursor position: {:?}",
+            rt.state.wire_log
+        );
+        assert!(!rt.state.remote_held.any());
     }
 
     #[test]

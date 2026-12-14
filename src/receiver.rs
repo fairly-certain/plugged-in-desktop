@@ -13,15 +13,14 @@
 
 mod presentation;
 
-use presentation::Presentations;
+use presentation::{Presentations, PushErrorSnapshot};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
-
-use plugged_in_desktop_surface::RuneVideoBridge;
+use plugged_in_desktop_surface::{RuneVideoBridge, STALE_SURFACE_GENERATION_ERROR};
 use plugged_in_media::VideoFrame;
 use plugged_in_platform::{
     NetworkCoordinator, PowerCoordinator, native_network_backend, native_power_backend,
@@ -40,24 +39,63 @@ use plugged_in_session::{
 use rune::{AppHandle, NativeSurface};
 
 use crate::link_hud::LinkRoute;
-use crate::state::{ConnectionStatus, SessionCommand, SessionHandle, ShellTab, ViewerState};
+use crate::state::{
+    ActiveViewer, ConnectionStatus, SessionCommand, SessionHandle, ShellTab, ViewerState,
+    WanHudStop,
+};
 
 const SEAT_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(750);
 const SEAT_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(2000);
 const SEAT_IO_TIMEOUT: Duration = Duration::from_secs(4);
 /// 10 Hz WAN HUD tick: live `CarrierTier` / `NetworkPath` poll plus one waterfall bin.
 const WAN_HUD_TICK: Duration = Duration::from_millis(100);
+/// Longest the exit teardown may hold the calling (UI) thread: the `ReleaseAll` burst, this
+/// viewer's `seat.sock` lease stop and the viewer join together. A close must finish in 3 s.
+pub(crate) const EXIT_TEARDOWN_BUDGET: Duration = Duration::from_millis(2500);
 /// Sentinel `AtomicU64` bit pattern (quiet NaN, never equal to any finite `f64::to_bits()`) for
 /// `RuneScreenShareHost::pending_rtt_ms_bits` when no coalesced RTT sample is pending.
 const RTT_UNSET_BITS: u64 = u64::MAX;
+
+/// Which viewer a presentation host belongs to.
+///
+/// A viewer's callbacks queue their state changes for the UI thread. A change that was
+/// queued by one viewer can run after its replacement is installed, so each queued update
+/// checks its scope when it runs, not when it is queued.
+#[derive(Clone)]
+pub(crate) struct ViewerScope(Option<(Arc<AtomicU64>, u64)>);
+
+impl ViewerScope {
+    /// The shared host of the CLI harness session, which is never replaced.
+    pub(crate) const fn shared() -> Self {
+        Self(None)
+    }
+
+    /// The pinned viewer that was started as `generation` of the `current` counter.
+    pub(crate) fn viewer(current: Arc<AtomicU64>, generation: u64) -> Self {
+        Self(Some((current, generation)))
+    }
+
+    /// No later viewer has been started, and this one has not been retired.
+    pub(crate) fn is_current(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|(current, generation)| current.load(Ordering::Acquire) == *generation)
+    }
+}
 
 /// Each viewer owns its surface and observer. Only the GPU bridge is shared.
 pub(crate) struct RuneScreenShareHost {
     pub(crate) surface: NativeSurface,
     pub(crate) waker: OnceLock<rune::Waker>,
+    scope: ViewerScope,
     bridge: Arc<Mutex<RuneVideoBridge>>,
+    /// Bridge surface generation this viewer's frames belong to. `None` for a host that is
+    /// never replaced (the CLI harness), whose frames are pushed without a generation check.
+    surface_gen: Option<u64>,
     presentations: Mutex<Presentations>,
     handle: AppHandle<ViewerState>,
+    drops: Option<Arc<AtomicU64>>,
+    last_error_notice: Mutex<Option<String>>,
     /// Latest-wins mailbox + scheduled flag so 120 Hz `PICR` updates coalesce atomically
     /// to at most one pending Rune UI update closure and never queue a relayout backlog.
     pending_cursor: Arc<Mutex<Option<CursorUpdate>>>,
@@ -69,15 +107,45 @@ pub(crate) struct RuneScreenShareHost {
 }
 
 impl RuneScreenShareHost {
-    fn new(
+    pub(crate) fn scope(&self) -> ViewerScope {
+        self.scope.clone()
+    }
+
+    pub(crate) fn new(
         surface: NativeSurface,
         bridge: Arc<Mutex<RuneVideoBridge>>,
         handle: AppHandle<ViewerState>,
+        scope: ViewerScope,
+    ) -> Arc<Self> {
+        Self::new_with_drops(surface, bridge, handle, scope, None)
+    }
+
+    fn new_with_drops(
+        surface: NativeSurface,
+        bridge: Arc<Mutex<RuneVideoBridge>>,
+        handle: AppHandle<ViewerState>,
+        scope: ViewerScope,
+        drops: Option<Arc<AtomicU64>>,
+    ) -> Arc<Self> {
+        Self::new_for_generation(surface, bridge, handle, scope, drops, None)
+    }
+
+    fn new_for_generation(
+        surface: NativeSurface,
+        bridge: Arc<Mutex<RuneVideoBridge>>,
+        handle: AppHandle<ViewerState>,
+        scope: ViewerScope,
+        drops: Option<Arc<AtomicU64>>,
+        surface_gen: Option<u64>,
     ) -> Arc<Self> {
         let host = Arc::new(Self {
             surface,
+            scope,
             bridge,
+            surface_gen,
             handle,
+            drops,
+            last_error_notice: Mutex::default(),
             waker: OnceLock::new(),
             presentations: Mutex::default(),
             pending_cursor: Arc::default(),
@@ -102,20 +170,77 @@ impl RuneScreenShareHost {
         host
     }
 
-    pub(crate) fn for_viewer(&self) -> Arc<Self> {
+    pub(crate) fn for_viewer(&self, scope: ViewerScope, drops: Arc<AtomicU64>) -> Arc<Self> {
         // clear() cannot retract a draw already acquired by Rune. Keep each
         // surface and its observer together for their entire lifetime.
         let surface = NativeSurface::new();
         if let Some(waker) = self.waker.get() {
             surface.set_waker(waker.clone());
         }
-        Self::new(surface, self.bridge.clone(), self.handle.clone())
+        // The new viewer takes over the shared bridge. From here on the bridge refuses frames
+        // that a retired viewer delivers late.
+        let surface_gen = self
+            .bridge
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .advance_surface_generation();
+        Self::new_for_generation(
+            surface,
+            self.bridge.clone(),
+            self.handle.clone(),
+            scope,
+            Some(drops),
+            Some(surface_gen),
+        )
     }
 
     fn frames(&self) -> std::sync::MutexGuard<'_, Presentations> {
         self.presentations
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn push_error_snapshot(&self) -> PushErrorSnapshot {
+        self.frames().push_error_snapshot()
+    }
+
+    pub(crate) fn last_push_error(&self) -> Option<String> {
+        self.frames().last_push_error()
+    }
+
+    fn record_last_error_notice(&self, message: String) {
+        *self
+            .last_error_notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message);
+    }
+
+    fn clear_last_error_notice(&self) {
+        *self
+            .last_error_notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    fn take_last_error_notice(&self) -> Option<String> {
+        self.last_error_notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    fn take_disconnect_reason(&self) -> Option<String> {
+        self.take_last_error_notice()
+            .or_else(|| self.last_push_error())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_disconnect_reason(&self) -> Option<String> {
+        self.last_error_notice
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+            .or_else(|| self.last_push_error())
     }
 
     pub(crate) fn bind(&self, notify: impl Fn(u32, u64) + Send + Sync + 'static) {
@@ -128,6 +253,7 @@ impl RuneScreenShareHost {
     pub(crate) fn stop(&self) {
         self.pending_rtt_ms_bits
             .store(RTT_UNSET_BITS, Ordering::Release);
+        self.clear_last_error_notice();
         self.frames().stop();
         self.surface.clear();
     }
@@ -157,10 +283,22 @@ fn quantise(value: f64, scale: f64) -> Option<i64> {
 /// Apply one coalesced 250 ms `on_stats` snapshot (including any pending control RTT and atomic
 /// live input event counter) onto `ViewerState`. Returns `true` only when a currently displayed
 /// field changed so Rune skips redundant full UI rebuilds (e.g. HUD-off viewing or idle skip).
+#[cfg(test)]
 pub(crate) fn apply_stats_update(
     st: &mut ViewerState,
     stats: SessionStats,
     pending_rtt_ms: Option<f64>,
+) -> bool {
+    apply_stats_update_with_push_errors(st, stats, pending_rtt_ms, PushErrorSnapshot::default())
+}
+
+/// Apply one coalesced 250 ms `on_stats` snapshot together with the receiver's `push_frame` error
+/// counters onto `ViewerState`.
+pub(crate) fn apply_stats_update_with_push_errors(
+    st: &mut ViewerState,
+    stats: SessionStats,
+    pending_rtt_ms: Option<f64>,
+    push_errors: PushErrorSnapshot,
 ) -> bool {
     let prev_status = st.status;
     let prev_rtt = timing_bucket(st.telemetry.rtt_ms);
@@ -175,6 +313,8 @@ pub(crate) fn apply_stats_update(
     let prev_frames_nonzero = st.telemetry.frames_rendered > 0;
     let prev_fec = st.telemetry.fec_recovered;
     let prev_needs_kf = st.telemetry.needs_keyframe;
+    let prev_push_errors = st.telemetry.push_frame_errors;
+    let prev_consecutive_push_errors = st.telemetry.consecutive_push_frame_errors;
 
     st.status = match stats.status {
         SessionLinkStatus::Waiting => ConnectionStatus::Waiting,
@@ -182,6 +322,10 @@ pub(crate) fn apply_stats_update(
         SessionLinkStatus::IdleSkipping => ConnectionStatus::IdleSkipping,
         SessionLinkStatus::Degraded => ConnectionStatus::Degraded,
     };
+    if prev_status != ConnectionStatus::Waiting && st.status == ConnectionStatus::Waiting {
+        // The canvas unmounts with the stream and can no longer hear a key or button come up.
+        st.release_all_remote();
+    }
     let notice_changed = if let Some(note) = stats.notice {
         let changed = st.notice.as_deref() != Some(note.as_str());
         st.notice = Some(note);
@@ -206,6 +350,8 @@ pub(crate) fn apply_stats_update(
     st.telemetry.frames_rendered = stats.frames_rendered;
     st.telemetry.fec_recovered = stats.fec_recovered;
     st.telemetry.needs_keyframe = stats.needs_keyframe;
+    st.telemetry.push_frame_errors = push_errors.total;
+    st.telemetry.consecutive_push_frame_errors = push_errors.consecutive;
 
     let top_bar_changed = notice_changed || prev_rtt != timing_bucket(st.telemetry.rtt_ms);
     if top_bar_changed {
@@ -233,6 +379,8 @@ pub(crate) fn apply_stats_update(
                     || prev_decode != timing_bucket(st.telemetry.decode_ms)
                     || prev_gpu != timing_bucket(st.telemetry.gpu_ms)
                     || prev_fec != st.telemetry.fec_recovered
+                    || prev_push_errors != st.telemetry.push_frame_errors
+                    || prev_consecutive_push_errors != st.telemetry.consecutive_push_frame_errors
                     || input_changed);
             let waterfall_changed = st.waterfall.visible
                 && (prev_has_stats != st.telemetry.has_stats
@@ -247,30 +395,245 @@ pub(crate) fn apply_stats_update(
     }
 }
 
+/// The queued UI update for one stats tick of the viewer in `scope`.
+///
+/// A viewer that was replaced after it queued the tick changes nothing. Its `Waiting` would
+/// otherwise send a `ReleaseAll` to the replacement and drop the keys held there.
+fn stats_update(
+    scope: ViewerScope,
+    stats: SessionStats,
+    pending_rtt_ms: Option<f64>,
+    push_errors: PushErrorSnapshot,
+) -> impl FnOnce(&mut ViewerState) -> bool + Send + 'static {
+    move |st| {
+        scope.is_current()
+            && apply_stats_update_with_push_errors(st, stats, pending_rtt_ms, push_errors)
+    }
+}
+
+/// Classify whether a session notice represents a genuine error/failure that should be preserved
+/// as a disconnect reason (rather than an informational notice such as a successful network
+/// rebind).
+#[must_use]
+pub(crate) fn is_error_session_notice(message: &str) -> bool {
+    let lower = message.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const ERROR_MARKERS: &[&str] = &[
+        "error:",
+        "error ",
+        " error",
+        "failed",
+        "failure",
+        "disconnected",
+        "timeout",
+        "timed out",
+        "refused",
+        "rejected",
+        "denied",
+        "unauthorized",
+        "unauthorised",
+        "mismatch",
+        "invalid",
+        "unreachable",
+        "could not",
+        "cannot ",
+        "unable to",
+        "decode error",
+        "decode fail",
+        "decoder error",
+        "decoder fail",
+        "closed unexpectedly",
+        "aborted",
+        "broken pipe",
+        "connection reset",
+        "lost connection",
+    ];
+    lower == "error" || ERROR_MARKERS.iter().any(|needle| lower.contains(needle))
+}
+
+/// `true` when `stats` reports a healthy stream with no active error notice or pending keyframe
+/// recovery, allowing transient decode/session error notices to clear.
+#[must_use]
+pub(crate) fn is_healthy_stats(stats: &SessionStats) -> bool {
+    matches!(
+        stats.status,
+        SessionLinkStatus::Live | SessionLinkStatus::IdleSkipping
+    ) && stats.notice.is_none()
+        && !stats.needs_keyframe
+}
+
+/// Generation-fenced UI notice update for a throttled `bridge.push_frame` presentation warning.
+pub(crate) fn push_error_notice_update(
+    scope: ViewerScope,
+    message: String,
+) -> impl FnOnce(&mut ViewerState) -> bool + Send + 'static {
+    move |st| {
+        if !scope.is_current() || st.notice.as_deref() == Some(message.as_str()) {
+            return false;
+        }
+        st.notice = Some(message);
+        true
+    }
+}
+
+/// Generation-fenced UI update that clears a presentation warning once `bridge.push_frame`
+/// recovers, leaving any unrelated notice untouched.
+pub(crate) fn clear_matching_notice_update(
+    scope: ViewerScope,
+    expected: String,
+) -> impl FnOnce(&mut ViewerState) -> bool + Send + 'static {
+    move |st| {
+        if !scope.is_current() || st.notice.as_deref() != Some(expected.as_str()) {
+            return false;
+        }
+        st.notice = None;
+        true
+    }
+}
+
+/// Generation-fenced UI completion update for a manual `StopSeatScreenSession`.
+///
+/// Leaves any successor viewer's `notice`, `seat_descriptor`, `surface`, and `seat_viewer`
+/// untouched if a new viewer started before the `seat.sock` response returned.
+pub(crate) fn manual_screen_stop_update(
+    scope: ViewerScope,
+    refreshed: Option<SeatDescriptor>,
+    notice: String,
+) -> impl FnOnce(&mut ViewerState) -> bool + Send + 'static {
+    move |st| {
+        if !scope.is_current() {
+            return false;
+        }
+        if let Some(desc) = refreshed {
+            apply_seat_descriptor(st, desc);
+        }
+        st.notice = Some(notice);
+        true
+    }
+}
+
+/// Format an explicit, user-visible disconnect notice preserving any captured session/error reason.
+#[must_use]
+pub(crate) fn format_disconnect_notice(
+    peer_label: Option<&str>,
+    listen_addr: SocketAddr,
+    reason: Option<&str>,
+) -> String {
+    let reason = reason.map(str::trim).filter(|r| !r.is_empty());
+    let peer = peer_label.map(str::trim).filter(|p| !p.is_empty());
+    match (peer, reason) {
+        (Some(peer), Some(reason)) => {
+            format!("Screen session with {peer} disconnected ({listen_addr}): {reason}")
+        }
+        (Some(peer), None) => {
+            format!("Screen session with {peer} disconnected ({listen_addr}).")
+        }
+        (None, Some(reason)) => {
+            format!("Screen peer disconnected ({listen_addr}): {reason}")
+        }
+        (None, None) => {
+            format!("Screen peer disconnected ({listen_addr}).")
+        }
+    }
+}
+
+/// The queued UI update for the peer of the viewer in `scope` going away.
+///
+/// The session is still the current one, so what the host holds is released before it is
+/// forgotten, the fallback surface is restored when provided, and the disconnect reason is
+/// surfaced in `st.notice`. The stats tick that follows finds `Waiting` already set and
+/// releases nothing.
+pub(crate) fn disconnect_update(
+    scope: ViewerScope,
+    listen_addr: SocketAddr,
+    reason: Option<String>,
+    restored_surface: Option<NativeSurface>,
+) -> impl FnOnce(&mut ViewerState) + Send + 'static {
+    move |st| {
+        if !scope.is_current() {
+            return;
+        }
+        let prev_peer = st.seat_viewer.as_ref().map(|v| v.host_label.clone());
+        st.release_all_remote();
+        st.reset_viewer();
+        if let Some(surface) = restored_surface {
+            st.surface = surface;
+        }
+        st.telemetry.peer_label = if st.listen_addr.is_some() {
+            format!("listening on {listen_addr}")
+        } else {
+            format!("seat viewer idle ({listen_addr})")
+        };
+        st.notice = Some(format_disconnect_notice(
+            prev_peer.as_deref(),
+            listen_addr,
+            reason.as_deref(),
+        ));
+    }
+}
+
 impl ScreenShareHost for RuneScreenShareHost {
     fn on_video_frame(&self, frame: &VideoFrame, is_warmup: bool) -> FramePresentation {
         let mut bridge = self
             .bridge
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        self.frames()
-            .begin(frame.frame_id, is_warmup, Instant::now());
-        let result = bridge.push_frame(&self.surface, frame);
-        let confirm = self.frames().finish(result.is_ok());
+        let now = Instant::now();
+        self.frames().begin(frame.frame_id, is_warmup, now);
+        let result = match self.surface_gen {
+            Some(surface_gen) => {
+                bridge.push_frame_for_generation(&self.surface, frame, surface_gen)
+            }
+            None => bridge.push_frame(&self.surface, frame),
+        };
+        if let Err(err) = &result
+            && err.starts_with(STALE_SURFACE_GENERATION_ERROR)
+        {
+            // A late frame from a viewer that has been replaced. The bridge left the surface
+            // and its own state alone. Drop the frame quietly: it is not a presentation error,
+            // so it adds no error count, drop count, notice or disconnect reason.
+            self.frames().finish(false);
+            return FramePresentation::default();
+        }
+        let (confirm, push_notice, cleared_notice) = {
+            let mut frames = self.frames();
+            let confirm = frames.finish(result.is_ok());
+            match &result {
+                Ok(_) => (confirm, None, frames.record_push_success()),
+                Err(err) => (confirm, frames.record_push_error(err, now), None),
+            }
+        };
         drop(bridge);
         if let Some(confirm) = confirm {
             confirm.deliver();
         }
         match result {
-            Ok(res) => FramePresentation {
-                presented: true,
-                zero_copy: res.used_zero_copy,
-                used_nv12_renderer: res.used_nv12_renderer,
-                gpu_ms: res
-                    .gpu_timing
-                    .map_or(0.0, |gt| gt.gpu_done_us as f64 / 1000.0),
-            },
-            Err(_) => FramePresentation::default(),
+            Ok(res) => {
+                if let Some(expected) = cleared_notice {
+                    let update = clear_matching_notice_update(self.scope.clone(), expected);
+                    self.handle.update_if(move |st, _tx| update(st));
+                }
+                FramePresentation {
+                    presented: true,
+                    zero_copy: res.used_zero_copy,
+                    used_nv12_renderer: res.used_nv12_renderer,
+                    gpu_ms: res
+                        .gpu_timing
+                        .map_or(0.0, |gt| gt.gpu_done_us as f64 / 1000.0),
+                }
+            }
+            Err(_err) => {
+                if let Some(drops) = &self.drops {
+                    drops.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(msg) = push_notice {
+                    let update = push_error_notice_update(self.scope.clone(), msg);
+                    self.handle.update_if(move |st, _tx| update(st));
+                }
+                FramePresentation::default()
+            }
         }
     }
 
@@ -280,41 +643,60 @@ impl ScreenShareHost for RuneScreenShareHost {
 
     fn on_transport_discovered(&self, kind: SessionTransportKind, label: String) {
         let route = LinkRoute::from_session_kind(kind);
-        self.handle.update(move |st, _tx| {
+        let scope = self.scope.clone();
+        self.handle.update_if(move |st, _tx| {
+            if !scope.is_current() {
+                return false;
+            }
             // The 10 Hz tick overrides this with the live pinned viewer's `CarrierTier`.
             st.telemetry.route = route;
             st.telemetry.transport_label = label;
+            true
         });
     }
 
     fn on_peer_connected(&self, peer_addr: SocketAddr) {
         let peer_str = peer_addr.to_string();
-        self.handle.update(move |st, _tx| {
+        let scope = self.scope.clone();
+        self.handle.update_if(move |st, _tx| {
+            if !scope.is_current() {
+                return false;
+            }
             st.status = ConnectionStatus::Live;
             st.video_peer_connected = true;
             st.telemetry.peer_label = peer_str;
+            true
         });
     }
 
     fn on_peer_disconnected(&self, listen_addr: SocketAddr) {
         self.pending_rtt_ms_bits
             .store(RTT_UNSET_BITS, Ordering::Release);
+        let reason = self.take_disconnect_reason();
         self.frames().disconnect();
         self.surface.clear();
-        self.handle.update(move |st, _tx| {
-            st.reset_viewer();
-            st.telemetry.peer_label = if st.listen_addr.is_some() {
-                format!("listening on {listen_addr}")
-            } else {
-                format!("seat viewer idle ({listen_addr})")
-            };
-        });
+        let update = disconnect_update(self.scope.clone(), listen_addr, reason, None);
+        self.handle.update(move |st, _tx| update(st));
     }
 
     fn on_stats(&self, stats: SessionStats) {
-        let pending_rtt_ms = self.take_pending_rtt_ms();
-        self.handle
-            .update_if(move |st, _tx| apply_stats_update(st, stats, pending_rtt_ms));
+        match stats.notice.as_deref() {
+            Some(note) if is_error_session_notice(note) => {
+                self.record_last_error_notice(note.to_owned());
+            }
+            None if is_healthy_stats(&stats) => {
+                self.clear_last_error_notice();
+            }
+            _ => {}
+        }
+        let push_errors = self.push_error_snapshot();
+        let update = stats_update(
+            self.scope.clone(),
+            stats,
+            self.take_pending_rtt_ms(),
+            push_errors,
+        );
+        self.handle.update_if(move |st, _tx| update(st));
     }
 
     fn on_cursor(&self, cursor: CursorUpdate) {
@@ -332,6 +714,7 @@ impl ScreenShareHost for RuneScreenShareHost {
         {
             let pending = Arc::clone(&self.pending_cursor);
             let scheduled = Arc::clone(&self.cursor_update_scheduled);
+            let scope = self.scope.clone();
             self.handle.update_if(move |st, _tx| {
                 // Clear scheduled flag BEFORE taking the latest cursor so any concurrent
                 // `on_cursor` arriving right after immediately schedules a follow-up.
@@ -343,6 +726,9 @@ impl ScreenShareHost for RuneScreenShareHost {
                 let Some(cursor) = latest else {
                     return false;
                 };
+                if !scope.is_current() {
+                    return false;
+                }
                 // Moves land through `cursor_offset` (`Live`); only glyph changes rebuild the view.
                 st.apply_remote_cursor(cursor, plugged_in_media::now_monotonic_us())
             });
@@ -397,8 +783,16 @@ impl ScreenShareHost for RuneScreenShareHost {
     }
 
     fn on_notice(&self, message: String) {
-        self.handle.update(move |st, _tx| {
+        if is_error_session_notice(&message) {
+            self.record_last_error_notice(message.clone());
+        }
+        let scope = self.scope.clone();
+        self.handle.update_if(move |st, _tx| {
+            if !scope.is_current() || st.notice.as_deref() == Some(message.as_str()) {
+                return false;
+            }
             st.notice = Some(message);
+            true
         });
     }
 }
@@ -664,6 +1058,152 @@ pub(crate) fn commit_and_attach_seat_screen_viewer<C: SeatClient>(
     }
 }
 
+/// The part of a live viewer that the exit teardown drives.
+pub(crate) trait ViewerExit: Send + Sync + 'static {
+    /// Send the ungated `ReleaseAll` burst on the input channel now.
+    fn release_held_inputs(&self);
+    /// Ask the viewer to stop. Never blocks.
+    fn request_shutdown(&self);
+    /// Block until the viewer's own threads have ended. This must not depend on who else
+    /// holds the viewer: the WAN HUD ticker or a presentation callback can hold a clone.
+    fn wait_stopped(&self);
+}
+
+/// How one bounded step of the exit teardown ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExitStep {
+    /// Nothing to do: no viewer, or no `seat.sock` client.
+    Skipped,
+    Done,
+    /// The step ran and reported an error (the agent refused, or `seat.sock` is down).
+    Failed,
+    /// Still running when the budget ran out. It finishes, or dies with the process.
+    TimedOut,
+}
+
+/// What the exit teardown did. Every step is `Skipped` when no viewer was live or starting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExitTeardown {
+    /// `stop_screen_session(Some(session_id))` for this viewer's lease.
+    pub(crate) seat_stop: ExitStep,
+    /// The viewer's threads have ended.
+    pub(crate) viewer_join: ExitStep,
+    /// A viewer start was in flight. It was refused and gave its lease back (`Done`), or was
+    /// still at it when the budget ran out. [`run_exit_teardown`] leaves this `Skipped`:
+    /// `SessionHandle::teardown` knows the starts in flight and fills it in.
+    pub(crate) startup: ExitStep,
+}
+
+impl ExitTeardown {
+    /// No step was still running when the budget ran out.
+    #[must_use]
+    pub(crate) fn complete(&self) -> bool {
+        self.seat_stop != ExitStep::TimedOut
+            && self.viewer_join != ExitStep::TimedOut
+            && self.startup != ExitStep::TimedOut
+    }
+}
+
+/// Release, stop and join a live viewer for window close or app quit, holding the calling
+/// thread until `deadline` at the latest.
+///
+/// Order, with `viewer` as `(viewer, session_id)`:
+/// 1. `ReleaseAll` on the input channel, on this thread, before anything is torn down.
+/// 2. A non-blocking shutdown request, then `stop_presenting`.
+/// 3. `stop_screen_session(Some(session_id))` for exactly this viewer's lease (never `None`,
+///    which would stop whatever session the agent has), and the viewer join. Both block, so
+///    each runs on its own thread and this thread only waits for them until the deadline.
+///
+/// The join is [`ViewerExit::wait_stopped`]: it reports `Done` when the viewer's threads
+/// have ended, not when this function's clone of the viewer is dropped.
+///
+/// With no viewer nothing is sent: an agent session this app does not own is left alone.
+pub(crate) fn run_exit_teardown<V, C>(
+    viewer: Option<(Arc<V>, String)>,
+    seat_client: Option<C>,
+    deadline: Instant,
+    stop_presenting: impl FnOnce(),
+) -> ExitTeardown
+where
+    V: ViewerExit,
+    C: SeatClient + 'static,
+{
+    let Some((viewer, session_id)) = viewer else {
+        stop_presenting();
+        return ExitTeardown {
+            seat_stop: ExitStep::Skipped,
+            viewer_join: ExitStep::Skipped,
+            startup: ExitStep::Skipped,
+        };
+    };
+    viewer.release_held_inputs();
+    viewer.request_shutdown();
+    stop_presenting();
+
+    let (done, steps) = mpsc::channel::<(bool, ExitStep)>();
+    let mut seat_stop = ExitStep::Skipped;
+    let mut waiting = 0_u8;
+    if let Some(client) = seat_client {
+        let done = done.clone();
+        let spawned = std::thread::Builder::new()
+            .name("plugged-in-exit-seat-stop".into())
+            .spawn(move || {
+                let step = match client.stop_screen_session(Some(session_id)) {
+                    Ok(_) => ExitStep::Done,
+                    Err(_) => ExitStep::Failed,
+                };
+                let _ = done.send((true, step));
+            });
+        if spawned.is_ok() {
+            seat_stop = ExitStep::TimedOut;
+            waiting += 1;
+        } else {
+            seat_stop = ExitStep::Failed;
+        }
+    }
+
+    // Waiting for the viewer's threads is unbounded, and so is dropping the last handle,
+    // which joins them. The viewer sits in a slot so that a failed spawn leaves it here to be
+    // leaked instead of joined inline.
+    let slot = Arc::new(Mutex::new(Some(viewer)));
+    let joiner = Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
+        .name("plugged-in-exit-viewer-join".into())
+        .spawn(move || {
+            let viewer = joiner.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(viewer) = viewer {
+                // Dropping this clone proves nothing while another one is held elsewhere.
+                // `Done` is sent only after the viewer's own threads have ended.
+                viewer.wait_stopped();
+                drop(viewer);
+            }
+            let _ = done.send((false, ExitStep::Done));
+        });
+    let mut viewer_join = if spawned.is_ok() {
+        waiting += 1;
+        ExitStep::TimedOut
+    } else {
+        // `ReleaseAll` and the shutdown request are already out; the process is ending.
+        std::mem::forget(slot.lock().unwrap_or_else(PoisonError::into_inner).take());
+        ExitStep::Failed
+    };
+
+    while waiting > 0 {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match steps.recv_timeout(remaining) {
+            Ok((true, step)) => seat_stop = step,
+            Ok((false, step)) => viewer_join = step,
+            Err(_) => break,
+        }
+        waiting -= 1;
+    }
+    ExitTeardown {
+        seat_stop,
+        viewer_join,
+        startup: ExitStep::Skipped,
+    }
+}
+
 fn spawn_seat_poller(
     seat_client: Option<UnixSeatClient>,
     handle: AppHandle<ViewerState>,
@@ -739,44 +1279,85 @@ fn spawn_seat_poller(
         });
 }
 
-/// 10 Hz WAN HUD ticker: polls the live pinned viewer's `(carrier_tier, network_path)` and
-/// records one waterfall bin per tick. Sleeps without touching the UI while no viewer or
-/// harness session exists.
-fn spawn_wan_hud_ticker(
-    pinned_viewer: Arc<ArcSwapOption<crate::state::ActiveViewer>>,
-    has_harness: bool,
-    handle: AppHandle<ViewerState>,
-    shutdown: Arc<AtomicBool>,
-) {
+/// 10 Hz WAN HUD ticker for the explicit CLI harness session (no pinned viewer).
+fn spawn_harness_wan_hud_ticker(handle: AppHandle<ViewerState>, shutdown: Arc<AtomicBool>) {
     let _ = std::thread::Builder::new()
         .name("plugged-in-wan-hud".into())
         .spawn(move || {
-            #[cfg(target_os = "macos")]
-            let mut last_sound = None;
             while !shutdown.load(Ordering::Relaxed) {
                 std::thread::sleep(WAN_HUD_TICK);
-                let link = pinned_viewer
-                    .load()
-                    .as_deref()
-                    .map(|v| (v.handle.carrier_tier(), v.handle.network_path()));
-                if link.is_none() && !has_harness {
-                    continue;
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
                 }
                 let now_us = plugged_in_media::now_monotonic_us();
-                // An audio timeout must redraw even when the picture and route are static.
+                handle.update_if(move |st, _tx| st.on_wan_tick(None, now_us));
+            }
+        });
+}
+
+/// Ensures [`WanHudStop::mark_exited`] always runs when the per-viewer ticker thread exits.
+struct ViewerWanHudExitGuard(Arc<WanHudStop>);
+
+impl Drop for ViewerWanHudExitGuard {
+    fn drop(&mut self) {
+        self.0.mark_exited();
+    }
+}
+
+/// Per-session 10 Hz WAN HUD ticker for an installed pinned viewer.
+///
+/// Holds only a [`Weak`] reference to [`ActiveViewer`] and waits on `stop` (`Condvar`), so
+/// disconnecting, retiring, replacing, or exiting wakes and terminates the thread immediately
+/// without polling a dead viewer or holding the final `Arc<PinnedViewerHandle>`.
+pub(crate) fn spawn_viewer_wan_hud_ticker(
+    viewer: Weak<ActiveViewer>,
+    scope: ViewerScope,
+    stop: Arc<WanHudStop>,
+    app_shutdown: Arc<AtomicBool>,
+    handle: AppHandle<ViewerState>,
+) {
+    let thread_stop = Arc::clone(&stop);
+    let spawned = std::thread::Builder::new()
+        .name("plugged-in-wan-hud".into())
+        .spawn(move || {
+            let _exit_guard = ViewerWanHudExitGuard(Arc::clone(&thread_stop));
+            #[cfg(target_os = "macos")]
+            let mut last_sound = None;
+            while !thread_stop.is_stopped() && !app_shutdown.load(Ordering::Relaxed) {
+                if thread_stop.wait_timeout(WAN_HUD_TICK) || app_shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !scope.is_current() {
+                    thread_stop.stop();
+                    break;
+                }
+                let Some(active) = viewer.upgrade() else {
+                    thread_stop.stop();
+                    break;
+                };
+                let link = (active.handle.carrier_tier(), active.handle.network_path());
                 #[cfg(target_os = "macos")]
                 let sound_changed = {
-                    let sound = pinned_viewer
-                        .load()
-                        .as_ref()
-                        .and_then(|v| v.handle.sound_state());
+                    let sound = active.handle.sound_state();
                     std::mem::replace(&mut last_sound, sound) != sound
                 };
                 #[cfg(not(target_os = "macos"))]
                 let sound_changed = false;
-                handle.update_if(move |st, _tx| st.on_wan_tick(link, now_us) || sound_changed);
+                drop(active);
+                let now_us = plugged_in_media::now_monotonic_us();
+                let tick_scope = scope.clone();
+                handle.update_if(move |st, _tx| {
+                    if !tick_scope.is_current() {
+                        return false;
+                    }
+                    st.on_wan_tick(Some(link), now_us) || sound_changed
+                });
             }
         });
+    if spawned.is_err() {
+        stop.stop();
+        stop.mark_exited();
+    }
 }
 
 /// Write the flight-recorder bundle JSON (with the viewer trace drained from `telemetry`).
@@ -816,7 +1397,12 @@ pub(crate) fn spawn_session(
         st.telemetry.gpu_label = gpu_label;
     });
 
-    let host = RuneScreenShareHost::new(surface, Arc::new(Mutex::new(bridge)), handle.clone());
+    let host = RuneScreenShareHost::new(
+        surface,
+        Arc::new(Mutex::new(bridge)),
+        handle.clone(),
+        ViewerScope::shared(),
+    );
     let harness_session = harness.map(|cfg| {
         let session = Arc::new(ScreenShareHandle::spawn(
             cfg,
@@ -845,12 +1431,9 @@ pub(crate) fn spawn_session(
         handle.clone(),
         Arc::clone(&poll_shutdown),
     );
-    spawn_wan_hud_ticker(
-        Arc::clone(&session.pinned_viewer),
-        has_harness,
-        handle,
-        poll_shutdown,
-    );
+    if has_harness {
+        spawn_harness_wan_hud_ticker(handle, poll_shutdown);
+    }
     session
 }
 
@@ -858,6 +1441,35 @@ fn post_notice(handle: &AppHandle<ViewerState>, msg: String) {
     handle.update(move |st, _tx| {
         st.notice = Some(msg);
     });
+}
+
+fn apply_manual_screen_stop_result<C: SeatClient>(
+    client: Option<&C>,
+    session_id: Option<String>,
+    scope: ViewerScope,
+    handle: &AppHandle<ViewerState>,
+) {
+    let Some(client) = client else {
+        let update = manual_screen_stop_update(
+            scope,
+            None,
+            "seat.sock path unavailable on this platform.".into(),
+        );
+        handle.update_if(move |st, _tx| update(st));
+        return;
+    };
+    match client.stop_screen_session(session_id) {
+        Ok(msg) => {
+            let refreshed = client.status().ok();
+            let update = manual_screen_stop_update(scope, refreshed, msg);
+            handle.update_if(move |st, _tx| update(st));
+        }
+        Err(err) => {
+            let msg = format!("Could not stop screen-sharing session: {err}");
+            let update = manual_screen_stop_update(scope, None, msg);
+            handle.update_if(move |st, _tx| update(st));
+        }
+    }
 }
 
 /// Harness session for `what`, or a clear UI notice in production seat mode (never panics).
@@ -976,12 +1588,9 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
             }
         }
         SessionCommand::Shutdown => {
-            // Synchronous: releases held keys and joins the viewer before the app quits.
-            session.shutdown_pinned_viewer_blocking();
-            session.host.stop();
-            if let Some(harness) = session.harness_session.as_deref() {
-                harness.shutdown();
-            }
+            // Synchronous and bounded: releases held keys, stops this viewer's lease and joins
+            // the viewer before the app quits. The close and quit hooks share this path.
+            let _ = session.teardown();
         }
         SessionCommand::RequestSeatFocus(remote) => {
             let client = seat_client.cloned();
@@ -1047,35 +1656,13 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
         }
         SessionCommand::StopSeatScreenSession(session_id) => {
             // Stop local presentation first so input stops flowing even if seat.sock is down.
-            session.retire_pinned_viewer();
+            let retired_scope = session.retire_pinned_viewer();
             let client = seat_client.cloned();
             let h = handle.clone();
             let _ = std::thread::Builder::new()
                 .name("plugged-in-seat-screen-stop".into())
                 .spawn(move || {
-                    let Some(client) = client else {
-                        h.update(|st, _tx| {
-                            st.notice = Some("seat.sock path unavailable on this platform.".into());
-                        });
-                        return;
-                    };
-                    match client.stop_screen_session(session_id) {
-                        Ok(msg) => {
-                            let refreshed = client.status().ok();
-                            h.update(move |st, _tx| {
-                                if let Some(desc) = refreshed {
-                                    apply_seat_descriptor(st, desc);
-                                }
-                                st.notice = Some(msg);
-                            });
-                        }
-                        Err(err) => {
-                            let msg = format!("Could not stop screen-sharing session: {err}");
-                            h.update(move |st, _tx| {
-                                st.notice = Some(msg);
-                            });
-                        }
-                    }
+                    apply_manual_screen_stop_result(client.as_ref(), session_id, retired_scope, &h);
                 });
         }
         SessionCommand::RefreshSeat => {
@@ -1399,6 +1986,7 @@ mod tests {
             NativeSurface::new(),
             Arc::new(Mutex::new(RuneVideoBridge::without_wgpu())),
             app.handle(),
+            ViewerScope::shared(),
         );
         assert_eq!(host.take_pending_rtt_ms(), None);
 
@@ -1500,6 +2088,987 @@ mod tests {
         assert!(!apply_stats_update(&mut st, base.clone(), None));
         st.send_input_kind(plugged_in_protocol::InputKind::MouseAbs, 0, 100, 200);
         assert!(apply_stats_update(&mut st, base, None));
+    }
+
+    type ExitLog = Arc<Mutex<Vec<String>>>;
+
+    fn note(log: &ExitLog, what: impl Into<String>) {
+        log.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(what.into());
+    }
+
+    fn noted(log: &ExitLog) -> Vec<String> {
+        log.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Longest a test waits for another thread to reach a point it must reach.
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// The stand-in viewer thread of an [`ExitProbe`]: it runs until the test ends it.
+    struct StopGate {
+        /// Told when the exit teardown has started to wait for the viewer thread.
+        waiting: mpsc::Sender<()>,
+        /// Closed or sent to by the test when the viewer thread ends.
+        stopped: Mutex<mpsc::Receiver<()>>,
+    }
+
+    /// Stand-in viewer: logs what the exit teardown asks of it, and the drop of its last
+    /// clone. Without a gate its thread has already ended.
+    struct ExitProbe {
+        log: ExitLog,
+        gate: Option<StopGate>,
+    }
+
+    impl ExitProbe {
+        fn stopped(log: &ExitLog) -> Arc<Self> {
+            Arc::new(Self {
+                log: Arc::clone(log),
+                gate: None,
+            })
+        }
+
+        /// A probe whose viewer thread is still running, the receiver that hears the exit
+        /// teardown start to wait for it, and the sender that ends it.
+        fn running(log: &ExitLog) -> (Arc<Self>, mpsc::Receiver<()>, mpsc::Sender<()>) {
+            let (waiting, is_waiting) = mpsc::channel();
+            let (stop, stopped) = mpsc::channel();
+            let probe = Arc::new(Self {
+                log: Arc::clone(log),
+                gate: Some(StopGate {
+                    waiting,
+                    stopped: Mutex::new(stopped),
+                }),
+            });
+            (probe, is_waiting, stop)
+        }
+    }
+
+    impl ViewerExit for ExitProbe {
+        fn release_held_inputs(&self) {
+            note(&self.log, "release_all_now");
+        }
+
+        fn request_shutdown(&self) {
+            note(&self.log, "request_shutdown");
+        }
+
+        fn wait_stopped(&self) {
+            if let Some(gate) = &self.gate {
+                let _ = gate.waiting.send(());
+                let _ = gate
+                    .stopped
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .recv();
+            }
+            note(&self.log, "viewer_stopped");
+        }
+    }
+
+    impl Drop for ExitProbe {
+        fn drop(&mut self) {
+            note(&self.log, "last_clone_dropped");
+        }
+    }
+
+    /// Seat client that logs each `StopScreenSession`. With `hold` it then reports on
+    /// `asked` and blocks inside the request until the test lets go, like an agent that
+    /// stopped answering.
+    #[derive(Debug)]
+    struct ExitSeatClient {
+        log: ExitLog,
+        hold: Option<(mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>)>,
+    }
+
+    impl SeatClient for ExitSeatClient {
+        fn request(&self, req: &SeatRequest) -> Result<SeatResponse, SeatClientError> {
+            match req {
+                SeatRequest::StopScreenSession { session_id } => {
+                    note(&self.log, format!("stop_screen_session({session_id:?})"));
+                    if let Some((asked, hold)) = &self.hold {
+                        let _ = asked.send(());
+                        let _ = hold.lock().unwrap_or_else(PoisonError::into_inner).recv();
+                    }
+                    Ok(SeatResponse::Ok {
+                        message: "stopped".into(),
+                    })
+                }
+                other => Ok(SeatResponse::Error {
+                    code: "unexpected".into(),
+                    message: format!("{other:?}"),
+                }),
+            }
+        }
+    }
+
+    #[test]
+    fn exit_teardown_releases_before_shutdown_and_stops_the_exact_session() {
+        let log = ExitLog::default();
+        let viewer = ExitProbe::stopped(&log);
+        let client = ExitSeatClient {
+            log: Arc::clone(&log),
+            hold: None,
+        };
+        let presenting = Arc::clone(&log);
+        let outcome = run_exit_teardown(
+            Some((viewer, "scr-exit-7".to_owned())),
+            Some(client),
+            Instant::now() + WAIT,
+            move || note(&presenting, "stop_presenting"),
+        );
+        assert_eq!(
+            outcome,
+            ExitTeardown {
+                seat_stop: ExitStep::Done,
+                viewer_join: ExitStep::Done,
+                startup: ExitStep::Skipped,
+            }
+        );
+        assert!(outcome.complete());
+
+        // ReleaseAll goes out first, on the calling thread, before anything is torn down.
+        let seen = noted(&log);
+        assert_eq!(
+            seen[..3],
+            ["release_all_now", "request_shutdown", "stop_presenting"]
+        );
+        // The lease stop names this session (never `None`) and the viewer is joined. The two
+        // run side by side, so only their presence is fixed, not their order.
+        let mut rest = seen[3..].to_vec();
+        rest.sort();
+        assert_eq!(
+            rest,
+            [
+                "last_clone_dropped",
+                "stop_screen_session(Some(\"scr-exit-7\"))",
+                "viewer_stopped",
+            ]
+        );
+    }
+
+    #[test]
+    fn exit_teardown_without_a_viewer_never_touches_the_agent() {
+        let log = ExitLog::default();
+        let client = ExitSeatClient {
+            log: Arc::clone(&log),
+            hold: None,
+        };
+        let outcome =
+            run_exit_teardown::<ExitProbe, _>(None, Some(client), Instant::now() + WAIT, || {});
+        assert_eq!(
+            outcome,
+            ExitTeardown {
+                seat_stop: ExitStep::Skipped,
+                viewer_join: ExitStep::Skipped,
+                startup: ExitStep::Skipped,
+            }
+        );
+        assert!(
+            noted(&log).is_empty(),
+            "a screen session this app does not own must not be stopped"
+        );
+    }
+
+    /// The viewer join is held open here on purpose, so the only step that can end is the
+    /// one under test and the outcome does not depend on thread scheduling.
+    #[test]
+    fn exit_teardown_returns_at_the_deadline_when_the_agent_hangs() {
+        const BUDGET: Duration = Duration::from_millis(250);
+        // Slack for the wake-up after the deadline on a loaded machine.
+        const SLACK: Duration = Duration::from_millis(500);
+
+        let log = ExitLog::default();
+        let (asked, was_asked) = mpsc::channel::<()>();
+        let (let_go, hold) = mpsc::channel::<()>();
+        let (viewer, _is_waiting, end_viewer) = ExitProbe::running(&log);
+        let client = ExitSeatClient {
+            log: Arc::clone(&log),
+            hold: Some((asked, Mutex::new(hold))),
+        };
+        let started = Instant::now();
+        let outcome = run_exit_teardown(
+            Some((viewer, "scr-hung".to_owned())),
+            Some(client),
+            started + BUDGET,
+            || {},
+        );
+        let waited = started.elapsed();
+        assert_eq!(outcome.seat_stop, ExitStep::TimedOut);
+        assert_eq!(outcome.viewer_join, ExitStep::TimedOut);
+        assert!(!outcome.complete());
+        assert!(
+            waited >= BUDGET,
+            "nothing ended, so the whole budget is used (waited {waited:?})"
+        );
+        assert!(
+            waited < BUDGET + SLACK,
+            "a hung agent must not hold the UI thread past the deadline (waited {waited:?})"
+        );
+        // The agent was asked for exactly this lease and is still inside the request.
+        was_asked
+            .recv_timeout(WAIT)
+            .expect("the lease stop reached the agent");
+        // The hung agent did not hold up the release.
+        assert_eq!(noted(&log)[..2], ["release_all_now", "request_shutdown"]);
+        assert!(noted(&log).contains(&"stop_screen_session(Some(\"scr-hung\"))".to_owned()));
+        drop(let_go);
+        drop(end_viewer);
+    }
+
+    /// The join ends by itself here while the agent hangs, with a deadline far away: the
+    /// test, not the clock, decides when the teardown may return.
+    #[test]
+    fn exit_teardown_reports_the_join_done_while_the_agent_still_hangs() {
+        let log = ExitLog::default();
+        let (asked, was_asked) = mpsc::channel::<()>();
+        let (let_go, hold) = mpsc::channel::<()>();
+        let (viewer, is_waiting, end_viewer) = ExitProbe::running(&log);
+        let client = ExitSeatClient {
+            log: Arc::clone(&log),
+            hold: Some((asked, Mutex::new(hold))),
+        };
+        let (report, outcome) = mpsc::channel();
+        let teardown = std::thread::spawn(move || {
+            let _ = report.send(run_exit_teardown(
+                Some((viewer, "scr-slow-agent".to_owned())),
+                Some(client),
+                Instant::now() + WAIT,
+                || {},
+            ));
+        });
+        // Both steps are under way and neither has ended.
+        was_asked.recv_timeout(WAIT).expect("agent asked");
+        is_waiting.recv_timeout(WAIT).expect("join waiting");
+        assert!(outcome.try_recv().is_err());
+
+        // The viewer ends first, then the agent answers.
+        end_viewer.send(()).expect("end the viewer thread");
+        let ended = Instant::now();
+        while !noted(&log).contains(&"last_clone_dropped".to_owned()) {
+            assert!(ended.elapsed() < WAIT, "the join never ended");
+            std::thread::yield_now();
+        }
+        assert!(outcome.try_recv().is_err(), "the lease stop is still out");
+        let_go.send(()).expect("let the agent answer");
+        let outcome = outcome.recv_timeout(WAIT).expect("teardown returns");
+        assert_eq!(
+            outcome,
+            ExitTeardown {
+                seat_stop: ExitStep::Done,
+                viewer_join: ExitStep::Done,
+                startup: ExitStep::Skipped,
+            }
+        );
+        teardown.join().expect("teardown thread");
+    }
+
+    #[test]
+    fn exit_join_waits_for_the_viewer_thread_not_for_the_last_clone() {
+        let log = ExitLog::default();
+        let (viewer, is_waiting, end_viewer) = ExitProbe::running(&log);
+        // What the WAN HUD ticker or a presentation callback holds across the teardown.
+        let extra = Arc::clone(&viewer);
+        let (report, outcome) = mpsc::channel();
+        let teardown = std::thread::spawn(move || {
+            let _ = report.send(run_exit_teardown::<_, ExitSeatClient>(
+                Some((viewer, "scr-extra-clone".to_owned())),
+                None,
+                Instant::now() + WAIT,
+                || {},
+            ));
+        });
+
+        // The join waits for the viewer thread itself. It is still running, so there is no
+        // outcome yet, whoever holds a clone.
+        is_waiting
+            .recv_timeout(WAIT)
+            .expect("the join waits for the viewer thread");
+        assert!(
+            outcome.try_recv().is_err(),
+            "Done must not precede the end of the viewer thread"
+        );
+        assert!(!noted(&log).contains(&"viewer_stopped".to_owned()));
+
+        // The viewer thread ends: now the join is done, with the extra clone still held.
+        end_viewer.send(()).expect("end the viewer thread");
+        let outcome = outcome.recv_timeout(WAIT).expect("teardown returns");
+        assert_eq!(outcome.viewer_join, ExitStep::Done);
+        assert_eq!(outcome.seat_stop, ExitStep::Skipped);
+        teardown.join().expect("teardown thread");
+        let seen = noted(&log);
+        assert_eq!(seen.last().map(String::as_str), Some("viewer_stopped"));
+        assert!(
+            !seen.contains(&"last_clone_dropped".to_owned()),
+            "the teardown's clone was not the last one: {seen:?}"
+        );
+        assert_eq!(Arc::strong_count(&extra), 1);
+
+        // A viewer thread that never ends is a timeout, never `Done`, although the
+        // teardown's own clone is the only thing it could drop.
+        let (viewer, _is_waiting, end_viewer) = ExitProbe::running(&log);
+        let extra = Arc::clone(&viewer);
+        let outcome = run_exit_teardown::<_, ExitSeatClient>(
+            Some((viewer, "scr-never-ends".to_owned())),
+            None,
+            Instant::now() + Duration::from_millis(100),
+            || {},
+        );
+        assert_eq!(outcome.viewer_join, ExitStep::TimedOut);
+        assert!(!outcome.complete());
+        drop(end_viewer);
+        drop(extra);
+    }
+
+    #[test]
+    fn close_then_quit_runs_the_session_teardown_once() {
+        let app = rune::App::new(rune::AppSpec::new(
+            "exit-teardown-test",
+            (640.0, 480.0),
+            ViewerState::default,
+            crate::ui::view,
+        ));
+        let handle = app.handle();
+        let host = RuneScreenShareHost::new(
+            NativeSurface::new(),
+            Arc::new(Mutex::new(RuneVideoBridge::without_wgpu())),
+            handle.clone(),
+            ViewerScope::shared(),
+        );
+        let polling_stopped = Arc::new(AtomicBool::new(false));
+        let session = SessionHandle::new(host, None, None, handle, Arc::clone(&polling_stopped));
+        let mut st = ViewerState {
+            session: Some(session.clone()),
+            ..ViewerState::default()
+        };
+
+        // `on_close`: no viewer is attached, so nothing is sent, but the teardown ran.
+        assert_eq!(
+            st.teardown_for_exit(),
+            Some(ExitTeardown {
+                seat_stop: ExitStep::Skipped,
+                viewer_join: ExitStep::Skipped,
+                startup: ExitStep::Skipped,
+            })
+        );
+        assert!(
+            polling_stopped.load(Ordering::SeqCst),
+            "the seat poller and the WAN HUD ticker are told to stop"
+        );
+        // `on_quit`, and any other clone of the handle (`SessionCommand::Shutdown`): no-op.
+        assert_eq!(st.teardown_for_exit(), None);
+        assert_eq!(session.teardown(), None);
+        session.shutdown();
+    }
+
+    fn waiting_stats() -> SessionStats {
+        SessionStats {
+            status: SessionLinkStatus::Waiting,
+            width: 1920,
+            height: 1080,
+            fps: 0.0,
+            bitrate_mbps: 0.0,
+            decode_ms: 0.0,
+            gpu_ms: 0.0,
+            zero_copy: true,
+            used_nv12_renderer: false,
+            frames_rendered: 500,
+            fec_recovered: 0,
+            needs_keyframe: false,
+            notice: None,
+        }
+    }
+
+    #[test]
+    fn stream_dropping_to_waiting_releases_what_the_host_holds() {
+        use crate::state::WireInput;
+
+        let mut st = ViewerState::scene_viewer_live();
+        assert!(st.forward_key(0x04, true));
+        assert!(st.forward_button(true));
+        st.wire_log.clear();
+        let waiting = waiting_stats();
+        apply_stats_update(&mut st, waiting.clone(), None);
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+        assert!(!st.remote_held.any());
+        // Staying in Waiting sends nothing more.
+        apply_stats_update(&mut st, waiting, None);
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+    }
+
+    #[test]
+    fn disconnect_before_stats_releases_what_the_host_holds() {
+        use crate::state::WireInput;
+
+        let current = Arc::new(AtomicU64::new(1));
+        let scope = ViewerScope::viewer(Arc::clone(&current), 1);
+        let listen: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+        let mut st = ViewerState::scene_viewer_live();
+        assert!(st.forward_key(0x04, true));
+        assert!(st.forward_button(true));
+        st.wire_log.clear();
+
+        // The peer goes away before any `Waiting` stats tick. The disconnect itself releases
+        // on the host, before it forgets what the host holds.
+        disconnect_update(scope.clone(), listen, None, None)(&mut st);
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+        assert!(!st.remote_held.any());
+        assert_eq!(st.status, ConnectionStatus::Waiting);
+
+        // The tick that follows finds `Waiting` already set. Nothing more is sent.
+        let _ = stats_update(scope, waiting_stats(), None, PushErrorSnapshot::default())(&mut st);
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+
+        // The shared harness host is never replaced: its disconnect always releases.
+        assert!(ViewerScope::shared().is_current());
+        assert!(st.forward_key(0x04, true));
+        disconnect_update(ViewerScope::shared(), listen, None, None)(&mut st);
+        assert_eq!(st.wire_log.last(), Some(&WireInput::ReleaseAll));
+        assert!(!st.remote_held.any());
+    }
+
+    #[test]
+    fn late_updates_from_a_replaced_viewer_never_reach_the_replacement() {
+        use crate::state::WireInput;
+
+        let current = Arc::new(AtomicU64::new(1));
+        let old = ViewerScope::viewer(Arc::clone(&current), 1);
+        let listen: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+        // Queued by the old viewer while it was the current one. Both would release.
+        let late_stats = stats_update(
+            old.clone(),
+            waiting_stats(),
+            Some(9.5),
+            PushErrorSnapshot::default(),
+        );
+        let late_disconnect = disconnect_update(old, listen, Some("stale disconnect".into()), None);
+
+        // Its replacement is installed and holds a key and the button on the host.
+        current.store(2, Ordering::Release);
+        let mut st = ViewerState::scene_viewer_live();
+        assert!(st.forward_key(0x04, true));
+        assert!(st.forward_button(true));
+        st.wire_log.clear();
+        let rtt_ms = st.telemetry.rtt_ms;
+
+        // The old viewer's updates run only now.
+        assert!(
+            !late_stats(&mut st),
+            "a late tick changes nothing, so it redraws nothing"
+        );
+        late_disconnect(&mut st);
+        assert!(
+            st.wire_log.is_empty(),
+            "no ReleaseAll reaches the replacement: {:?}",
+            st.wire_log
+        );
+        assert!(st.remote_held.key_down(0x04) && st.remote_held.button_down());
+        assert_eq!(st.status, ConnectionStatus::Live);
+        assert!(st.video_peer_connected);
+        assert!((st.telemetry.rtt_ms - rtt_ms).abs() < f64::EPSILON);
+
+        // The replacement's own `Waiting` tick still releases what it holds.
+        let replacement = ViewerScope::viewer(current, 2);
+        let _ = stats_update(
+            replacement,
+            waiting_stats(),
+            None,
+            PushErrorSnapshot::default(),
+        )(&mut st);
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+        assert!(!st.remote_held.any());
+    }
+
+    #[test]
+    fn disconnect_update_preserves_reason_and_peer_and_fences_stale_generation() {
+        use crate::state::{SeatViewerSummary, WireInput};
+
+        let current = Arc::new(AtomicU64::new(2));
+        let scope = ViewerScope::viewer(Arc::clone(&current), 2);
+        let addr: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+        let fallback_surface = NativeSurface::new();
+
+        let mut st = ViewerState::scene_viewer_live();
+        st.seat_viewer = Some(SeatViewerSummary {
+            session_id: "scr-reason-1".into(),
+            host_label: "maybe".into(),
+            interactive: true,
+        });
+        assert!(st.forward_key(0x04, true));
+        st.wire_log.clear();
+
+        // Active generation disconnect preserves the peer, address, and error reason.
+        disconnect_update(
+            scope.clone(),
+            addr,
+            Some("QUIC transport idle timeout".into()),
+            Some(fallback_surface),
+        )(&mut st);
+        assert_eq!(st.status, ConnectionStatus::Waiting);
+        assert!(!st.video_peer_connected);
+        assert!(st.seat_viewer.is_none());
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+        let notice = st.notice.as_deref().expect("disconnect notice surfaced");
+        assert!(notice.contains("maybe"), "{notice}");
+        assert!(notice.contains("127.0.0.1:24940"), "{notice}");
+        assert!(notice.contains("QUIC transport idle timeout"), "{notice}");
+
+        // Abrupt disconnect without an explicit prior notice still explains the disconnect.
+        st.seat_viewer = Some(SeatViewerSummary {
+            session_id: "scr-reason-2".into(),
+            host_label: "macbook".into(),
+            interactive: true,
+        });
+        disconnect_update(scope.clone(), addr, None, None)(&mut st);
+        let notice = st.notice.as_deref().expect("fallback disconnect notice");
+        assert!(notice.contains("macbook"), "{notice}");
+        assert!(notice.contains("disconnected"), "{notice}");
+
+        // Stale disconnect queued before a newer viewer started never clobbers the replacement.
+        let stale = disconnect_update(scope, addr, Some("stale failure".into()), None);
+        current.store(3, Ordering::Release);
+        let mut live_replacement = ViewerState::scene_viewer_live();
+        live_replacement.seat_viewer = Some(SeatViewerSummary {
+            session_id: "scr-new-3".into(),
+            host_label: "new-host".into(),
+            interactive: true,
+        });
+        live_replacement.notice =
+            Some("Authorized interactive screen session with new-host".into());
+        assert!(live_replacement.forward_key(0x04, true));
+        live_replacement.wire_log.clear();
+        stale(&mut live_replacement);
+        assert_eq!(live_replacement.status, ConnectionStatus::Live);
+        assert!(live_replacement.video_peer_connected);
+        assert_eq!(
+            live_replacement
+                .seat_viewer
+                .as_ref()
+                .map(|s| s.session_id.as_str()),
+            Some("scr-new-3")
+        );
+        assert_eq!(
+            live_replacement.notice.as_deref(),
+            Some("Authorized interactive screen session with new-host")
+        );
+        assert!(live_replacement.wire_log.is_empty());
+        assert!(live_replacement.remote_held.key_down(0x04));
+    }
+
+    #[test]
+    fn push_frame_errors_record_drops_throttle_notices_without_vsync_misclassification() {
+        use plugged_in_media::{
+            ColorMatrix, FrameBacking, PixelFormat, generate_test_card_with_format,
+        };
+
+        let app = rune::App::new(rune::AppSpec::new(
+            "push-frame-error-test",
+            (640.0, 480.0),
+            ViewerState::default,
+            crate::ui::view,
+        ));
+        let current = Arc::new(AtomicU64::new(1));
+        let drops = Arc::new(AtomicU64::new(0));
+        let host = RuneScreenShareHost::new_with_drops(
+            NativeSurface::new(),
+            Arc::new(Mutex::new(RuneVideoBridge::without_wgpu())),
+            app.handle(),
+            ViewerScope::viewer(Arc::clone(&current), 1),
+            Some(Arc::clone(&drops)),
+        );
+
+        let (nv12_bad, _) = generate_test_card_with_format(320, 240, 1, PixelFormat::Nv12);
+        let mut invalid_frame = VideoFrame {
+            frame_id: 1,
+            width: 0,
+            height: 0,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(nv12_bad),
+        };
+
+        // First push_frame error updates desktop counters and emits a UI warning immediately
+        // without emitting a misclassified `ViewerVsyncMissed` flight-recorder event.
+        let res = host.on_video_frame(&invalid_frame, false);
+        assert!(!res.presented);
+        assert_eq!(
+            host.push_error_snapshot(),
+            PushErrorSnapshot {
+                consecutive: 1,
+                total: 1,
+                notices_emitted: 1,
+            }
+        );
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert!(host.last_push_error().is_some());
+        assert!(host.active_disconnect_reason().is_some());
+
+        // Repeated failures #2..#9 are throttled (no 120 Hz UI queue flood); #10 escalates once.
+        for id in 2..=9_u32 {
+            invalid_frame.frame_id = id;
+            assert!(!host.on_video_frame(&invalid_frame, false).presented);
+        }
+        assert_eq!(
+            host.push_error_snapshot(),
+            PushErrorSnapshot {
+                consecutive: 9,
+                total: 9,
+                notices_emitted: 1,
+            }
+        );
+        invalid_frame.frame_id = 10;
+        assert!(!host.on_video_frame(&invalid_frame, false).presented);
+        assert_eq!(
+            host.push_error_snapshot(),
+            PushErrorSnapshot {
+                consecutive: 10,
+                total: 10,
+                notices_emitted: 2,
+            }
+        );
+        assert_eq!(drops.load(Ordering::Relaxed), 10);
+
+        // Stats snapshot propagates cumulative and consecutive push error counts into ViewerState.
+        let mut st = ViewerState::scene_viewer_live();
+        st.show_hud = true;
+        let stats = SessionStats {
+            status: SessionLinkStatus::Live,
+            width: 1920,
+            height: 1080,
+            fps: 120.0,
+            bitrate_mbps: 18.4,
+            decode_ms: 2.20,
+            gpu_ms: 0.34,
+            zero_copy: true,
+            used_nv12_renderer: true,
+            frames_rendered: 4820,
+            fec_recovered: 0,
+            needs_keyframe: false,
+            notice: None,
+        };
+        assert!(apply_stats_update_with_push_errors(
+            &mut st,
+            stats,
+            None,
+            host.push_error_snapshot(),
+        ));
+        assert_eq!(st.telemetry.push_frame_errors, 10);
+        assert_eq!(st.telemetry.consecutive_push_frame_errors, 10);
+
+        // Next valid frame succeeds, clears active error state, and resets consecutive errors.
+        let (nv12_good, _) = generate_test_card_with_format(320, 240, 11, PixelFormat::Nv12);
+        let valid_frame = VideoFrame {
+            frame_id: 11,
+            width: 320,
+            height: 240,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(nv12_good),
+        };
+        assert!(host.on_video_frame(&valid_frame, false).presented);
+        assert_eq!(
+            host.push_error_snapshot(),
+            PushErrorSnapshot {
+                consecutive: 0,
+                total: 10,
+                notices_emitted: 2,
+            }
+        );
+        assert_eq!(host.last_push_error(), None);
+        assert_eq!(host.active_disconnect_reason(), None);
+
+        // An immediate failure right after recovery stays within the 2 s notice throttle so
+        // alternating Err/Ok cannot spam UI closures.
+        invalid_frame.frame_id = 12;
+        assert!(!host.on_video_frame(&invalid_frame, false).presented);
+        assert_eq!(
+            host.push_error_snapshot(),
+            PushErrorSnapshot {
+                consecutive: 1,
+                total: 11,
+                notices_emitted: 2,
+            }
+        );
+
+        // Generation fencing on `push_error_notice_update` and `clear_matching_notice_update`
+        // prevents stale warnings/clears from clobbering a newer viewer session.
+        let active_scope = ViewerScope::viewer(Arc::clone(&current), 1);
+        assert!(push_error_notice_update(
+            active_scope.clone(),
+            "Frame presentation error: bad frame".into(),
+        )(&mut st));
+        assert!(
+            !push_error_notice_update(
+                active_scope.clone(),
+                "Frame presentation error: bad frame".into(),
+            )(&mut st),
+            "duplicate warning must not trigger redundant rebuild"
+        );
+        assert!(
+            !clear_matching_notice_update(
+                active_scope.clone(),
+                "Frame presentation error: different error".into(),
+            )(&mut st),
+            "mismatched notice must not be cleared"
+        );
+        assert!(clear_matching_notice_update(
+            active_scope.clone(),
+            "Frame presentation error: bad frame".into(),
+        )(&mut st));
+        assert_eq!(st.notice, None);
+
+        current.store(2, Ordering::Release);
+        st.notice = Some("Replacement session".into());
+        assert!(!push_error_notice_update(
+            active_scope.clone(),
+            "Frame presentation error: stale".into(),
+        )(&mut st));
+        assert!(!clear_matching_notice_update(
+            active_scope,
+            "Replacement session".into(),
+        )(&mut st));
+        assert_eq!(st.notice.as_deref(), Some("Replacement session"));
+    }
+
+    #[test]
+    fn late_frame_from_replaced_viewer_is_dropped_without_touching_its_successor() {
+        use plugged_in_media::{
+            ColorMatrix, FrameBacking, PixelFormat, generate_test_card_with_format,
+        };
+
+        let app = rune::App::new(rune::AppSpec::new(
+            "stale-surface-generation-test",
+            (640.0, 480.0),
+            ViewerState::default,
+            crate::ui::view,
+        ));
+        let bridge = Arc::new(Mutex::new(RuneVideoBridge::without_wgpu()));
+        let shared = RuneScreenShareHost::new(
+            NativeSurface::new(),
+            Arc::clone(&bridge),
+            app.handle(),
+            ViewerScope::shared(),
+        );
+        let frame = |frame_id: u32, width: u32, height: u32| {
+            let (nv12, _) = generate_test_card_with_format(320, 240, frame_id, PixelFormat::Nv12);
+            VideoFrame {
+                frame_id,
+                width,
+                height,
+                pixel_format: PixelFormat::Nv12,
+                matrix: ColorMatrix::Bt709Full,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::CpuNv12(nv12),
+            }
+        };
+        let good = |frame_id: u32| frame(frame_id, 320, 240);
+        let latest = |host: &RuneScreenShareHost| host.surface.latest().map(|shown| shown.id);
+        let bridge_state = || {
+            let bridge = bridge.lock().unwrap_or_else(PoisonError::into_inner);
+            (
+                bridge.surface_generation(),
+                bridge.renderer_generation(),
+                bridge.gpu_adapter_label(),
+            )
+        };
+
+        // The shared CLI harness host has no surface generation and pushes unchecked.
+        assert!(shared.surface_gen.is_none());
+        assert!(shared.on_video_frame(&good(1), false).presented);
+        assert_eq!(bridge_state().0, 0);
+
+        // Viewer A takes the bridge.
+        let current = Arc::new(AtomicU64::new(1));
+        let drops_a = Arc::new(AtomicU64::new(0));
+        let viewer_a = shared.for_viewer(
+            ViewerScope::viewer(Arc::clone(&current), 1),
+            Arc::clone(&drops_a),
+        );
+        assert_eq!(viewer_a.surface_gen, Some(1));
+        assert!(viewer_a.on_video_frame(&good(10), false).presented);
+        assert_eq!(latest(&viewer_a), Some(10));
+
+        // Viewer B replaces A and presents.
+        current.store(2, Ordering::Release);
+        let drops_b = Arc::new(AtomicU64::new(0));
+        let viewer_b = shared.for_viewer(
+            ViewerScope::viewer(Arc::clone(&current), 2),
+            Arc::clone(&drops_b),
+        );
+        assert_eq!(viewer_b.surface_gen, Some(2));
+        assert!(viewer_b.on_video_frame(&good(20), false).presented);
+        let installed = bridge_state();
+        assert_eq!(installed.0, 2);
+
+        // Delayed frames from A arrive after B is installed: a good one, and one that would
+        // be a real presentation error if the bridge looked at it.
+        for late in [good(11), frame(12, 0, 0)] {
+            let res = viewer_a.on_video_frame(&late, false);
+            assert!(!res.presented);
+            assert!(!res.zero_copy && !res.used_nv12_renderer);
+        }
+
+        // Nothing was painted, on either surface, and the bridge is as B left it.
+        assert_eq!(latest(&viewer_a), Some(10));
+        assert_eq!(latest(&viewer_b), Some(20));
+        assert_eq!(bridge_state(), installed);
+        // No error count, UI notice, disconnect reason or drop count, on either viewer.
+        for host in [&viewer_a, &viewer_b] {
+            assert_eq!(host.push_error_snapshot(), PushErrorSnapshot::default());
+            assert_eq!(host.last_push_error(), None);
+            assert_eq!(host.active_disconnect_reason(), None);
+        }
+        assert_eq!(drops_a.load(Ordering::Relaxed), 0);
+        assert_eq!(drops_b.load(Ordering::Relaxed), 0);
+
+        // B keeps presenting, and so does the shared harness host.
+        assert!(viewer_b.on_video_frame(&good(21), false).presented);
+        assert_eq!(latest(&viewer_b), Some(21));
+        assert!(shared.on_video_frame(&good(2), false).presented);
+
+        // A real failure on the current viewer is still reported.
+        assert!(!viewer_b.on_video_frame(&frame(22, 0, 0), false).presented);
+        assert_eq!(
+            viewer_b.push_error_snapshot(),
+            PushErrorSnapshot {
+                consecutive: 1,
+                total: 1,
+                notices_emitted: 1,
+            }
+        );
+        assert_eq!(drops_b.load(Ordering::Relaxed), 1);
+        assert!(viewer_b.active_disconnect_reason().is_some());
+        assert_eq!(viewer_a.push_error_snapshot(), PushErrorSnapshot::default());
+    }
+
+    #[test]
+    fn disconnect_reason_filters_informational_notices_clears_recovered_errors_and_preserves_genuine_errors()
+     {
+        use plugged_in_media::{
+            ColorMatrix, FrameBacking, PixelFormat, generate_test_card_with_format,
+        };
+
+        let app = rune::App::new(rune::AppSpec::new(
+            "disconnect-reason-filter-test",
+            (640.0, 480.0),
+            ViewerState::default,
+            crate::ui::view,
+        ));
+        let current = Arc::new(AtomicU64::new(1));
+        let scope = ViewerScope::viewer(Arc::clone(&current), 1);
+        let host = RuneScreenShareHost::new(
+            NativeSurface::new(),
+            Arc::new(Mutex::new(RuneVideoBridge::without_wgpu())),
+            app.handle(),
+            scope.clone(),
+        );
+        let addr: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+        let healthy_stats = SessionStats {
+            status: SessionLinkStatus::Live,
+            width: 1920,
+            height: 1080,
+            fps: 120.0,
+            bitrate_mbps: 18.0,
+            decode_ms: 1.5,
+            gpu_ms: 0.4,
+            zero_copy: true,
+            used_nv12_renderer: true,
+            frames_rendered: 300,
+            fec_recovered: 0,
+            needs_keyframe: false,
+            notice: None,
+        };
+
+        // (a) Informational network rebind notice -> healthy stats -> generic disconnect message.
+        host.on_notice("Network path rebound cleanly (#1)".into());
+        host.on_stats(healthy_stats.clone());
+        assert_eq!(host.active_disconnect_reason(), None);
+        let mut st = ViewerState::scene_viewer_live();
+        disconnect_update(scope.clone(), addr, host.active_disconnect_reason(), None)(&mut st);
+        let notice = st.notice.as_deref().expect("generic disconnect notice");
+        assert!(notice.contains("disconnected"), "{notice}");
+        assert!(
+            !notice.contains("rebound") && !notice.contains("rebind"),
+            "informational rebind notice must not masquerade as disconnect reason: {notice}"
+        );
+
+        // Transient decode error in stats clears when healthy stats (`notice: None`) resume.
+        let mut degraded = healthy_stats.clone();
+        degraded.status = SessionLinkStatus::Degraded;
+        degraded.needs_keyframe = true;
+        degraded.notice = Some("Video decode error: bitstream reset".into());
+        host.on_stats(degraded);
+        assert_eq!(
+            host.active_disconnect_reason().as_deref(),
+            Some("Video decode error: bitstream reset")
+        );
+        host.on_stats(healthy_stats);
+        assert_eq!(host.active_disconnect_reason(), None);
+
+        // (b) Push error -> successful frame -> disconnect has no stale push error.
+        let (nv12_bad, _) = generate_test_card_with_format(320, 240, 1, PixelFormat::Nv12);
+        let invalid_frame = VideoFrame {
+            frame_id: 1,
+            width: 0,
+            height: 0,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(nv12_bad),
+        };
+        assert!(!host.on_video_frame(&invalid_frame, false).presented);
+        assert!(host.active_disconnect_reason().is_some());
+
+        let (nv12_good, _) = generate_test_card_with_format(320, 240, 2, PixelFormat::Nv12);
+        let valid_frame = VideoFrame {
+            frame_id: 2,
+            width: 320,
+            height: 240,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(nv12_good),
+        };
+        assert!(host.on_video_frame(&valid_frame, false).presented);
+        assert_eq!(host.active_disconnect_reason(), None);
+        let mut st_recovered = ViewerState::scene_viewer_live();
+        disconnect_update(scope.clone(), addr, host.active_disconnect_reason(), None)(
+            &mut st_recovered,
+        );
+        let recovered_notice = st_recovered
+            .notice
+            .as_deref()
+            .expect("generic disconnect notice after recovery");
+        assert!(
+            !recovered_notice.contains("Frame presentation"),
+            "recovered push error must not leak into disconnect reason: {recovered_notice}"
+        );
+
+        // (c) Genuine setup/session error -> disconnect preserves the error.
+        host.on_notice("Pinned screen viewer setup failed: connection refused".into());
+        assert_eq!(
+            host.active_disconnect_reason().as_deref(),
+            Some("Pinned screen viewer setup failed: connection refused")
+        );
+        let mut st_err = ViewerState::scene_viewer_live();
+        disconnect_update(scope, addr, host.active_disconnect_reason(), None)(&mut st_err);
+        let err_notice = st_err.notice.as_deref().expect("error disconnect notice");
+        assert!(
+            err_notice.contains("Pinned screen viewer setup failed: connection refused"),
+            "{err_notice}"
+        );
     }
 
     mod live {
@@ -1631,6 +3200,787 @@ mod tests {
         #[test]
         fn seat_viewer_handoff_host_dials_viewer_view_only() {
             run_seat_viewer_handoff(ScreenDialDirection::HostDialsViewer, false);
+        }
+
+        /// Run `test` on a production-shaped session: no harness, and no `seat.sock` client
+        /// of its own, so each test passes the agent it wants.
+        fn with_session(test: impl FnOnce(SessionHandle)) {
+            let app = rune::App::new(rune::AppSpec::new(
+                "viewer-lifecycle-test",
+                (640.0, 480.0),
+                ViewerState::default,
+                crate::ui::view,
+            ));
+            let handle = app.handle();
+            let host = RuneScreenShareHost::new(
+                NativeSurface::new(),
+                Arc::new(Mutex::new(RuneVideoBridge::without_wgpu())),
+                handle.clone(),
+                ViewerScope::shared(),
+            );
+            test(SessionHandle::new(
+                host,
+                None,
+                None,
+                handle,
+                Arc::new(AtomicBool::new(false)),
+            ));
+        }
+
+        /// A viewer prepared on loopback for `session_id`, and the host's answer to it.
+        fn prepare_and_answer(
+            agent: &FakeSeatClient,
+            session_id: &str,
+        ) -> (PreparedSeatScreenViewer, ScreenShareAnswer) {
+            let prepared = prepare_seat_screen_viewer(
+                agent,
+                session_id.to_owned(),
+                "maybe".into(),
+                "display".into(),
+                true,
+                ScreenDialDirection::ViewerDialsHost,
+                LOOPBACK,
+                true,
+            )
+            .expect("prepare seat screen viewer");
+            let answer = agent
+                .accept_screen_offer(prepared.offer.clone())
+                .expect("host answer");
+            (prepared, answer)
+        }
+
+        /// The session of every `StopScreenSession` the agent has seen, in order.
+        fn lease_stops(agent: &FakeSeatClient) -> Vec<Option<String>> {
+            agent
+                .recorded_requests()
+                .into_iter()
+                .filter_map(|req| match req {
+                    SeatRequest::StopScreenSession { session_id } => Some(session_id),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn commits(agent: &FakeSeatClient) -> usize {
+            agent
+                .recorded_requests()
+                .iter()
+                .filter(|req| matches!(req, SeatRequest::CommitScreenViewer { .. }))
+                .count()
+        }
+
+        /// Agent that grants the lease and then holds its `CommitScreenViewer` reply until
+        /// the test lets go: the start is paused between the lease grant and the install.
+        #[derive(Debug)]
+        struct PausedCommitClient {
+            agent: FakeSeatClient,
+            granted: mpsc::Sender<()>,
+            resume: Mutex<mpsc::Receiver<()>>,
+        }
+
+        impl SeatClient for PausedCommitClient {
+            fn request(&self, req: &SeatRequest) -> Result<SeatResponse, SeatClientError> {
+                let reply = self.agent.request(req);
+                if matches!(req, SeatRequest::CommitScreenViewer { .. }) {
+                    let _ = self.granted.send(());
+                    let _ = self
+                        .resume
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .recv();
+                }
+                reply
+            }
+        }
+
+        #[test]
+        fn exit_waits_for_a_viewer_start_in_flight_and_its_exact_lease_stop() {
+            with_session(|session| {
+                let agent = fake_client();
+                let sid = "scr-start-in-flight";
+                let (prepared, answer) = prepare_and_answer(&agent, sid);
+                let (granted, was_granted) = mpsc::channel();
+                let (resume, resumed) = mpsc::channel();
+                let client = PausedCommitClient {
+                    agent: agent.clone(),
+                    granted,
+                    resume: Mutex::new(resumed),
+                };
+                let starting = {
+                    let session = session.clone();
+                    std::thread::spawn(move || {
+                        session.commit_viewer_with(&client, prepared, answer)
+                    })
+                };
+                was_granted
+                    .recv_timeout(WAIT)
+                    .expect("the agent granted the lease");
+                assert!(session.active_pinned_viewer().is_none());
+
+                // Exit begins while the start holds a lease and has no viewer installed.
+                let (report, outcome) = mpsc::channel();
+                let exiting = {
+                    let session = session.clone();
+                    std::thread::spawn(move || {
+                        let _ = report.send(session.teardown());
+                    })
+                };
+                let began = Instant::now();
+                while !session.has_exited() {
+                    assert!(began.elapsed() < WAIT, "exit never began");
+                    std::thread::yield_now();
+                }
+                // It finds no viewer to stop, and must still not return: the lease is out.
+                assert!(
+                    outcome.recv_timeout(Duration::from_millis(200)).is_err(),
+                    "exit must wait for the viewer start in flight"
+                );
+                assert!(lease_stops(&agent).is_empty());
+
+                // The start goes on. Its install is refused and it gives the lease back.
+                resume.send(()).expect("resume the start");
+                let outcome = outcome
+                    .recv_timeout(WAIT)
+                    .expect("exit returns")
+                    .expect("the first teardown reports");
+                assert_eq!(
+                    lease_stops(&agent),
+                    [Some(sid.to_owned())],
+                    "exit returned after the stop of exactly this lease"
+                );
+                assert_eq!(
+                    outcome,
+                    ExitTeardown {
+                        seat_stop: ExitStep::Skipped,
+                        viewer_join: ExitStep::Skipped,
+                        startup: ExitStep::Done,
+                    }
+                );
+                assert!(outcome.complete());
+                starting
+                    .join()
+                    .expect("start thread")
+                    .expect_err("the install is refused once exit has begun");
+                exiting.join().expect("exit thread");
+                assert!(session.active_pinned_viewer().is_none());
+
+                // A start that comes after exit is refused before it reaches the agent.
+                let (late, late_answer) = prepare_and_answer(&agent, "scr-after-exit");
+                let commits_before = commits(&agent);
+                session
+                    .commit_viewer_with(&agent, late, late_answer)
+                    .expect_err("no viewer is started after exit");
+                assert_eq!(commits(&agent), commits_before);
+                assert_eq!(lease_stops(&agent), [Some(sid.to_owned())]);
+            });
+        }
+
+        #[test]
+        fn sink_stops_run_outside_the_viewer_lifecycle_lock() {
+            with_session(|session| {
+                // Stopping a sink clears its surface, and the surface calls Rune's waker on
+                // the spot. The waker stands in for every callback of that kind: it must find
+                // `viewer_lifecycle` free. Only calls on this thread are judged, because a
+                // viewer thread can wake at any moment.
+                let lifecycle_free = session.lifecycle_probe();
+                let test_thread = std::thread::current().id();
+                let wakes = Arc::new(AtomicUsize::new(0));
+                let under_lock = Arc::new(AtomicUsize::new(0));
+                let waker: rune::Waker = {
+                    let wakes = Arc::clone(&wakes);
+                    let under_lock = Arc::clone(&under_lock);
+                    Arc::new(move || {
+                        if std::thread::current().id() != test_thread {
+                            return;
+                        }
+                        wakes.fetch_add(1, Ordering::SeqCst);
+                        if !lifecycle_free() {
+                            under_lock.fetch_add(1, Ordering::SeqCst);
+                        }
+                    })
+                };
+                assert!(session.host.waker.set(waker).is_ok());
+                let agent = fake_client();
+                let start = |sid: &str| {
+                    let (prepared, answer) = prepare_and_answer(&agent, sid);
+                    session
+                        .commit_viewer_with(&agent, prepared, answer)
+                        .expect("viewer starts");
+                };
+
+                // Retire: the viewer's sink is stopped.
+                start("scr-lock-retired");
+                session.retire_pinned_viewer();
+                let after_retire = wakes.load(Ordering::SeqCst);
+                assert!(after_retire >= 1, "a stopped sink wakes Rune");
+
+                // Replace: starting the next viewer stops the sink of the one before.
+                start("scr-lock-replaced");
+                start("scr-lock-exit");
+                let after_replace = wakes.load(Ordering::SeqCst);
+                assert!(after_replace > after_retire);
+
+                // Exit: the last viewer's sink is stopped.
+                let _ = session.teardown().expect("first teardown");
+                assert!(wakes.load(Ordering::SeqCst) > after_replace);
+
+                assert_eq!(
+                    under_lock.load(Ordering::SeqCst),
+                    0,
+                    "a callback ran while viewer_lifecycle was locked"
+                );
+            });
+        }
+
+        #[test]
+        fn exit_reports_the_join_done_only_when_the_viewer_has_stopped() {
+            with_session(|session| {
+                let agent = fake_client();
+                let (prepared, answer) = prepare_and_answer(&agent, "scr-extra-clone");
+                session
+                    .commit_viewer_with(&agent, prepared, answer)
+                    .expect("viewer starts");
+                // What the WAN HUD ticker or a presentation callback holds for a moment.
+                let extra = session.pinned_viewer.load_full().expect("installed");
+                let extra_handle = Arc::clone(&extra.handle);
+
+                let outcome = session.teardown().expect("first teardown");
+                assert_eq!(outcome.viewer_join, ExitStep::Done);
+                assert!(
+                    extra.has_stopped(),
+                    "Done means the viewer's threads have ended, not that a clone was dropped"
+                );
+                assert!(Arc::strong_count(&extra_handle) >= 2);
+                drop(extra_handle);
+                drop(extra);
+            });
+        }
+
+        #[test]
+        fn abrupt_peer_disconnect_clears_viewer_stops_hud_ticker_releases_lease_off_thread_without_self_join()
+         {
+            with_session(|base_session| {
+                let log = ExitLog::default();
+                let (asked, was_asked) = mpsc::channel::<()>();
+                let (let_go, hold) = mpsc::channel::<()>();
+                let blocking_client = ExitSeatClient {
+                    log: Arc::clone(&log),
+                    hold: Some((asked, Mutex::new(hold))),
+                };
+                let session = base_session
+                    .with_lease_stopper(crate::state::seat_client_lease_stopper(blocking_client));
+                let agent = fake_client();
+                let sid = "scr-abrupt-disconnect";
+                let (prepared, answer) = prepare_and_answer(&agent, sid);
+                session
+                    .commit_viewer_with(&agent, prepared, answer)
+                    .expect("viewer starts");
+
+                // Keep only weak/latch handles outside `session.pinned_viewer` so `pinned_viewer`
+                // is the sole strong owner of `ActiveViewer` when `on_peer_disconnected` fires on
+                // the `plugged-in-pinned-viewer` OS thread. Dropping `ActiveViewer` inline on that
+                // thread would self-join and panic/deadlock.
+                let (weak_active, wan_hud) = {
+                    let active = session.pinned_viewer.load_full().expect("installed");
+                    assert!(!active.is_wan_hud_stopped());
+                    let weak = Arc::downgrade(&active);
+                    let hud = active.wan_hud_stop();
+                    // Shut down the viewer thread directly without retiring through SessionHandle,
+                    // simulating an abrupt remote disconnect while this generation is still active.
+                    active.handle.shutdown();
+                    (weak, hud)
+                };
+
+                // Off-thread lease stop fires for exactly this session without blocking the viewer
+                // thread or HUD teardown.
+                was_asked
+                    .recv_timeout(WAIT)
+                    .expect("abrupt disconnect must dispatch stop_screen_session off-thread");
+                assert!(
+                    wan_hud.wait_exited(WAIT),
+                    "10 Hz WAN HUD ticker must stop and exit on abrupt disconnect"
+                );
+                assert!(wan_hud.is_stopped());
+
+                // Wait for the off-thread retirement worker to finish joining and drop the last
+                // `Arc<ActiveViewer>` while `blocking_client` is STILL blocked.
+                let started = Instant::now();
+                while weak_active.upgrade().is_some() {
+                    assert!(
+                        started.elapsed() < WAIT,
+                        "ActiveViewer was leaked or self-joined on abrupt disconnect"
+                    );
+                    std::thread::yield_now();
+                }
+                assert!(
+                    session.active_pinned_viewer().is_none(),
+                    "pinned_viewer slot must be cleared on abrupt disconnect"
+                );
+                assert_eq!(
+                    noted(&log),
+                    vec![format!("stop_screen_session(Some({sid:?}))")],
+                    "lease stop must target exactly the disconnected session"
+                );
+
+                // Unblock the off-thread lease stop worker so it finishes cleanly.
+                let _ = let_go.send(());
+            });
+        }
+
+        #[test]
+        fn stale_peer_disconnect_leaves_replacement_viewer_ticker_and_lease_untouched() {
+            with_session(|base_session| {
+                let log = ExitLog::default();
+                let recording_client = ExitSeatClient {
+                    log: Arc::clone(&log),
+                    hold: None,
+                };
+                let session = base_session
+                    .with_lease_stopper(crate::state::seat_client_lease_stopper(recording_client));
+                let agent = fake_client();
+
+                // Install viewer 1.
+                let (prep1, ans1) = prepare_and_answer(&agent, "scr-stale-1");
+                session
+                    .commit_viewer_with(&agent, prep1, ans1)
+                    .expect("viewer 1 starts");
+                let (v1_weak, v1_hud) = {
+                    let active1 = session
+                        .pinned_viewer
+                        .load_full()
+                        .expect("viewer 1 installed");
+                    (Arc::downgrade(&active1), active1.wan_hud_stop())
+                };
+
+                // Replace with viewer 2; viewer 1's exiting thread fires `on_peer_disconnected`
+                // with stale generation 1 after viewer 2 (generation 2) is installed.
+                let (prep2, ans2) = prepare_and_answer(&agent, "scr-active-2");
+                session
+                    .commit_viewer_with(&agent, prep2, ans2)
+                    .expect("viewer 2 starts");
+
+                // Wait for viewer 1 (and its HUD ticker) to finish exiting completely.
+                assert!(
+                    v1_hud.wait_exited(WAIT),
+                    "replaced viewer 1 HUD ticker must exit"
+                );
+                let started = Instant::now();
+                while v1_weak.upgrade().is_some() {
+                    assert!(
+                        started.elapsed() < WAIT,
+                        "replaced viewer 1 must retire cleanly"
+                    );
+                    std::thread::yield_now();
+                }
+
+                // Viewer 2, its 10 Hz HUD ticker, and its agent lease must remain untouched.
+                let active2 = session
+                    .pinned_viewer
+                    .load_full()
+                    .expect("replacement viewer 2 must remain installed");
+                assert_eq!(active2.generation(), 2);
+                let v2_hud = active2.wan_hud_stop();
+                assert!(!active2.is_wan_hud_stopped());
+                assert!(!v2_hud.is_exited());
+                assert!(
+                    noted(&log).is_empty(),
+                    "stale disconnect must never stop the agent lease: {:?}",
+                    noted(&log)
+                );
+                drop(active2);
+
+                // Clean exit teardown stops viewer 2 and its HUD ticker.
+                let _ = session.teardown().expect("first teardown");
+                assert!(v2_hud.wait_exited(WAIT));
+            });
+        }
+
+        #[test]
+        fn exit_waits_for_in_flight_disconnect_cleanup_and_reports_timeout_when_stuck() {
+            // Subcase 1: disconnect paused right after slot removal, before spawning its worker;
+            // exit must wait until cleanup spawns and settles before returning `Done`.
+            with_session(|base_session| {
+                let log = ExitLog::default();
+                let (asked, was_asked) = mpsc::channel::<()>();
+                let (let_go, hold) = mpsc::channel::<()>();
+                let (paused_tx, paused_rx) = mpsc::channel::<()>();
+                let (resume_tx, resume_rx) = mpsc::channel::<()>();
+                let paused_tx = Mutex::new(paused_tx);
+                let resume_rx = Mutex::new(resume_rx);
+                let blocking_client = ExitSeatClient {
+                    log: Arc::clone(&log),
+                    hold: Some((asked, Mutex::new(hold))),
+                };
+                let session = base_session
+                    .with_lease_stopper(crate::state::seat_client_lease_stopper(blocking_client))
+                    .with_before_disconnect_spawn_hook(move || {
+                        let _ = paused_tx
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .send(());
+                        let _ = resume_rx
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .recv();
+                    });
+                let agent = fake_client();
+                let sid = "scr-disconnect-exit-wait";
+                let (prepared, answer) = prepare_and_answer(&agent, sid);
+                session
+                    .commit_viewer_with(&agent, prepared, answer)
+                    .expect("viewer starts");
+
+                {
+                    let active = session.pinned_viewer.load_full().expect("installed");
+                    active.handle.shutdown();
+                }
+                paused_rx
+                    .recv_timeout(WAIT)
+                    .expect("disconnect paused immediately after slot removal");
+                assert!(session.active_pinned_viewer().is_none());
+
+                let (report, outcome) = mpsc::channel();
+                let exiting = {
+                    let session = session.clone();
+                    std::thread::spawn(move || {
+                        let _ = report.send(session.teardown());
+                    })
+                };
+                let began = Instant::now();
+                while !session.has_exited() {
+                    assert!(began.elapsed() < WAIT, "exit never began");
+                    std::thread::yield_now();
+                }
+                assert!(
+                    outcome.recv_timeout(Duration::from_millis(150)).is_err(),
+                    "exit must wait for disconnect cleanup that has not spawned yet"
+                );
+
+                // Resume disconnect so the lease-stop worker spawns and blocks on `hold`.
+                resume_tx.send(()).expect("resume disconnect");
+                was_asked
+                    .recv_timeout(WAIT)
+                    .expect("disconnect lease-stop worker started");
+                assert!(
+                    outcome.recv_timeout(Duration::from_millis(150)).is_err(),
+                    "exit must still wait while disconnect lease-stop worker is running"
+                );
+
+                // Unblock the stopper: exit now finishes cleanly as `Done`.
+                let_go.send(()).expect("unblock stopper");
+                let outcome = outcome
+                    .recv_timeout(WAIT)
+                    .expect("exit returns")
+                    .expect("first teardown");
+                assert_eq!(outcome.seat_stop, ExitStep::Done);
+                assert!(outcome.complete());
+                assert_eq!(
+                    noted(&log),
+                    vec![format!("stop_screen_session(Some({sid:?}))")]
+                );
+                exiting.join().expect("exit thread");
+            });
+
+            // Subcase 2: disconnect lease-stop remains blocked past the exit budget -> `TimedOut`.
+            with_session(|base_session| {
+                let log = ExitLog::default();
+                let (asked, was_asked) = mpsc::channel::<()>();
+                let (let_go, hold) = mpsc::channel::<()>();
+                let blocking_client = ExitSeatClient {
+                    log: Arc::clone(&log),
+                    hold: Some((asked, Mutex::new(hold))),
+                };
+                let session = base_session
+                    .with_lease_stopper(crate::state::seat_client_lease_stopper(blocking_client));
+                let agent = fake_client();
+                let sid = "scr-disconnect-exit-timeout";
+                let (prepared, answer) = prepare_and_answer(&agent, sid);
+                session
+                    .commit_viewer_with(&agent, prepared, answer)
+                    .expect("viewer starts");
+
+                {
+                    let active = session.pinned_viewer.load_full().expect("installed");
+                    active.handle.shutdown();
+                }
+                was_asked
+                    .recv_timeout(WAIT)
+                    .expect("disconnect lease-stop worker entered stopper");
+
+                let outcome = session
+                    .teardown_with_budget_for_test(Duration::from_millis(200))
+                    .expect("first teardown");
+                assert_eq!(outcome.seat_stop, ExitStep::TimedOut);
+                assert!(!outcome.complete());
+                let _ = let_go.send(());
+            });
+        }
+
+        #[test]
+        fn exit_reports_failed_when_disconnect_cleanup_spawn_fails() {
+            with_session(|base_session| {
+                let log = ExitLog::default();
+                let recording_client = ExitSeatClient {
+                    log: Arc::clone(&log),
+                    hold: None,
+                };
+                let (paused_tx, paused_rx) = mpsc::channel::<()>();
+                let (resume_tx, resume_rx) = mpsc::channel::<()>();
+                let paused_tx = Mutex::new(paused_tx);
+                let resume_rx = Mutex::new(resume_rx);
+                let session = base_session
+                    .with_lease_stopper(crate::state::seat_client_lease_stopper(recording_client))
+                    .with_fail_disconnect_spawn(true)
+                    .with_before_disconnect_spawn_hook(move || {
+                        let _ = paused_tx
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .send(());
+                        let _ = resume_rx
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .recv();
+                    });
+                let agent = fake_client();
+                let (prepared, answer) = prepare_and_answer(&agent, "scr-disconnect-spawn-fail");
+                session
+                    .commit_viewer_with(&agent, prepared, answer)
+                    .expect("viewer starts");
+
+                {
+                    let active = session.pinned_viewer.load_full().expect("installed");
+                    active.handle.shutdown();
+                }
+                paused_rx
+                    .recv_timeout(WAIT)
+                    .expect("disconnect paused before spawn");
+
+                let (report, outcome) = mpsc::channel();
+                let exiting = {
+                    let session = session.clone();
+                    std::thread::spawn(move || {
+                        let _ = report.send(session.teardown());
+                    })
+                };
+                let began = Instant::now();
+                while !session.has_exited() {
+                    assert!(began.elapsed() < WAIT, "exit never began");
+                    std::thread::yield_now();
+                }
+                assert!(
+                    outcome.recv_timeout(Duration::from_millis(150)).is_err(),
+                    "exit must wait for pending disconnect cleanup before spawn result settles"
+                );
+
+                resume_tx.send(()).expect("resume disconnect");
+                let outcome = outcome
+                    .recv_timeout(WAIT)
+                    .expect("exit returns")
+                    .expect("first teardown");
+                assert_eq!(outcome.seat_stop, ExitStep::Failed);
+                assert!(
+                    noted(&log).is_empty(),
+                    "failed spawn must not invoke stopper: {:?}",
+                    noted(&log)
+                );
+                exiting.join().expect("exit thread");
+            });
+        }
+
+        #[test]
+        fn disconnect_during_viewer_installation_stops_lease_once_and_exit_accounts_for_it() {
+            with_session(|base_session| {
+                let agent = fake_client();
+                let sid = "scr-disconnect-during-install";
+                let (asked_tx, asked_rx) = mpsc::channel::<()>();
+                let (let_go_tx, hold_rx) = mpsc::channel::<()>();
+                let asked_tx = Mutex::new(asked_tx);
+                let hold_rx = Mutex::new(hold_rx);
+                let stopper_agent = agent.clone();
+                let stopper: crate::state::ScreenLeaseStopper = Arc::new(move |session_id| {
+                    let _ = asked_tx
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .send(());
+                    let _ = hold_rx
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .recv();
+                    let msg = stopper_agent
+                        .stop_screen_session(Some(session_id))
+                        .map_err(|err| err.to_string())?;
+                    Ok((msg, None))
+                });
+                let asked_rx = Mutex::new(asked_rx);
+                let session = base_session
+                    .with_lease_stopper(stopper)
+                    .with_before_install_hook(move |handle| {
+                        // Trigger a real abrupt disconnect on the viewer thread BEFORE
+                        // `install_pinned_viewer` runs, and wait for its off-thread lease stop
+                        // to claim the single stop.
+                        handle.shutdown();
+                        asked_rx
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .recv_timeout(WAIT)
+                            .expect("early disconnect must dispatch lease stop before install");
+                    });
+
+                let (prepared, answer) = prepare_and_answer(&agent, sid);
+                session
+                    .commit_viewer_with(&agent, prepared, answer)
+                    .expect_err("install must be refused after early disconnect");
+                assert!(session.active_pinned_viewer().is_none());
+
+                // Exit begins while the single disconnect lease stop is still blocked in flight.
+                let (report, outcome) = mpsc::channel();
+                let exiting = {
+                    let session = session.clone();
+                    std::thread::spawn(move || {
+                        let _ = report.send(session.teardown());
+                    })
+                };
+                let began = Instant::now();
+                while !session.has_exited() {
+                    assert!(began.elapsed() < WAIT, "exit never began");
+                    std::thread::yield_now();
+                }
+                assert!(
+                    outcome.recv_timeout(Duration::from_millis(150)).is_err(),
+                    "exit must account for the in-flight early-disconnect lease stop"
+                );
+
+                let_go_tx.send(()).expect("release single lease stop");
+                let outcome = outcome
+                    .recv_timeout(WAIT)
+                    .expect("exit returns")
+                    .expect("first teardown");
+                assert_eq!(outcome.seat_stop, ExitStep::Done);
+                assert!(outcome.complete());
+                exiting.join().expect("exit thread");
+                assert_eq!(
+                    lease_stops(&agent),
+                    vec![Some(sid.to_owned())],
+                    "disconnect during installation must stop the lease exactly once"
+                );
+            });
+        }
+
+        #[test]
+        fn manual_screen_stop_completion_does_not_clobber_successor_viewer() {
+            use crate::state::SeatViewerSummary;
+
+            with_session(|session| {
+                let agent = fake_client();
+                let (prep_a, ans_a) = prepare_and_answer(&agent, "scr-manual-a");
+                session
+                    .commit_viewer_with(&agent, prep_a, ans_a)
+                    .expect("viewer A starts");
+
+                // Retire viewer A and capture its retired generation scope before viewer B starts.
+                let retired_scope_a = session.retire_pinned_viewer();
+                assert!(retired_scope_a.is_current());
+
+                // Before any successor starts, A's manual-stop completion applies normally.
+                let mut stale_desc_a = descriptor_v(SEAT_PROTOCOL_VERSION);
+                stale_desc_a.host_name = "stale-host-a".into();
+                let mut st_no_successor = ViewerState::default();
+                assert!(manual_screen_stop_update(
+                    retired_scope_a.clone(),
+                    Some(stale_desc_a.clone()),
+                    "Stopped screen session scr-manual-a".into(),
+                )(&mut st_no_successor));
+                assert_eq!(
+                    st_no_successor.notice.as_deref(),
+                    Some("Stopped screen session scr-manual-a")
+                );
+                assert_eq!(
+                    st_no_successor
+                        .seat_descriptor
+                        .as_ref()
+                        .map(|d| d.host_name.as_str()),
+                    Some("stale-host-a")
+                );
+
+                // Now viewer B starts while viewer A's manual-stop `seat.sock` call is still out.
+                let (prep_b, ans_b) = prepare_and_answer(&agent, "scr-manual-b");
+                session
+                    .commit_viewer_with(&agent, prep_b, ans_b)
+                    .expect("viewer B starts");
+                let active_b_gen = session
+                    .pinned_viewer
+                    .load_full()
+                    .expect("viewer B installed")
+                    .generation();
+                assert!(!retired_scope_a.is_current());
+
+                // Set up ViewerState representing active viewer B with a tracked surface.
+                let b_wakes = Arc::new(AtomicUsize::new(0));
+                let b_surface = NativeSurface::new();
+                {
+                    let b_wakes = Arc::clone(&b_wakes);
+                    b_surface.set_waker(Arc::new(move || {
+                        b_wakes.fetch_add(1, Ordering::SeqCst);
+                    }));
+                }
+                let mut desc_b = descriptor_v(SEAT_PROTOCOL_VERSION);
+                desc_b.host_name = "host-b".into();
+                let mut st_b = ViewerState::scene_viewer_live();
+                st_b.surface = b_surface;
+                st_b.seat_descriptor = Some(desc_b);
+                st_b.seat_viewer = Some(SeatViewerSummary {
+                    session_id: "scr-manual-b".into(),
+                    host_label: "host-b".into(),
+                    interactive: true,
+                });
+                st_b.notice = Some(
+                    "Authorized interactive screen session with host-b (VO + VI pinned).".into(),
+                );
+
+                // Deliver delayed SUCCESS response for A -> must not touch B's state.
+                assert!(!manual_screen_stop_update(
+                    retired_scope_a.clone(),
+                    Some(stale_desc_a),
+                    "Stopped screen session scr-manual-a".into(),
+                )(&mut st_b));
+
+                // Deliver delayed FAILURE response for A -> must not touch B's state.
+                assert!(!manual_screen_stop_update(
+                    retired_scope_a,
+                    None,
+                    "Could not stop screen-sharing session: agent timeout".into(),
+                )(&mut st_b));
+
+                assert_eq!(
+                    st_b.notice.as_deref(),
+                    Some("Authorized interactive screen session with host-b (VO + VI pinned).")
+                );
+                assert_eq!(
+                    st_b.seat_descriptor.as_ref().map(|d| d.host_name.as_str()),
+                    Some("host-b")
+                );
+                assert_eq!(
+                    st_b.seat_viewer.as_ref().map(|v| v.session_id.as_str()),
+                    Some("scr-manual-b")
+                );
+                assert_eq!(
+                    b_wakes.load(Ordering::SeqCst),
+                    0,
+                    "stale stop must not clear viewer B's surface"
+                );
+                st_b.surface.clear();
+                assert!(
+                    b_wakes.load(Ordering::SeqCst) >= 1,
+                    "viewer B's surface must still be bound in ViewerState"
+                );
+                assert_eq!(
+                    session.pinned_viewer.load_full().map(|v| v.generation()),
+                    Some(active_b_gen),
+                    "viewer B must remain installed"
+                );
+
+                let _ = session.teardown().expect("first teardown");
+            });
         }
     }
 }
