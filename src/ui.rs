@@ -1040,14 +1040,14 @@ fn disconnected_view(state: &ViewerState, p: Paint) -> El {
         .child(card)
 }
 
-fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
+fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>, immersive: bool) -> El {
     if state.shows_disconnect_card() {
         return disconnected_view(state, p);
     }
-    if state.show_hud && state.status != ConnectionStatus::Waiting {
+    if !immersive && state.show_hud && state.status != ConnectionStatus::Waiting {
         overlays.push(floating_hud_overlay(state, p));
     }
-    if state.waterfall.visible && state.status != ConnectionStatus::Waiting {
+    if !immersive && state.waterfall.visible && state.status != ConnectionStatus::Waiting {
         overlays.push(waterfall_overlay(state, p));
     }
 
@@ -1096,13 +1096,16 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
             );
     }
 
-    let mut surface_box = el()
-        .key("viewer-capture")
-        .w_full()
-        .grow(1.0)
-        .fill(p.bg_subtle())
-        .border(1.0, p.border())
-        .radius(METRICS.radius)
+    let mut surface_box = el().key("viewer-capture").w_full().grow(1.0);
+    surface_box = if immersive {
+        surface_box.fill(rune::Color::BLACK)
+    } else {
+        surface_box
+            .fill(p.bg_subtle())
+            .border(1.0, p.border())
+            .radius(METRICS.radius)
+    };
+    surface_box = surface_box
         .focusable(true)
         .on_layout_tx(|s: &mut ViewerState, rect: [f32; 4], tx: &mut Tx| {
             s.set_viewport_size([rect[2], rect[3]]);
@@ -1189,6 +1192,10 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
 
     if let Some(cursor_el) = hardware_cursor_overlay(state, p) {
         surface_box = surface_box.child(cursor_el);
+    }
+
+    if immersive {
+        return surface_box;
     }
 
     // Banners sit above the canvas, in the flow. The canvas keeps its key, so it keeps the
@@ -2129,13 +2136,30 @@ pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
     let p = Paint::new(is_dark(state, cx));
     let mut overlays = Vec::new();
 
+    let immersive = cx.is_full_screen()
+        && state.tab == ShellTab::Viewer
+        && state.status == ConnectionStatus::Live
+        && !state.shows_disconnect_card()
+        && state.notice.is_none();
     let body = match state.tab {
-        ShellTab::Viewer => viewer_view(state, p, &mut overlays),
+        ShellTab::Viewer => viewer_view(state, p, &mut overlays, immersive),
         ShellTab::Topology => topology_view(state, p),
         ShellTab::Peers => peers_view(state, p),
         ShellTab::Onboarding => onboarding_view(state, p),
     };
 
+    if immersive {
+        return rune_kit::root(
+            col()
+                .key("fullscreen-viewer")
+                .w_full()
+                .h_full()
+                .fill(rune::Color::BLACK)
+                .on_key_preview(handle_shortcut)
+                .child(body),
+            overlays,
+        );
+    }
     let mut root = col()
         .key("plugged-in-viewer-root")
         .w_full()
@@ -2756,6 +2780,23 @@ mod tests {
 
     /// A viewer with the canvas mounted and focused by one finished click, and an empty wire
     /// log. Returns the canvas centre.
+    #[test]
+    fn native_fullscreen_uses_whole_viewport_only_while_live() {
+        let (mut rt, _, _) = focused_viewer(ViewerState::scene_viewer_live());
+        rt.set_full_screen(true);
+        rt.frame(0.);
+        rt.frame(0.);
+        assert!(rt.find("fullscreen-viewer").is_some());
+        assert_eq!(rt.state.viewport_size, [1280., 780.]);
+        rt.set_full_screen(false);
+        rt.frame(0.);
+        assert!(rt.find("plugged-in-viewer-root").is_some());
+        rt.set_full_screen(true);
+        rt.update(|s, _| s.status = ConnectionStatus::Waiting);
+        rt.frame(0.);
+        assert!(rt.find("viewer-waiting").is_some());
+    }
+
     fn focused_viewer(state: ViewerState) -> (Runtime<ViewerState>, f32, f32) {
         let mut rt = Runtime::new(state, view, (1280.0, 780.0), Env::new(true, 2.0));
         let _ = rt.frame(0.0);
