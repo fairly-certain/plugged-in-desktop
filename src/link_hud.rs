@@ -88,8 +88,19 @@ impl LinkRoute {
 
     /// `true` while relayed over HTTPS/TCP and clamped to `<= 1.5 Mbps` / `<= 30 fps`.
     #[must_use]
-    pub(crate) const fn capped_recovery(&self) -> bool {
+    pub(crate) const fn is_capped_recovery(&self) -> bool {
         self.relayed_low_bandwidth
+    }
+
+    /// Banner text shown on the viewer while capped, `None` otherwise: what the cap is, and
+    /// that it lifts by itself.
+    #[must_use]
+    pub(crate) fn cap_banner(&self) -> Option<String> {
+        self.is_capped_recovery().then(|| {
+            format!(
+                "{RELAYED_LOW_BANDWIDTH_LABEL}: media is relayed and capped at {CAPPED_RECOVERY_MAX_MBPS:.1} Mbps / {CAPPED_RECOVERY_MAX_FPS:.0} fps until a direct path is back."
+            )
+        })
     }
 
     /// Pill text shown while capped, `None` otherwise.
@@ -357,7 +368,10 @@ mod tests {
             },
             NetworkPath::Unavailable,
         );
-        assert!(iroh_relay.capped_recovery());
+        assert!(iroh_relay.is_capped_recovery());
+        let banner = iroh_relay.cap_banner().expect("capped route has a banner");
+        assert!(banner.starts_with("Relayed · Low-Bandwidth"), "{banner}");
+        assert!(banner.contains("1.5 Mbps / 30 fps"), "{banner}");
         assert_eq!(
             iroh_relay.tier,
             CarrierTier::IrohRelay {
@@ -369,11 +383,11 @@ mod tests {
 
         let derp = LinkRoute::from_session_kind(SessionTransportKind::DerpRelay);
         assert_eq!(derp.tier, CarrierTier::TailscaleRelay);
-        assert!(derp.capped_recovery());
+        assert!(derp.is_capped_recovery());
 
         let peer_relay =
             LinkRoute::live(CarrierTier::TailscaleRelay, NetworkPath::TailscalePeerRelay);
-        assert!(peer_relay.capped_recovery());
+        assert!(peer_relay.is_capped_recovery());
         assert_eq!(peer_relay.recovery_pill(), Some("Relayed · Low-Bandwidth"));
 
         // Direct tiers stay uncapped.
@@ -383,7 +397,8 @@ mod tests {
             (CarrierTier::IrohDirect, NetworkPath::Unavailable),
         ] {
             let route = LinkRoute::live(tier, path);
-            assert!(!route.capped_recovery(), "{tier:?}");
+            assert!(!route.is_capped_recovery(), "{tier:?}");
+            assert_eq!(route.cap_banner(), None, "{tier:?}");
             assert_eq!(route.recovery_pill(), None);
         }
     }

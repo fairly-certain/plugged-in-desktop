@@ -25,7 +25,9 @@ use plugged_in_protocol::{CarrierTier, StressPreset};
 use plugged_in_session::{StressStage, WaterfallSnapshot};
 
 use crate::link_hud::{CAPPED_RECOVERY_MAX_FPS, CAPPED_RECOVERY_MAX_MBPS, LinkRoute, breaches_cap};
-use crate::state::{ConnectionStatus, HostSourceMode, SessionCommand, ShellTab, ViewerState};
+use crate::state::{
+    ConnectionStatus, HostSourceMode, ReconnectUiState, SessionCommand, ShellTab, ViewerState,
+};
 use crate::theme::{METRICS, Paint};
 
 fn is_dark(state: &ViewerState, cx: &Cx<ViewerState>) -> bool {
@@ -389,7 +391,7 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
     let summary = crate::link_hud::WaterfallHud::summarise(&samples);
     let stress = state.waterfall.stress_snapshot();
     let route = &state.telemetry.route;
-    let (bitrate_scale, fps_scale) = if route.capped_recovery() {
+    let (bitrate_scale, fps_scale) = if route.is_capped_recovery() {
         (
             CAPPED_RECOVERY_MAX_MBPS * 1.5,
             CAPPED_RECOVERY_MAX_FPS * 1.5,
@@ -401,7 +403,7 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
         )
     };
     let t = &state.telemetry;
-    let caps_line = if route.capped_recovery() {
+    let caps_line = if route.is_capped_recovery() {
         format!(
             "Relay limits  {CAPPED_RECOVERY_MAX_MBPS:.1} Mbps · {CAPPED_RECOVERY_MAX_FPS:.0} fps"
         )
@@ -559,8 +561,9 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
     let status_colors = match state.status {
         ConnectionStatus::Live => p.success(),
         ConnectionStatus::IdleSkipping => p.info(),
-        ConnectionStatus::Degraded => p.warning(),
+        ConnectionStatus::Degraded | ConnectionStatus::Reconnecting => p.warning(),
         ConnectionStatus::Waiting => p.info(),
+        ConnectionStatus::Disconnected => p.neutral(),
     };
     let zc_label = if t.frames_rendered == 0 {
         "AWAITING FRAME"
@@ -634,6 +637,7 @@ fn hardware_cursor_overlay(state: &ViewerState, p: Paint) -> Option<El> {
         || !state.cursor.owner.picr_renders_overlay()
         || state.cursor.shape == CursorShape::Hidden
         || state.status == ConnectionStatus::Waiting
+        || state.status.blocks_input()
     {
         return None;
     }
@@ -751,6 +755,12 @@ fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx:
                 tx.live_only();
                 return true;
             }
+            if state.status.blocks_input() {
+                // Reconnecting or disconnected: the key stays here. Whatever the host held
+                // was released when the session went away.
+                tx.live_only();
+                return true;
+            }
             if let Some(hid_code) = keycode_to_hid(*key) {
                 // `forward_key` drops a release the host has no press for, such as one a
                 // `ReleaseAll` already released.
@@ -778,6 +788,8 @@ fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx:
 /// Primary-button gesture on the viewer canvas.
 fn handle_viewer_drag(state: &mut ViewerState, d: &Drag) {
     match d.phase {
+        // Reconnecting or disconnected: no press and no position reaches the host.
+        Phase::Down if state.status.blocks_input() => {}
         Phase::Down => {
             // The host cursor goes under the press first, then the button goes down. A press
             // can arrive with no pointer move before it (the click that activates the window).
@@ -824,7 +836,192 @@ fn waiting_detail(state: &ViewerState) -> String {
         None => "Waiting for a screen session authorized by plugged-in-agent (seat.sock). No direct network listener is open.".to_owned(),
     }
 }
+
+/// Banner headline while reconnecting. The attempt counter is shown only when the recovery
+/// knows how many attempts it will make.
+fn reconnecting_headline(reconnect: &ReconnectUiState) -> String {
+    if reconnect.max_attempts > 0 {
+        format!(
+            "Reconnecting (attempt {} / {})",
+            reconnect.attempt, reconnect.max_attempts
+        )
+    } else {
+        "Reconnecting".to_owned()
+    }
+}
+
+/// Second line of the reconnecting banner: why, and when the next attempt runs.
+fn reconnecting_detail(reconnect: &ReconnectUiState) -> Option<String> {
+    let reason = reconnect
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty());
+    let retry = reconnect
+        .next_retry_ms
+        .map(|ms| format!("next attempt in {:.1} s", ms as f64 / 1000.0));
+    match (reason, retry) {
+        (Some(reason), Some(retry)) => Some(format!("{reason} · {retry}")),
+        (Some(reason), None) => Some(reason.to_owned()),
+        (None, retry) => retry,
+    }
+}
+
+/// Who the disconnect card says was lost.
+fn disconnect_card_peer(reconnect: &ReconnectUiState) -> String {
+    match (
+        reconnect.last_peer_label.as_deref(),
+        reconnect.last_peer_addr,
+    ) {
+        (Some(label), Some(addr)) if label != addr.to_string() => format!("{label} ({addr})"),
+        (Some(label), _) => label.to_owned(),
+        (None, Some(addr)) => addr.to_string(),
+        (None, None) => "the remote peer".to_owned(),
+    }
+}
+
+/// Why the disconnect card says the session ended. Never empty.
+fn disconnect_card_reason(reconnect: &ReconnectUiState) -> &str {
+    reconnect
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .unwrap_or(if reconnect.in_flight {
+            "Asking the signaling coordinator for fresh authorization."
+        } else {
+            "The screen session ended."
+        })
+}
+
+/// `Reconnecting (attempt X / Y)` banner with the reason, while the session is being
+/// re-established. Input is paused for as long as it shows.
+fn reconnecting_banner(state: &ViewerState, p: Paint) -> Option<El> {
+    if state.status != ConnectionStatus::Reconnecting {
+        return None;
+    }
+    let colors = p.warning();
+    Some(
+        row()
+            .key("viewer-reconnecting-banner")
+            .w_full()
+            .items_center()
+            .fill(colors.bg)
+            .border(1.0, colors.fg)
+            .radius(METRICS.radius)
+            .px(METRICS.pad_card)
+            .py(6.0)
+            .gap(METRICS.gap_sm)
+            .child(
+                text(reconnecting_headline(&state.reconnect))
+                    .font(p.mono_metric())
+                    .color(colors.fg),
+            )
+            .child(
+                text(
+                    reconnecting_detail(&state.reconnect)
+                        .unwrap_or_else(|| "Input is paused until the session is back.".to_owned()),
+                )
+                .font(p.mono_metric())
+                .color(p.text())
+                .grow(1.0),
+            ),
+    )
+}
+
+/// `Relayed · Low-Bandwidth` banner on the viewer while `CappedRecovery` clamps the stream.
+fn relay_cap_banner(route: &LinkRoute, p: Paint) -> Option<El> {
+    let label = route.cap_banner()?;
+    let colors = p.warning();
+    Some(
+        row()
+            .key("viewer-relay-cap-banner")
+            .w_full()
+            .items_center()
+            .fill(colors.bg)
+            .border(1.0, colors.fg)
+            .radius(METRICS.radius)
+            .px(METRICS.pad_card)
+            .py(6.0)
+            .child(text(label).font(p.mono_metric()).color(colors.fg).grow(1.0)),
+    )
+}
+
+/// The viewer after its session was lost: who it was with, why it ended, a Reconnect button
+/// and a Dismiss button. No canvas is mounted, so nothing can be forwarded to the host.
+fn disconnected_view(state: &ViewerState, p: Paint) -> El {
+    let reconnect = &state.reconnect;
+    let in_flight = reconnect.in_flight;
+    let card = col()
+        .key("viewer-disconnect-card")
+        .w_full()
+        .fill(p.bg_panel())
+        .border(1.0, p.border())
+        .radius(METRICS.radius)
+        .padding(METRICS.pad_card)
+        .gap(METRICS.gap_sm)
+        .child(
+            text(format!(
+                "Screen session with {} ended",
+                disconnect_card_peer(reconnect)
+            ))
+            .font(p.title())
+            .color(p.text()),
+        )
+        .child(
+            text(disconnect_card_reason(reconnect))
+                .key("viewer-disconnect-reason")
+                .font(p.mono_metric())
+                .color(p.muted())
+                .wrap()
+                .w_full(),
+        )
+        .child(
+            row()
+                .gap(METRICS.gap_sm)
+                .items_center()
+                .child(
+                    Button::new(if in_flight {
+                        "Reconnecting..."
+                    } else {
+                        "Reconnect"
+                    })
+                    .variant(ButtonVariant::Contrast)
+                    .disabled(in_flight || !reconnect.can_manual_reconnect)
+                    .on_press(|s: &mut ViewerState| {
+                        s.request_manual_reconnect();
+                    })
+                    .build(p.k)
+                    .key("viewer-reconnect-button"),
+                )
+                .child(
+                    Button::new("Dismiss")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut ViewerState| {
+                            s.dismiss_disconnect();
+                        })
+                        .build(p.k)
+                        .key("viewer-disconnect-dismiss"),
+                ),
+        );
+
+    col()
+        .key("viewer-disconnected")
+        .w_full()
+        .grow(1.0)
+        .fill(p.bg_subtle())
+        .border(1.0, p.border())
+        .radius(METRICS.radius)
+        .padding(METRICS.pad_outer)
+        .gap(METRICS.gap_md)
+        .children(reconnecting_banner(state, p))
+        .child(card)
+}
+
 fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
+    if state.shows_disconnect_card() {
+        return disconnected_view(state, p);
+    }
     if state.show_hud && state.status != ConnectionStatus::Waiting {
         overlays.push(floating_hud_overlay(state, p));
     }
@@ -878,6 +1075,12 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
         })
         .on_physical_input(handle_viewer_physical_input)
         .on_pointer_move_local(|s: &mut ViewerState, pe: PointerEvent, tx: &mut Tx| {
+            if s.status.blocks_input() {
+                // Reconnecting or disconnected: the pointer moves nothing on the host and
+                // predicts no cursor here.
+                tx.live_only();
+                return;
+            }
             let glyph_before = s.cursor.glyph();
             if let Some((nx, ny, ax, ay)) = local_to_stream_norm(
                 pe.x,
@@ -888,10 +1091,9 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
                 s.telemetry.height,
             ) {
                 if s.input_forwarding {
-                    let now_us = plugged_in_media::now_monotonic_us();
-                    if s.cursor.apply_local_pointer(nx, ny, now_us) {
-                        s.sync_cursor_offset();
-                    }
+                    // Also arms the reconciliation that hands the cursor back to the remote
+                    // position once the pointer rests.
+                    s.apply_local_pointer(nx, ny, plugged_in_media::now_monotonic_us());
                 }
                 s.send_input_kind(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
             }
@@ -907,6 +1109,10 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
             tx.live_only();
         })
         .on_wheel(|s: &mut ViewerState, w: WheelEvent, tx: &mut Tx| {
+            if s.status.blocks_input() {
+                tx.live_only();
+                return true;
+            }
             if w.precise {
                 let phase = match w.phase {
                     GesturePhase::Began => ScrollPhase::Began as u16,
@@ -950,7 +1156,22 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
         surface_box = surface_box.child(cursor_el);
     }
 
-    surface_box
+    // Banners sit above the canvas, in the flow. The canvas keeps its key, so it keeps the
+    // keyboard when one appears or goes.
+    let banners: Vec<El> = reconnecting_banner(state, p)
+        .into_iter()
+        .chain(relay_cap_banner(&state.telemetry.route, p))
+        .collect();
+    if banners.is_empty() {
+        return surface_box;
+    }
+    col()
+        .key("viewer-stage")
+        .w_full()
+        .grow(1.0)
+        .gap(METRICS.gap_sm)
+        .children(banners)
+        .child(surface_box)
 }
 
 fn topology_view(state: &ViewerState, p: Paint) -> El {
@@ -2057,7 +2278,7 @@ mod tests {
             Env::new(true, 2.0),
         );
         let _ = rt.frame(0.0);
-        assert!(rt.state.telemetry.route.capped_recovery());
+        assert!(rt.state.telemetry.route.is_capped_recovery());
         assert_eq!(
             rt.state.telemetry.route.recovery_pill(),
             Some("Relayed · Low-Bandwidth")
@@ -2980,5 +3201,396 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("Flight recorder dump"))
         );
+    }
+
+    fn click(rt: &mut Runtime<ViewerState>, key: &str) {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing element {key}"));
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        let _ = rt.frame(0.0);
+    }
+
+    /// A live viewer whose session was just lost.
+    fn lost_viewer() -> ViewerState {
+        let mut s = ViewerState::scene_viewer_live();
+        s.note_disconnected(
+            "QUIC transport idle timeout".into(),
+            Some("maybe".into()),
+            "192.168.0.65:24940".parse().ok(),
+        );
+        s.notice = Some("Screen session with maybe disconnected".into());
+        s
+    }
+
+    #[test]
+    fn disconnected_card_shows_reason_reconnect_and_dismiss_and_mounts_no_canvas() {
+        let mut rt = Runtime::new(lost_viewer(), view, (1280.0, 780.0), Env::new(true, 2.0));
+        let _ = rt.frame(0.0);
+        for key in [
+            "viewer-disconnected",
+            "viewer-disconnect-card",
+            "viewer-disconnect-reason",
+            "viewer-reconnect-button",
+            "viewer-disconnect-dismiss",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        // No canvas, so no key, button or pointer move can be forwarded. No stream HUD.
+        for key in [
+            "viewer-capture",
+            "native-video-surface",
+            "hardware-cursor-overlay",
+            "hud-bar",
+            "viewer-reconnecting-banner",
+            "viewer-waiting",
+        ] {
+            assert!(rt.find(key).is_none(), "unexpected {key}");
+        }
+        assert_eq!(
+            disconnect_card_reason(&rt.state.reconnect),
+            "QUIC transport idle timeout"
+        );
+        assert_eq!(
+            disconnect_card_peer(&rt.state.reconnect),
+            "maybe (192.168.0.65:24940)"
+        );
+
+        // Reconnect with no live session behind it: an honest refusal on the same card.
+        click(&mut rt, "viewer-reconnect-button");
+        assert_eq!(rt.state.status, ConnectionStatus::Disconnected);
+        assert!(!rt.state.reconnect.in_flight);
+        assert!(rt.state.notice.is_none(), "the stale banner is cleared");
+        assert!(disconnect_card_reason(&rt.state.reconnect).contains("fixture mode"));
+        assert!(rt.find("viewer-disconnect-card").is_some());
+        assert!(rt.find("viewer-capture").is_none());
+        assert!(rt.state.wire_log.is_empty(), "{:?}", rt.state.wire_log);
+
+        // Dismiss: back to the waiting view, with nothing left of the lost session.
+        click(&mut rt, "viewer-disconnect-dismiss");
+        assert_eq!(rt.state.status, ConnectionStatus::Waiting);
+        assert!(rt.find("viewer-disconnect-card").is_none());
+        assert!(rt.find("viewer-waiting").is_some());
+        assert_eq!(rt.state.reconnect.reason, None);
+        assert_eq!(rt.state.reconnect.last_peer_label, None);
+    }
+
+    #[test]
+    fn disconnect_card_texts_fall_back_when_peer_or_reason_is_unknown() {
+        let mut reconnect = ReconnectUiState::default();
+        assert_eq!(disconnect_card_peer(&reconnect), "the remote peer");
+        assert_eq!(
+            disconnect_card_reason(&reconnect),
+            "The screen session ended."
+        );
+        reconnect.last_peer_addr = "10.0.0.7:24940".parse().ok();
+        assert_eq!(disconnect_card_peer(&reconnect), "10.0.0.7:24940");
+        // A label that is only the address is not printed twice.
+        reconnect.last_peer_label = Some("10.0.0.7:24940".into());
+        assert_eq!(disconnect_card_peer(&reconnect), "10.0.0.7:24940");
+        reconnect.in_flight = true;
+        assert!(disconnect_card_reason(&reconnect).contains("fresh authorization"));
+        reconnect.reason = Some("  ".into());
+        assert!(disconnect_card_reason(&reconnect).contains("fresh authorization"));
+    }
+
+    #[test]
+    fn reconnect_button_is_disabled_while_the_request_is_in_flight() {
+        use crate::receiver::{RuneScreenShareHost, ViewerScope};
+        use crate::state::SessionHandle;
+        use plugged_in_desktop_surface::RuneVideoBridge;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        // A production-shaped session with no signalling owner. Its result is queued on an
+        // app that never runs, so the request stays in flight for the whole test.
+        let app = rune::App::new(rune::AppSpec::new(
+            "reconnect-in-flight-test",
+            (640.0, 480.0),
+            ViewerState::default,
+            view,
+        ));
+        let handle = app.handle();
+        let host = RuneScreenShareHost::new(
+            rune::NativeSurface::new(),
+            Arc::new(Mutex::new(RuneVideoBridge::without_wgpu())),
+            handle.clone(),
+            ViewerScope::shared(),
+        );
+        let session =
+            SessionHandle::new(host, None, None, handle, Arc::new(AtomicBool::new(false)));
+        let mut state = lost_viewer();
+        state.session = Some(session.clone());
+        let mut rt = Runtime::new(state, view, (1280.0, 780.0), Env::new(true, 2.0));
+        let _ = rt.frame(0.0);
+
+        click(&mut rt, "viewer-reconnect-button");
+        assert_eq!(rt.state.status, ConnectionStatus::Reconnecting);
+        assert!(rt.state.reconnect.in_flight);
+        assert!(rt.state.notice.is_none());
+        let seq = rt.state.reconnect.request_seq();
+        // The card stays, with its Dismiss button, under the banner. Still no canvas.
+        for key in [
+            "viewer-reconnecting-banner",
+            "viewer-disconnect-card",
+            "viewer-reconnect-button",
+            "viewer-disconnect-dismiss",
+        ] {
+            assert!(rt.find(key).is_some(), "missing {key}");
+        }
+        assert!(rt.find("viewer-capture").is_none());
+        assert_eq!(reconnecting_headline(&rt.state.reconnect), "Reconnecting");
+
+        // The button is disabled: more clicks send no second request.
+        click(&mut rt, "viewer-reconnect-button");
+        click(&mut rt, "viewer-reconnect-button");
+        assert_eq!(rt.state.reconnect.request_seq(), seq);
+        assert!(rt.state.reconnect.in_flight);
+        // No viewer was attached: there is no grant here to attach one from.
+        assert!(session.active_pinned_viewer().is_none());
+
+        // Dismiss gives up on the request.
+        click(&mut rt, "viewer-disconnect-dismiss");
+        assert_eq!(rt.state.status, ConnectionStatus::Waiting);
+        assert!(!rt.state.reconnect.in_flight);
+        assert!(rt.find("viewer-reconnecting-banner").is_none());
+        let _ = session.teardown();
+    }
+
+    #[test]
+    fn reconnecting_banner_shows_the_attempt_counter_and_blocks_canvas_input() {
+        use crate::receiver::{RecoveryStatus, ViewerScope, recovery_status_update};
+
+        let (mut rt, cx, cy) = focused_viewer(ViewerState::scene_viewer_live());
+        assert!(rt.find("viewer-reconnecting-banner").is_none());
+        rt.physical_input(physical_key(PhysicalKeyCode::KeyA, true, Mods::default()));
+        let _ = rt.frame(2.0 / 60.0);
+        assert!(rt.state.remote_held.any());
+        rt.state.wire_log.clear();
+
+        // The recovery owner reports attempt 2 of 5.
+        rt.update(|s, _| {
+            let update = recovery_status_update(
+                ViewerScope::shared(),
+                RecoveryStatus::Reconnecting {
+                    attempt: 2,
+                    max_attempts: 5,
+                    next_retry_ms: Some(1_500),
+                    reason: Some("network path changed".into()),
+                },
+            );
+            assert!(update(s));
+        });
+        let _ = rt.frame(3.0 / 60.0);
+        assert_eq!(rt.state.status, ConnectionStatus::Reconnecting);
+        assert!(rt.find("viewer-reconnecting-banner").is_some());
+        assert!(
+            rt.find("viewer-capture").is_some(),
+            "the stream stays under the banner"
+        );
+        assert!(rt.find("viewer-disconnect-card").is_none());
+        assert!(rt.find("hardware-cursor-overlay").is_none());
+        assert_eq!(
+            reconnecting_headline(&rt.state.reconnect),
+            "Reconnecting (attempt 2 / 5)"
+        );
+        assert_eq!(
+            reconnecting_detail(&rt.state.reconnect).as_deref(),
+            Some("network path changed · next attempt in 1.5 s")
+        );
+        // What the host held was released once, when the recovery began.
+        assert_eq!(rt.state.wire_log, [WireInput::ReleaseAll]);
+        assert!(!rt.state.remote_held.any());
+        rt.state.wire_log.clear();
+
+        // Keys, pointer moves, clicks and scrolling on the canvas: nothing reaches the host,
+        // and the pointer predicts no cursor.
+        let override_before = rt.state.cursor.local_override_until_us;
+        rt.physical_input(physical_key(PhysicalKeyCode::KeyA, false, Mods::default()));
+        rt.physical_input(physical_key(PhysicalKeyCode::KeyB, true, Mods::default()));
+        rt.physical_input(physical_key(PhysicalKeyCode::KeyB, false, Mods::default()));
+        let (cx, cy) = rt.find("viewer-capture").unwrap_or((cx, cy));
+        rt.pointer_move(cx + 30.0, cy + 20.0);
+        rt.pointer_down(cx + 30.0, cy + 20.0);
+        rt.pointer_move(cx + 50.0, cy + 30.0);
+        rt.pointer_up(cx + 50.0, cy + 30.0);
+        rt.wheel(cx + 50.0, cy + 30.0, -3.0);
+        let _ = rt.frame(4.0 / 60.0);
+        assert!(
+            rt.state.wire_log.is_empty(),
+            "input was forwarded while reconnecting: {:?}",
+            rt.state.wire_log
+        );
+        assert!(!rt.state.remote_held.any());
+        assert_eq!(rt.state.cursor.local_override_until_us, override_before);
+
+        // Recovered: the banner goes and the canvas forwards again.
+        rt.update(|s, _| {
+            assert!(recovery_status_update(
+                ViewerScope::shared(),
+                RecoveryStatus::Live
+            )(s));
+        });
+        let _ = rt.frame(5.0 / 60.0);
+        assert_eq!(rt.state.status, ConnectionStatus::Live);
+        assert!(rt.find("viewer-reconnecting-banner").is_none());
+        let (cx, cy) = rt.find("viewer-capture").expect("viewer-capture mounted");
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        let _ = rt.frame(6.0 / 60.0);
+        rt.physical_input(physical_key(PhysicalKeyCode::KeyB, true, Mods::default()));
+        let _ = rt.frame(7.0 / 60.0);
+        assert!(
+            rt.state
+                .wire_log
+                .contains(&WireInput::key_down(hid_of(PhysicalKeyCode::KeyB))),
+            "{:?}",
+            rt.state.wire_log
+        );
+    }
+
+    #[test]
+    fn reconnecting_banner_text_omits_the_counter_without_a_known_limit() {
+        // `ReconnectUiState` keeps its request number to itself, so it is built from its
+        // default and never with a struct literal outside `state`.
+        let mut reconnect = ReconnectUiState::default();
+        assert_eq!(reconnecting_headline(&reconnect), "Reconnecting");
+        reconnect.attempt = 1;
+        assert_eq!(reconnecting_headline(&reconnect), "Reconnecting");
+        assert_eq!(reconnecting_detail(&reconnect), None);
+        reconnect.max_attempts = 3;
+        assert_eq!(
+            reconnecting_headline(&reconnect),
+            "Reconnecting (attempt 1 / 3)"
+        );
+        reconnect.next_retry_ms = Some(250);
+        assert_eq!(
+            reconnecting_detail(&reconnect).as_deref(),
+            Some("next attempt in 0.2 s")
+        );
+        reconnect.next_retry_ms = None;
+        reconnect.reason = Some("host unreachable".into());
+        assert_eq!(
+            reconnecting_detail(&reconnect).as_deref(),
+            Some("host unreachable")
+        );
+    }
+
+    #[test]
+    fn relay_cap_banner_shows_only_while_capped_recovery_clamps_the_stream() {
+        let mut rt = Runtime::new(
+            ViewerState::scene_viewer_relayed(),
+            view,
+            (1280.0, 780.0),
+            Env::new(true, 2.0),
+        );
+        let _ = rt.frame(0.0);
+        assert!(rt.state.telemetry.route.is_capped_recovery());
+        assert!(rt.find("viewer-relay-cap-banner").is_some());
+        assert!(
+            rt.find("viewer-capture").is_some(),
+            "the stream stays mounted"
+        );
+        let banner = rt
+            .state
+            .telemetry
+            .route
+            .cap_banner()
+            .expect("capped route has banner text");
+        assert!(banner.contains("Relayed · Low-Bandwidth"), "{banner}");
+        assert!(
+            banner.contains("1.5 Mbps") && banner.contains("30 fps"),
+            "{banner}"
+        );
+
+        let mut direct = Runtime::new(
+            ViewerState::scene_viewer_live(),
+            view,
+            (1280.0, 780.0),
+            Env::new(true, 2.0),
+        );
+        let _ = direct.frame(0.0);
+        assert!(!direct.state.telemetry.route.is_capped_recovery());
+        assert_eq!(direct.state.telemetry.route.cap_banner(), None);
+        assert!(direct.find("viewer-relay-cap-banner").is_none());
+        assert!(direct.find("viewer-stage").is_none());
+    }
+
+    #[test]
+    fn idle_cursor_reconcile_moves_the_overlay_without_rebuilding_and_rebuilds_to_hide_it() {
+        use crate::state::LOCAL_CURSOR_AUTHORITY_US;
+        use plugged_in_session::CursorUpdate;
+
+        let mut rt = Runtime::new(
+            ViewerState::scene_viewer_live(),
+            view,
+            (1280.0, 780.0),
+            Env::new(true, 2.0),
+        );
+        rt.check_live_only(false);
+        let _ = rt.frame(0.0);
+        let _ = rt.frame(1.0 / 60.0);
+
+        // The local pointer predicts the cursor top right. The remote echo, kept during the
+        // 150 ms window, says bottom left.
+        let t0 = 9_000_000;
+        rt.update_if(move |s, _| {
+            s.apply_local_pointer(0.80, 0.20, t0);
+            false
+        });
+        let echo = CursorUpdate {
+            visible: true,
+            norm_x: 0.30,
+            norm_y: 0.70,
+            shape_id: 1,
+            seq: 913,
+            ..CursorUpdate::default()
+        };
+        rt.update_if(move |s, _| s.apply_remote_cursor(echo, t0 + 20_000));
+        let _ = rt.frame(2.0 / 60.0);
+        let (x0, y0) = rt
+            .find("hardware-cursor-overlay")
+            .expect("the predicted cursor is drawn");
+        let rebuilds = rt.stats.rebuilds;
+
+        // The pointer rests and no further `PICR` arrives: the overlay snaps, the view stays.
+        rt.update_if(move |s, _| s.reconcile_idle_cursor(t0 + LOCAL_CURSOR_AUTHORITY_US));
+        let _ = rt.frame(3.0 / 60.0);
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds,
+            "an idle cursor snap must not re-run view"
+        );
+        let (x1, y1) = rt
+            .find("hardware-cursor-overlay")
+            .expect("cursor stays mounted");
+        assert!(
+            x1 < x0 && y1 > y0,
+            "snapped left and down: ({x0},{y0}) -> ({x1},{y1})"
+        );
+
+        // The remote cursor hides during the next local move. When the pointer rests the
+        // glyph goes away, and that does re-run the view.
+        let t1 = t0 + 1_000_000;
+        rt.update_if(move |s, _| {
+            s.apply_local_pointer(0.50, 0.50, t1);
+            false
+        });
+        let hidden = CursorUpdate {
+            visible: false,
+            seq: 914,
+            ..echo
+        };
+        rt.update_if(move |s, _| s.apply_remote_cursor(hidden, t1 + 20_000));
+        let _ = rt.frame(4.0 / 60.0);
+        assert!(rt.find("hardware-cursor-overlay").is_some());
+        let rebuilds = rt.stats.rebuilds;
+        rt.update_if(move |s, _| s.reconcile_idle_cursor(t1 + LOCAL_CURSOR_AUTHORITY_US));
+        let _ = rt.frame(5.0 / 60.0);
+        assert!(
+            rt.stats.rebuilds > rebuilds,
+            "a glyph that disappears re-runs view"
+        );
+        assert!(rt.find("hardware-cursor-overlay").is_none());
     }
 }

@@ -40,8 +40,9 @@ use rune::{AppHandle, NativeSurface};
 
 use crate::link_hud::LinkRoute;
 use crate::state::{
-    ActiveViewer, ConnectionStatus, SessionCommand, SessionHandle, ShellTab, ViewerState,
-    WanHudStop,
+    ActiveViewer, ConnectionStatus, HARNESS_RECONNECT_REASON, IdleCursorSchedule,
+    ReconnectAttachWindow, ReconnectOutcome, ReconnectRequest, ReconnectRoute,
+    STANDALONE_RECONNECT_REASON, SessionCommand, SessionHandle, ShellTab, ViewerState, WanHudStop,
 };
 
 const SEAT_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(750);
@@ -80,6 +81,11 @@ impl ViewerScope {
         self.0
             .as_ref()
             .is_none_or(|(current, generation)| current.load(Ordering::Acquire) == *generation)
+    }
+
+    /// The viewer generation this scope stands for. `None` for the shared CLI harness host.
+    pub(crate) fn generation(&self) -> Option<u64> {
+        self.0.as_ref().map(|(_, generation)| *generation)
     }
 }
 
@@ -289,13 +295,26 @@ pub(crate) fn apply_stats_update(
     stats: SessionStats,
     pending_rtt_ms: Option<f64>,
 ) -> bool {
-    apply_stats_update_with_push_errors(st, stats, pending_rtt_ms, PushErrorSnapshot::default())
+    apply_stats_update_with_push_errors(
+        st,
+        &ViewerScope::shared(),
+        stats,
+        pending_rtt_ms,
+        PushErrorSnapshot::default(),
+    )
 }
 
-/// Apply one coalesced 250 ms `on_stats` snapshot together with the receiver's `push_frame` error
-/// counters onto `ViewerState`.
+/// Apply one coalesced 250 ms `on_stats` snapshot of the viewer in `scope`, together with the
+/// receiver's `push_frame` error counters, onto `ViewerState`.
+///
+/// A tick is telemetry. It moves the status between `Waiting` and the stream states and
+/// nothing else: it never ends `Reconnecting`, never leaves `Disconnected`, and never brings
+/// back a session the user dismissed. Those end with a peer that connects
+/// ([`peer_connected_update`]), a recovery that reports the session back
+/// ([`recovery_status_update`]) or a new viewer.
 pub(crate) fn apply_stats_update_with_push_errors(
     st: &mut ViewerState,
+    scope: &ViewerScope,
     stats: SessionStats,
     pending_rtt_ms: Option<f64>,
     push_errors: PushErrorSnapshot,
@@ -316,15 +335,28 @@ pub(crate) fn apply_stats_update_with_push_errors(
     let prev_push_errors = st.telemetry.push_frame_errors;
     let prev_consecutive_push_errors = st.telemetry.consecutive_push_frame_errors;
 
-    st.status = match stats.status {
+    let link_status = match stats.status {
         SessionLinkStatus::Waiting => ConnectionStatus::Waiting,
         SessionLinkStatus::Live => ConnectionStatus::Live,
         SessionLinkStatus::IdleSkipping => ConnectionStatus::IdleSkipping,
         SessionLinkStatus::Degraded => ConnectionStatus::Degraded,
     };
+    st.status = match prev_status {
+        // Whoever started the reconnect ends it: the recovery owner, the result of the manual
+        // request, or a peer that connects. A stats tick in between says nothing about it.
+        ConnectionStatus::Reconnecting => ConnectionStatus::Reconnecting,
+        // A lost session stays lost, whatever its telemetry says afterwards. A viewer whose
+        // recovery gave up keeps ticking `Live`, `IdleSkipping` or `Degraded` until it ends,
+        // and none of those is a connection: the card stays and input stays closed.
+        ConnectionStatus::Disconnected => ConnectionStatus::Disconnected,
+        // The user dismissed the lost session. A tick that trails it does not bring its
+        // stream back either.
+        ConnectionStatus::Waiting if st.reconnect.is_dismissed() => ConnectionStatus::Waiting,
+        _ => link_status,
+    };
     if prev_status != ConnectionStatus::Waiting && st.status == ConnectionStatus::Waiting {
         // The canvas unmounts with the stream and can no longer hear a key or button come up.
-        st.release_all_remote();
+        st.release_all_for_scope(scope);
     }
     let notice_changed = if let Some(note) = stats.notice {
         let changed = st.notice.as_deref() != Some(note.as_str());
@@ -359,12 +391,17 @@ pub(crate) fn apply_stats_update_with_push_errors(
     }
     match st.tab {
         ShellTab::Viewer => {
-            if (prev_status == ConnectionStatus::Waiting)
-                != (st.status == ConnectionStatus::Waiting)
-            {
+            // `Waiting` and `Disconnected` draw no stream and no HUD.
+            let draws_stream = |status: ConnectionStatus| {
+                !matches!(
+                    status,
+                    ConnectionStatus::Waiting | ConnectionStatus::Disconnected
+                )
+            };
+            if draws_stream(prev_status) != draws_stream(st.status) {
                 return true;
             }
-            if st.status == ConnectionStatus::Waiting {
+            if !draws_stream(st.status) {
                 return false;
             }
             let hud_changed = st.show_hud
@@ -407,7 +444,7 @@ fn stats_update(
 ) -> impl FnOnce(&mut ViewerState) -> bool + Send + 'static {
     move |st| {
         scope.is_current()
-            && apply_stats_update_with_push_errors(st, stats, pending_rtt_ms, push_errors)
+            && apply_stats_update_with_push_errors(st, &scope, stats, pending_rtt_ms, push_errors)
     }
 }
 
@@ -542,9 +579,18 @@ pub(crate) fn format_disconnect_notice(
 /// The queued UI update for the peer of the viewer in `scope` going away.
 ///
 /// The session is still the current one, so what the host holds is released before it is
-/// forgotten, the fallback surface is restored when provided, and the disconnect reason is
-/// surfaced in `st.notice`. The stats tick that follows finds `Waiting` already set and
-/// releases nothing.
+/// forgotten, the cursor and the stream state are cleared, and the fallback surface is
+/// restored when provided. The viewer then shows `Disconnected` with the genuine reason (the
+/// session's own error, a presentation error, or the plain fact that the peer went away) and
+/// the peer it lost, and offers a manual reconnect. The reason is also kept in `st.notice`.
+///
+/// A disconnect queued by a viewer that has since been replaced or retired changes nothing:
+/// it can never put the card over a newer session. The stats tick that follows finds
+/// `Disconnected` already set and releases nothing.
+///
+/// A session the user already dismissed or stopped (a recovery that gave up showed its card
+/// before the viewer ended) is cleaned up the same way, and nothing more: no card and no
+/// notice come back for it.
 pub(crate) fn disconnect_update(
     scope: ViewerScope,
     listen_addr: SocketAddr,
@@ -555,8 +601,20 @@ pub(crate) fn disconnect_update(
         if !scope.is_current() {
             return;
         }
+        let dismissed = st.reconnect.is_dismissed();
         let prev_peer = st.seat_viewer.as_ref().map(|v| v.host_label.clone());
-        st.release_all_remote();
+        let peer_label = prev_peer.clone().or_else(|| {
+            st.video_peer_connected
+                .then(|| st.telemetry.peer_label.clone())
+        });
+        let peer_addr = st.video_peer_addr;
+        // A recovery that gave up already said why. A disconnect with no reason of its own
+        // keeps that one.
+        let earlier_reason = (st.status == ConnectionStatus::Disconnected)
+            .then(|| st.reconnect.reason.clone())
+            .flatten();
+        st.release_all_for_scope(&scope);
+        st.consumed_keys.clear();
         st.reset_viewer();
         if let Some(surface) = restored_surface {
             st.surface = surface;
@@ -566,11 +624,234 @@ pub(crate) fn disconnect_update(
         } else {
             format!("seat viewer idle ({listen_addr})")
         };
-        st.notice = Some(format_disconnect_notice(
+        if dismissed {
+            // The user put this session aside before it ended. It stays aside.
+            return;
+        }
+        let reason = reason
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty())
+            .or(earlier_reason);
+        st.show_disconnect_notice(format_disconnect_notice(
             prev_peer.as_deref(),
             listen_addr,
             reason.as_deref(),
         ));
+        st.note_disconnected(
+            reason.unwrap_or_else(|| format!("Screen peer disconnected ({listen_addr})")),
+            peer_label,
+            peer_addr,
+        );
+    }
+}
+
+/// The queued UI update for a peer that connected to the viewer in `scope`. Returns whether
+/// the view must re-run.
+///
+/// A connection is the explicit start of a stream. It ends `Disconnected` and `Reconnecting`,
+/// which no stats tick does, and with them the lost session's card, the notice that said the
+/// peer went away, and any reconnect request for it. A notice about anything else stays.
+pub(crate) fn peer_connected_update(
+    scope: ViewerScope,
+    peer_addr: SocketAddr,
+) -> impl FnOnce(&mut ViewerState) -> bool + Send + 'static {
+    move |st| {
+        if !scope.is_current() {
+            return false;
+        }
+        st.status = ConnectionStatus::Live;
+        st.video_peer_connected = true;
+        st.video_peer_addr = Some(peer_addr);
+        st.telemetry.peer_label = peer_addr.to_string();
+        st.note_connected_for_scope(&scope);
+        true
+    }
+}
+
+/// Progress of a recovery that keeps the session (a path or pin change), as its owner reports
+/// it.
+#[allow(
+    dead_code,
+    reason = "reported by the pin-cascade recovery owner (wired in Phase 5b)"
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RecoveryStatus {
+    /// Attempt `attempt` of `max_attempts` is running (`max_attempts == 0`: no known limit).
+    Reconnecting {
+        attempt: u32,
+        max_attempts: u32,
+        /// Delay until the next attempt, when this one is already known to have failed.
+        next_retry_ms: Option<u64>,
+        reason: Option<String>,
+    },
+    /// The session is usable again.
+    Live,
+    /// Recovery gave up. The viewer offers a manual reconnect.
+    Disconnected { reason: String },
+}
+
+/// The queued UI update for a recovery report of the viewer in `scope`. Returns whether the
+/// view must re-run.
+///
+/// Entering `Reconnecting` pauses input: everything the host holds is released first, and
+/// nothing more is forwarded until the recovery reports `Live`. The cursor is cleared with
+/// it: a local prediction and the last remote position both belong to the path that was
+/// lost, so the first `PICR` position after it is shown at once. `Live` only ends a
+/// `Reconnecting` it finds. It never revives a session that was stopped or lost in the
+/// meantime. A report queued by a viewer that has since been replaced changes nothing, and
+/// neither does one for a session the user dismissed.
+#[allow(
+    dead_code,
+    reason = "queued by the pin-cascade recovery owner (wired in Phase 5b)"
+)]
+pub(crate) fn recovery_status_update(
+    scope: ViewerScope,
+    status: RecoveryStatus,
+) -> impl FnOnce(&mut ViewerState) -> bool + Send + 'static {
+    move |st| {
+        if !scope.is_current() || st.reconnect.is_dismissed() {
+            return false;
+        }
+        match status {
+            RecoveryStatus::Reconnecting {
+                attempt,
+                max_attempts,
+                next_retry_ms,
+                reason,
+            } => {
+                if st.status == ConnectionStatus::Disconnected {
+                    // The session is already gone. Only a new one brings it back.
+                    return false;
+                }
+                let entered = st.status != ConnectionStatus::Reconnecting;
+                if entered {
+                    // The canvas stays mounted, so its keys can still come up. They are
+                    // released on the host now, and their releases are dropped afterwards.
+                    st.release_all_for_scope(&scope);
+                    st.consumed_keys.clear();
+                    // No stale cursor survives the reconnect: a local prediction that is
+                    // still armed would otherwise come back with the stream and keep the
+                    // first fresh remote position out.
+                    st.cursor.clear_on_disconnect();
+                    st.sync_cursor_offset();
+                    st.status = ConnectionStatus::Reconnecting;
+                }
+                let reason = reason
+                    .map(|r| r.trim().to_owned())
+                    .filter(|r| !r.is_empty());
+                let peer_label = st.seat_viewer.as_ref().map(|v| v.host_label.clone());
+                let reconnect = &mut st.reconnect;
+                let changed = entered
+                    || reconnect.attempt != attempt
+                    || reconnect.max_attempts != max_attempts
+                    || reconnect.next_retry_ms != next_retry_ms
+                    || reconnect.reason != reason;
+                reconnect.attempt = attempt;
+                reconnect.max_attempts = max_attempts;
+                reconnect.next_retry_ms = next_retry_ms;
+                reconnect.reason = reason;
+                reconnect.can_manual_reconnect = false;
+                if peer_label.is_some() {
+                    reconnect.last_peer_label = peer_label;
+                }
+                if st.video_peer_addr.is_some() {
+                    reconnect.last_peer_addr = st.video_peer_addr;
+                }
+                changed
+            }
+            RecoveryStatus::Live => {
+                if st.status != ConnectionStatus::Reconnecting || st.reconnect.in_flight {
+                    return false;
+                }
+                st.status = ConnectionStatus::Live;
+                st.note_connected_for_scope(&scope);
+                true
+            }
+            RecoveryStatus::Disconnected { reason } => {
+                if st.status == ConnectionStatus::Disconnected {
+                    return false;
+                }
+                st.release_all_for_scope(&scope);
+                st.consumed_keys.clear();
+                st.cursor.clear_on_disconnect();
+                st.sync_cursor_offset();
+                let peer_label = st.seat_viewer.as_ref().map(|v| v.host_label.clone());
+                let peer_addr = st.video_peer_addr;
+                st.note_disconnected(reason, peer_label, peer_addr);
+                true
+            }
+        }
+    }
+}
+
+/// The queued UI update for the result of manual reconnect `request_seq`. Returns whether the
+/// view must re-run. A result whose request is no longer in flight changes nothing (see
+/// [`ViewerState::finish_manual_reconnect`]).
+pub(crate) fn manual_reconnect_result_update(
+    request_seq: u64,
+    outcome: ReconnectOutcome,
+) -> impl FnOnce(&mut ViewerState) -> bool + Send + 'static {
+    move |st| st.finish_manual_reconnect(request_seq, outcome)
+}
+
+/// Run one manual reconnect on `route` and say how it ended.
+///
+/// Authority comes only from the signalling owner, which gets a brand-new
+/// `ViewerSessionGrant` for it. Nothing is cached here and nothing old is sent again. With no
+/// owner and no harness, `refresh_seat` runs and the user is told what is missing.
+///
+/// The CLI harness viewer listens for its peer, so there is nothing to dial for the session
+/// that was lost. The harness `--host` target is outgoing sharing to another machine. It is
+/// not the peer that went away, and it is never started or restarted here: this function is
+/// given no way to do so.
+pub(crate) fn run_manual_reconnect(
+    route: &ReconnectRoute,
+    request: &ReconnectRequest,
+    refresh_seat: impl FnOnce(),
+) -> ReconnectOutcome {
+    match route {
+        ReconnectRoute::Owner(handler) => match handler(request) {
+            Ok(()) => ReconnectOutcome::Started,
+            Err(err) => {
+                let err = err.trim();
+                ReconnectOutcome::Refused(if err.is_empty() {
+                    "Reconnect failed: the signaling coordinator gave no fresh authorization."
+                        .to_owned()
+                } else {
+                    format!("Reconnect failed: {err}")
+                })
+            }
+        },
+        ReconnectRoute::Harness => ReconnectOutcome::Refused(HARNESS_RECONNECT_REASON.to_owned()),
+        ReconnectRoute::Standalone => {
+            refresh_seat();
+            ReconnectOutcome::Refused(STANDALONE_RECONNECT_REASON.to_owned())
+        }
+    }
+}
+
+/// Reports the result of one manual reconnect when dropped. A signalling owner that panics
+/// still ends the request, as a refusal, so the viewer never stays on `Reconnecting`.
+struct ReconnectCompletion {
+    handle: AppHandle<ViewerState>,
+    request_seq: u64,
+    /// Open while the signalling owner works on the request. `None` on a route that has no
+    /// owner, where nothing may attach a viewer.
+    attach_window: Option<ReconnectAttachWindow>,
+    outcome: Option<ReconnectOutcome>,
+}
+
+impl Drop for ReconnectCompletion {
+    fn drop(&mut self) {
+        // The owner is done: a viewer it presents for this request from here on is refused.
+        if let Some(window) = self.attach_window.take() {
+            window.close();
+        }
+        let outcome = self.outcome.take().unwrap_or_else(|| {
+            ReconnectOutcome::Refused("Reconnect failed: the request ended unexpectedly.".into())
+        });
+        let update = manual_reconnect_result_update(self.request_seq, outcome);
+        self.handle.update_if(move |st, _tx| update(st));
     }
 }
 
@@ -656,17 +937,8 @@ impl ScreenShareHost for RuneScreenShareHost {
     }
 
     fn on_peer_connected(&self, peer_addr: SocketAddr) {
-        let peer_str = peer_addr.to_string();
-        let scope = self.scope.clone();
-        self.handle.update_if(move |st, _tx| {
-            if !scope.is_current() {
-                return false;
-            }
-            st.status = ConnectionStatus::Live;
-            st.video_peer_connected = true;
-            st.telemetry.peer_label = peer_str;
-            true
-        });
+        let update = peer_connected_update(self.scope.clone(), peer_addr);
+        self.handle.update_if(move |st, _tx| update(st));
     }
 
     fn on_peer_disconnected(&self, listen_addr: SocketAddr) {
@@ -1360,6 +1632,58 @@ pub(crate) fn spawn_viewer_wan_hud_ticker(
     }
 }
 
+/// Ensures [`IdleCursorSchedule::mark_exited`] always runs when its worker thread exits.
+struct IdleCursorExitGuard(Arc<IdleCursorSchedule>);
+
+impl Drop for IdleCursorExitGuard {
+    fn drop(&mut self) {
+        self.0.mark_exited();
+    }
+}
+
+/// Worker that hands the cursor overlay back to the remote position once the local pointer
+/// has rested for `LOCAL_CURSOR_AUTHORITY_US`.
+///
+/// It sleeps on `schedule` until the deadline the last pointer move armed, and waits without
+/// polling while none is armed. When a deadline comes due it queues one UI update, fenced by
+/// `scope`: a viewer that was replaced in the meantime moves nothing. The update moves the
+/// overlay through its `Live` binding and re-runs the view only when the glyph appears or
+/// disappears. The thread ends when `schedule` is stopped: on disconnect, on replacement, at
+/// exit teardown, or when its owner is dropped.
+pub(crate) fn spawn_idle_cursor_worker(
+    schedule: Arc<IdleCursorSchedule>,
+    scope: ViewerScope,
+    handle: AppHandle<ViewerState>,
+) {
+    let worker = Arc::clone(&schedule);
+    let spawned = std::thread::Builder::new()
+        .name("plugged-in-idle-cursor".into())
+        .spawn(move || {
+            let _exit_guard = IdleCursorExitGuard(Arc::clone(&worker));
+            worker.run(plugged_in_media::now_monotonic_us, || {
+                if !scope.is_current() {
+                    worker.stop();
+                    return;
+                }
+                let update = idle_cursor_update(scope.clone());
+                handle.update_if(move |st, _tx| update(st, plugged_in_media::now_monotonic_us()));
+            });
+        });
+    if spawned.is_err() {
+        // No worker: the cursor is reconciled by the next `PICR` packet, as before.
+        schedule.stop();
+        schedule.mark_exited();
+    }
+}
+
+/// The queued UI update for a due idle cursor deadline of the viewer in `scope`. Returns
+/// whether the view must re-run (the glyph appeared or disappeared).
+fn idle_cursor_update(
+    scope: ViewerScope,
+) -> impl FnOnce(&mut ViewerState, u64) -> bool + Send + 'static {
+    move |st, now_us| scope.is_current() && st.reconcile_idle_cursor(now_us)
+}
+
 /// Write the flight-recorder bundle JSON (with the viewer trace drained from `telemetry`).
 fn write_flight_bundle(
     path: &std::path::Path,
@@ -1432,7 +1756,16 @@ pub(crate) fn spawn_session(
         Arc::clone(&poll_shutdown),
     );
     if has_harness {
+        // The harness host is never replaced, so its cursor worker lives as long as the
+        // session handle does.
+        let idle_cursor = Arc::new(IdleCursorSchedule::default());
+        spawn_idle_cursor_worker(
+            Arc::clone(&idle_cursor),
+            ViewerScope::shared(),
+            handle.clone(),
+        );
         spawn_harness_wan_hud_ticker(handle, poll_shutdown);
+        return session.with_harness_idle_cursor(idle_cursor);
     }
     session
 }
@@ -1503,12 +1836,9 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                 harness.send(plugged_in_session::SessionCommand::ForwardInput(ev));
             }
         }
-        SessionCommand::ReleaseAllNow => {
-            if let Some(viewer) = session.active_pinned_viewer().as_deref() {
-                viewer.handle.release_all_now();
-            } else if let Some(harness) = session.harness_session.as_deref() {
-                harness.release_all_now();
-            }
+        SessionCommand::ReleaseAllNow => session.release_all_now(),
+        SessionCommand::ReleaseAllFor(generation) => {
+            let _ = session.release_all_for_generation(generation);
         }
         SessionCommand::ForceKeyframe => {
             if let Some(viewer) = session.active_pinned_viewer().as_deref() {
@@ -1518,6 +1848,8 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
             }
         }
         SessionCommand::StartHost { target, source } => {
+            #[cfg(test)]
+            session.note_dispatch(crate::state::DispatchNote::StartHost(target));
             if let Some(harness) = harness_or_notice(session, "Direct host sharing") {
                 harness.start_host(target, source);
             }
@@ -1698,6 +2030,39 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                         });
                     }
                 });
+        }
+        SessionCommand::ManualReconnect { request } => {
+            let route = session.reconnect_route();
+            let owner_route = matches!(route, ReconnectRoute::Owner(_));
+            // Reports the result when dropped, wherever the request ends. Only the signalling
+            // owner may attach a viewer for the request, and only until it is done with it.
+            let mut completion = ReconnectCompletion {
+                handle: handle.clone(),
+                request_seq: request.request_seq,
+                attach_window: owner_route
+                    .then(|| session.open_reconnect_window(request.request_seq)),
+                outcome: None,
+            };
+            if owner_route {
+                // The signalling owner talks to the agent and the peer: off the UI thread.
+                let spawned = std::thread::Builder::new()
+                    .name("plugged-in-viewer-reconnect".into())
+                    .spawn(move || {
+                        let mut completion = completion;
+                        completion.outcome = Some(run_manual_reconnect(&route, &request, || {}));
+                    });
+                if spawned.is_err() {
+                    // The dropped closure reported "ended unexpectedly". Say why.
+                    post_notice(
+                        handle,
+                        "Could not start the reconnect worker thread.".into(),
+                    );
+                }
+            } else {
+                completion.outcome = Some(run_manual_reconnect(&route, &request, || {
+                    dispatch_command(session, SessionCommand::RefreshSeat);
+                }));
+            }
         }
         SessionCommand::RequestPermission(kind) => {
             let client = seat_client.cloned();
@@ -2513,14 +2878,18 @@ mod tests {
         disconnect_update(scope.clone(), listen, None, None)(&mut st);
         assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
         assert!(!st.remote_held.any());
-        assert_eq!(st.status, ConnectionStatus::Waiting);
+        assert_eq!(st.status, ConnectionStatus::Disconnected);
 
-        // The tick that follows finds `Waiting` already set. Nothing more is sent.
+        // The tick that follows finds the session gone already. Nothing more is sent, and
+        // the disconnect card stays.
         let _ = stats_update(scope, waiting_stats(), None, PushErrorSnapshot::default())(&mut st);
         assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+        assert_eq!(st.status, ConnectionStatus::Disconnected);
 
-        // The shared harness host is never replaced: its disconnect always releases.
+        // The shared harness host is never replaced: its disconnect always releases. Its
+        // peer dials in again first.
         assert!(ViewerScope::shared().is_current());
+        st.status = ConnectionStatus::Live;
         assert!(st.forward_key(0x04, true));
         disconnect_update(ViewerScope::shared(), listen, None, None)(&mut st);
         assert_eq!(st.wire_log.last(), Some(&WireInput::ReleaseAll));
@@ -2604,7 +2973,7 @@ mod tests {
             Some("QUIC transport idle timeout".into()),
             Some(fallback_surface),
         )(&mut st);
-        assert_eq!(st.status, ConnectionStatus::Waiting);
+        assert_eq!(st.status, ConnectionStatus::Disconnected);
         assert!(!st.video_peer_connected);
         assert!(st.seat_viewer.is_none());
         assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
@@ -2612,6 +2981,14 @@ mod tests {
         assert!(notice.contains("maybe"), "{notice}");
         assert!(notice.contains("127.0.0.1:24940"), "{notice}");
         assert!(notice.contains("QUIC transport idle timeout"), "{notice}");
+        // The card gets the genuine reason and the peer, and offers a manual reconnect.
+        assert_eq!(
+            st.reconnect.reason.as_deref(),
+            Some("QUIC transport idle timeout")
+        );
+        assert_eq!(st.reconnect.last_peer_label.as_deref(), Some("maybe"));
+        assert!(st.reconnect.can_manual_reconnect && !st.reconnect.in_flight);
+        assert!(st.shows_disconnect_card());
 
         // Abrupt disconnect without an explicit prior notice still explains the disconnect.
         st.seat_viewer = Some(SeatViewerSummary {
@@ -2751,6 +3128,7 @@ mod tests {
         };
         assert!(apply_stats_update_with_push_errors(
             &mut st,
+            &ViewerScope::shared(),
             stats,
             None,
             host.push_error_snapshot(),
@@ -3068,6 +3446,835 @@ mod tests {
         assert!(
             err_notice.contains("Pinned screen viewer setup failed: connection refused"),
             "{err_notice}"
+        );
+    }
+
+    /// A production-shaped session: no harness, no `seat.sock` client, no signalling owner.
+    fn standalone_session(name: &'static str) -> SessionHandle {
+        let app = rune::App::new(rune::AppSpec::new(
+            name,
+            (640.0, 480.0),
+            ViewerState::default,
+            crate::ui::view,
+        ));
+        let handle = app.handle();
+        let host = RuneScreenShareHost::new(
+            NativeSurface::new(),
+            Arc::new(Mutex::new(RuneVideoBridge::without_wgpu())),
+            handle.clone(),
+            ViewerScope::shared(),
+        );
+        SessionHandle::new(host, None, None, handle, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn live_stats() -> SessionStats {
+        SessionStats {
+            status: SessionLinkStatus::Live,
+            ..waiting_stats()
+        }
+    }
+
+    fn lost_session_request() -> ReconnectRequest {
+        ReconnectRequest {
+            request_seq: 1,
+            peer_label: Some("maybe".into()),
+            peer_addr: "192.168.0.65:24940".parse().ok(),
+            reason: Some("QUIC transport idle timeout".into()),
+        }
+    }
+
+    #[test]
+    fn disconnect_update_keeps_peer_addr_and_fallback_reason_and_clears_cursor_and_input() {
+        use crate::state::{LOCAL_CURSOR_AUTHORITY_US, WireInput};
+        use rune::PhysicalKeyCode;
+
+        let listen: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+        let peer: SocketAddr = "192.168.0.65:51820".parse().expect("addr");
+        let mut st = ViewerState::scene_viewer_live();
+        st.video_peer_addr = Some(peer);
+        st.apply_local_pointer(0.70, 0.30, 1_000_000);
+        assert_eq!(
+            st.cursor.local_override_until_us,
+            1_000_000 + LOCAL_CURSOR_AUTHORITY_US
+        );
+        assert!(st.forward_key(0x04, true));
+        assert!(st.forward_button(true));
+        st.consume_key(PhysicalKeyCode::KeyI);
+        st.wire_log.clear();
+
+        // The peer goes away with no error on record: the plain fact is the reason.
+        disconnect_update(ViewerScope::shared(), listen, None, None)(&mut st);
+        assert_eq!(st.status, ConnectionStatus::Disconnected);
+        assert_eq!(
+            st.reconnect.reason.as_deref(),
+            Some("Screen peer disconnected (127.0.0.1:24940)")
+        );
+        assert_eq!(
+            st.reconnect.last_peer_label.as_deref(),
+            Some("maybe (192.168.0.65)"),
+            "with no seat viewer summary the connected peer label is kept"
+        );
+        assert_eq!(st.reconnect.last_peer_addr, Some(peer));
+        assert!(st.reconnect.can_manual_reconnect);
+
+        // Held input is released on the host once, and forgotten here.
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+        assert!(!st.remote_held.any());
+        assert!(st.consumed_keys.is_empty());
+        // The cursor overlay is gone, and no local override is left armed.
+        assert!(!st.cursor.visible);
+        assert!(st.cursor.glyph().is_none());
+        assert_eq!(st.cursor.local_override_until_us, 0);
+        assert!(!st.reconcile_idle_cursor(u64::MAX));
+        // The stream state is cleared.
+        assert!(!st.video_peer_connected);
+        assert_eq!(st.video_peer_addr, None);
+
+        // Nothing more reaches the host until a session is back.
+        assert!(!st.forward_key(0x05, true));
+        assert!(!st.forward_button(true));
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+
+        // The harness keeps ticking after its peer left. A tick is not a connection: the
+        // card stays and nothing reaches the host.
+        let _ = stats_update(
+            ViewerScope::shared(),
+            live_stats(),
+            None,
+            PushErrorSnapshot::default(),
+        )(&mut st);
+        assert_eq!(st.status, ConnectionStatus::Disconnected);
+        assert!(st.shows_disconnect_card());
+        assert!(!st.forward_key(0x05, true));
+
+        // A peer that connects again ends the card.
+        assert!(peer_connected_update(ViewerScope::shared(), peer)(&mut st));
+        assert_eq!(st.status, ConnectionStatus::Live);
+        assert_eq!(st.reconnect.reason, None);
+        assert!(!st.shows_disconnect_card());
+        assert_eq!(st.video_peer_addr, Some(peer));
+    }
+
+    #[test]
+    fn telemetry_never_revives_a_session_whose_recovery_gave_up() {
+        let current = Arc::new(AtomicU64::new(3));
+        let scope = ViewerScope::viewer(Arc::clone(&current), 3);
+        let peer: SocketAddr = "192.168.0.65:51820".parse().expect("addr");
+        let mut st = ViewerState::scene_viewer_live();
+        assert!(recovery_status_update(
+            scope.clone(),
+            RecoveryStatus::Disconnected {
+                reason: "no path to the host after 3 attempts".into(),
+            }
+        )(&mut st));
+        assert_eq!(st.status, ConnectionStatus::Disconnected);
+        assert!(!st.video_peer_connected);
+        st.wire_log.clear();
+
+        // The viewer has not ended yet, and its ticks trail in. No peer connected: none of
+        // them brings the session back.
+        for link in [
+            SessionLinkStatus::Live,
+            SessionLinkStatus::IdleSkipping,
+            SessionLinkStatus::Degraded,
+        ] {
+            let stats = SessionStats {
+                status: link,
+                ..waiting_stats()
+            };
+            let _ = stats_update(scope.clone(), stats, None, PushErrorSnapshot::default())(&mut st);
+            assert_eq!(st.status, ConnectionStatus::Disconnected, "{link:?}");
+            assert!(st.shows_disconnect_card(), "{link:?}");
+            assert!(!st.input_gate_open(), "{link:?}");
+            assert!(!st.video_peer_connected, "{link:?}");
+            assert!(st.reconnect.can_manual_reconnect, "{link:?}");
+            assert_eq!(
+                st.reconnect.reason.as_deref(),
+                Some("no path to the host after 3 attempts"),
+                "{link:?}"
+            );
+            assert!(!st.forward_key(0x04, true), "{link:?}");
+            assert!(!st.forward_button(true), "{link:?}");
+        }
+        assert!(st.wire_log.is_empty(), "{:?}", st.wire_log);
+
+        // A peer that connects is a connection: the card goes and input flows again.
+        assert!(peer_connected_update(scope, peer)(&mut st));
+        assert_eq!(st.status, ConnectionStatus::Live);
+        assert!(st.video_peer_connected);
+        assert!(!st.shows_disconnect_card());
+        assert!(st.input_gate_open());
+        assert!(st.forward_key(0x04, true));
+    }
+
+    #[test]
+    fn late_disconnect_of_a_dismissed_or_stopped_session_brings_back_no_card_and_no_notice() {
+        use crate::state::{SeatViewerSummary, WireInput};
+
+        let listen: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+        let peer: SocketAddr = "192.168.0.65:51820".parse().expect("addr");
+        let current = Arc::new(AtomicU64::new(7));
+        let scope = ViewerScope::viewer(Arc::clone(&current), 7);
+        let gave_up = || RecoveryStatus::Disconnected {
+            reason: "no path to the host after 3 attempts".into(),
+        };
+        // A viewer whose recovery gave up. It shows the card before it has ended.
+        let lost = |scope: &ViewerScope| {
+            let mut st = ViewerState::scene_viewer_live();
+            st.seat_viewer = Some(SeatViewerSummary {
+                session_id: "scr-dismissed".into(),
+                host_label: "maybe".into(),
+                interactive: true,
+            });
+            assert!(recovery_status_update(scope.clone(), gave_up())(&mut st));
+            assert!(st.shows_disconnect_card());
+            st.wire_log.clear();
+            st
+        };
+
+        let put_aside: [(&str, fn(&mut ViewerState)); 3] = [
+            ("Dismiss", ViewerState::dismiss_disconnect),
+            ("Stop Session", ViewerState::stop_seat_session),
+            ("Stop Screen Share", ViewerState::stop_seat_screen_session),
+        ];
+        for (what, put_aside) in put_aside {
+            let mut st = lost(&scope);
+            put_aside(&mut st);
+            assert_eq!(st.status, ConnectionStatus::Waiting, "{what}");
+            assert!(st.reconnect.is_dismissed(), "{what}");
+            let notice_before = st.notice.clone();
+
+            // The retiring viewer delivers its terminal disconnect, on the scope that still
+            // matches.
+            disconnect_update(
+                scope.clone(),
+                listen,
+                Some("QUIC transport idle timeout".into()),
+                Some(NativeSurface::new()),
+            )(&mut st);
+            assert_eq!(st.status, ConnectionStatus::Waiting, "{what}");
+            assert!(!st.shows_disconnect_card(), "{what}");
+            assert_eq!(st.notice, notice_before, "{what}: no disconnect notice");
+            assert_eq!(st.reconnect.reason, None, "{what}");
+            assert!(!st.reconnect.can_manual_reconnect, "{what}");
+            // The viewer is cleaned up all the same.
+            assert!(st.seat_viewer.is_none(), "{what}");
+            assert!(!st.video_peer_connected, "{what}");
+            assert_eq!(st.wire_log, [WireInput::ReleaseAll], "{what}");
+
+            // Nothing else the old session still delivers brings it back either.
+            assert!(
+                !recovery_status_update(scope.clone(), gave_up())(&mut st),
+                "{what}"
+            );
+            assert!(
+                !recovery_status_update(
+                    scope.clone(),
+                    RecoveryStatus::Reconnecting {
+                        attempt: 1,
+                        max_attempts: 3,
+                        next_retry_ms: None,
+                        reason: Some("late".into()),
+                    }
+                )(&mut st),
+                "{what}"
+            );
+            let _ = stats_update(
+                scope.clone(),
+                live_stats(),
+                None,
+                PushErrorSnapshot::default(),
+            )(&mut st);
+            assert_eq!(st.status, ConnectionStatus::Waiting, "{what}");
+            assert!(!st.shows_disconnect_card(), "{what}");
+            assert_eq!(st.notice, notice_before, "{what}");
+        }
+
+        // A brand-new viewer is reported as usual: its start ends the dismissal.
+        let mut st = lost(&scope);
+        st.dismiss_disconnect();
+        current.store(8, Ordering::Release);
+        let next = ViewerScope::viewer(Arc::clone(&current), 8);
+        st.note_viewer_started();
+        assert!(!st.reconnect.is_dismissed());
+        assert!(peer_connected_update(next.clone(), peer)(&mut st));
+        assert_eq!(st.status, ConnectionStatus::Live);
+        disconnect_update(
+            next,
+            listen,
+            Some("QUIC transport idle timeout".into()),
+            None,
+        )(&mut st);
+        assert_eq!(st.status, ConnectionStatus::Disconnected);
+        assert!(st.shows_disconnect_card());
+        assert!(
+            st.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("QUIC transport idle timeout")),
+            "{:?}",
+            st.notice
+        );
+
+        // So is a harness peer that dials in again after a dismissal: connecting ends it.
+        let mut st = ViewerState::scene_viewer_live();
+        disconnect_update(ViewerScope::shared(), listen, None, None)(&mut st);
+        st.dismiss_disconnect();
+        assert!(st.reconnect.is_dismissed());
+        assert!(peer_connected_update(ViewerScope::shared(), peer)(&mut st));
+        assert!(!st.reconnect.is_dismissed());
+        disconnect_update(ViewerScope::shared(), listen, None, None)(&mut st);
+        assert_eq!(st.status, ConnectionStatus::Disconnected);
+        assert!(st.shows_disconnect_card());
+        assert!(st.notice.is_some());
+    }
+
+    #[test]
+    fn fresh_connection_clears_the_disconnect_notice_and_keeps_any_other_notice() {
+        let listen: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+        let peer: SocketAddr = "192.168.0.65:51820".parse().expect("addr");
+        let scope = ViewerScope::shared();
+
+        // The peer goes away: the notice says so.
+        let mut st = ViewerState::scene_viewer_live();
+        disconnect_update(
+            scope.clone(),
+            listen,
+            Some("QUIC transport idle timeout".into()),
+            None,
+        )(&mut st);
+        let shown = st.notice.clone().expect("disconnect notice");
+        assert!(shown.contains("disconnected"), "{shown}");
+        // It connects again: the notice goes with the card.
+        assert!(peer_connected_update(scope.clone(), peer)(&mut st));
+        assert_eq!(st.status, ConnectionStatus::Live);
+        assert_eq!(st.notice, None, "the stale disconnect notice is cleared");
+
+        // Something else was said after the disconnect. That notice is not the disconnect
+        // notice, so it stays.
+        disconnect_update(scope.clone(), listen, None, None)(&mut st);
+        assert!(st.notice.is_some());
+        st.notice = Some("Flight-recorder bundle written to /tmp/bundle.json".into());
+        assert!(peer_connected_update(scope.clone(), peer)(&mut st));
+        assert_eq!(
+            st.notice.as_deref(),
+            Some("Flight-recorder bundle written to /tmp/bundle.json")
+        );
+
+        // A notice with no disconnect before it stays too.
+        let mut st = ViewerState::scene_viewer_live();
+        st.notice = Some("Host sharing stopped".into());
+        assert!(peer_connected_update(scope.clone(), peer)(&mut st));
+        assert_eq!(st.notice.as_deref(), Some("Host sharing stopped"));
+
+        // A disconnect notice that was extended (a lease cleanup warning) is still the
+        // disconnect notice.
+        disconnect_update(scope.clone(), listen, None, None)(&mut st);
+        let extended = format!(
+            "{} (agent lease cleanup failed: timeout)",
+            st.notice.as_deref().expect("disconnect notice")
+        );
+        st.show_disconnect_notice(extended);
+        assert!(peer_connected_update(scope, peer)(&mut st));
+        assert_eq!(st.notice, None);
+    }
+
+    #[test]
+    fn entering_reconnecting_clears_the_cursor_so_a_fresh_remote_position_wins() {
+        use crate::state::LOCAL_CURSOR_AUTHORITY_US;
+
+        let scope = ViewerScope::shared();
+        let remote = |seq: u32, norm_x: f32, norm_y: f32| CursorUpdate {
+            visible: true,
+            norm_x,
+            norm_y,
+            shape_id: 1,
+            seq,
+            ..CursorUpdate::default()
+        };
+        let mut st = ViewerState::scene_viewer_live();
+        let t0 = 6_000_000;
+        // The remote cursor rests bottom left. The local pointer predicts it top right.
+        let _ = st.apply_remote_cursor(remote(900, 0.20, 0.80), t0 - 1_000_000);
+        st.apply_local_pointer(0.80, 0.20, t0);
+        assert_eq!(
+            st.cursor.local_override_until_us,
+            t0 + LOCAL_CURSOR_AUTHORITY_US
+        );
+        assert!(st.cursor.glyph().is_some());
+
+        // The path is lost. Nothing of the cursor survives it.
+        assert!(recovery_status_update(
+            scope.clone(),
+            RecoveryStatus::Reconnecting {
+                attempt: 1,
+                max_attempts: 3,
+                next_retry_ms: None,
+                reason: Some("network path changed".into()),
+            }
+        )(&mut st));
+        assert_eq!(st.status, ConnectionStatus::Reconnecting);
+        assert_eq!(st.cursor.local_override_until_us, 0);
+        assert!(st.cursor.glyph().is_none());
+        assert!(!st.cursor.visible && !st.cursor.remote_visible);
+        assert_eq!(st.cursor.seq, 0);
+        assert_eq!(st.cursor_offset.get(), st.cursor_overlay_origin());
+        // The deadline the pointer armed finds nothing left to hand back.
+        assert!(!st.reconcile_idle_cursor(t0 + LOCAL_CURSOR_AUTHORITY_US));
+        assert!(st.cursor.glyph().is_none());
+
+        // The session is back inside the 150 ms window, and the host says where its cursor
+        // is now. Its sequence started again, below the old one.
+        let _ = st.apply_remote_cursor(remote(3, 0.35, 0.65), t0 + 60_000);
+        assert!(recovery_status_update(scope, RecoveryStatus::Live)(&mut st));
+        assert_eq!(st.status, ConnectionStatus::Live);
+        assert!(st.cursor.visible);
+        assert!(st.cursor.glyph().is_some());
+        assert!(
+            (st.cursor.norm_x - 0.35).abs() < 1e-6,
+            "{}",
+            st.cursor.norm_x
+        );
+        assert!(
+            (st.cursor.norm_y - 0.65).abs() < 1e-6,
+            "{}",
+            st.cursor.norm_y
+        );
+        assert_eq!(st.cursor.seq, 3);
+        assert_eq!(st.cursor_offset.get(), st.cursor_overlay_origin());
+    }
+
+    #[test]
+    fn recovery_status_update_pauses_input_reports_attempts_and_is_generation_fenced() {
+        use crate::state::WireInput;
+
+        let current = Arc::new(AtomicU64::new(4));
+        let scope = ViewerScope::viewer(Arc::clone(&current), 4);
+        let reconnecting = |attempt: u32, reason: &str| RecoveryStatus::Reconnecting {
+            attempt,
+            max_attempts: 3,
+            next_retry_ms: Some(500),
+            reason: Some(reason.to_owned()),
+        };
+        let mut st = ViewerState::scene_viewer_live();
+        assert!(st.forward_key(0x04, true));
+        assert!(st.forward_button(true));
+        st.wire_log.clear();
+
+        // Recovery starts: held keys are released, and input is paused.
+        assert!(recovery_status_update(
+            scope.clone(),
+            reconnecting(1, "network path changed")
+        )(&mut st));
+        assert_eq!(st.status, ConnectionStatus::Reconnecting);
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+        assert!(!st.remote_held.any());
+        assert_eq!((st.reconnect.attempt, st.reconnect.max_attempts), (1, 3));
+        assert_eq!(st.reconnect.next_retry_ms, Some(500));
+        assert_eq!(st.reconnect.reason.as_deref(), Some("network path changed"));
+        assert!(!st.reconnect.in_flight && !st.reconnect.can_manual_reconnect);
+        assert!(
+            !st.shows_disconnect_card(),
+            "the stream is still attached: the canvas stays, under the banner"
+        );
+        assert!(!st.forward_key(0x05, true));
+        assert!(!st.forward_button(true));
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+
+        // The same report again changes nothing. The next attempt redraws, releases nothing.
+        assert!(!recovery_status_update(
+            scope.clone(),
+            reconnecting(1, "network path changed")
+        )(&mut st));
+        assert!(recovery_status_update(
+            scope.clone(),
+            reconnecting(2, "network path changed")
+        )(&mut st));
+        assert_eq!(st.reconnect.attempt, 2);
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+
+        // A stats tick in between does not end the recovery.
+        let _ = stats_update(
+            scope.clone(),
+            live_stats(),
+            None,
+            PushErrorSnapshot::default(),
+        )(&mut st);
+        assert_eq!(st.status, ConnectionStatus::Reconnecting);
+
+        // Recovered: live again, nothing about the recovery is left, input flows.
+        assert!(recovery_status_update(scope.clone(), RecoveryStatus::Live)(
+            &mut st
+        ));
+        assert_eq!(st.status, ConnectionStatus::Live);
+        assert_eq!((st.reconnect.attempt, st.reconnect.max_attempts), (0, 0));
+        assert_eq!(st.reconnect.reason, None);
+        assert!(st.forward_key(0x05, true));
+        assert!(!recovery_status_update(scope.clone(), RecoveryStatus::Live)(&mut st));
+
+        // Recovery gives up: held keys are released and the card offers a manual reconnect.
+        st.wire_log.clear();
+        assert!(recovery_status_update(
+            scope.clone(),
+            RecoveryStatus::Disconnected {
+                reason: "no path to the host after 3 attempts".into(),
+            }
+        )(&mut st));
+        assert_eq!(st.status, ConnectionStatus::Disconnected);
+        assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+        assert!(!st.cursor.visible);
+        assert!(st.reconnect.can_manual_reconnect);
+        assert_eq!(
+            st.reconnect.reason.as_deref(),
+            Some("no path to the host after 3 attempts")
+        );
+        // A lost session is not revived by a late report. Only a new session is live again.
+        assert!(!recovery_status_update(
+            scope.clone(),
+            reconnecting(3, "late")
+        )(&mut st));
+        assert!(!recovery_status_update(scope.clone(), RecoveryStatus::Live)(&mut st));
+        assert_eq!(st.status, ConnectionStatus::Disconnected);
+
+        // The disconnect that follows has no reason of its own: the recovery's reason stays.
+        let listen: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+        disconnect_update(scope.clone(), listen, None, None)(&mut st);
+        assert_eq!(
+            st.reconnect.reason.as_deref(),
+            Some("no path to the host after 3 attempts")
+        );
+
+        // Reports queued by a viewer that was replaced never reach its replacement.
+        let stale_reconnecting = recovery_status_update(scope.clone(), reconnecting(1, "stale"));
+        let stale_lost = recovery_status_update(
+            scope,
+            RecoveryStatus::Disconnected {
+                reason: "stale".into(),
+            },
+        );
+        current.store(5, Ordering::Release);
+        let mut replacement = ViewerState::scene_viewer_live();
+        assert!(replacement.forward_key(0x04, true));
+        replacement.wire_log.clear();
+        assert!(!stale_reconnecting(&mut replacement));
+        assert!(!stale_lost(&mut replacement));
+        assert_eq!(replacement.status, ConnectionStatus::Live);
+        assert!(replacement.wire_log.is_empty());
+        assert!(replacement.remote_held.key_down(0x04));
+        assert_eq!(replacement.reconnect.reason, None);
+    }
+
+    #[test]
+    fn manual_reconnect_runs_the_signalling_owner_and_reports_its_failure() {
+        use crate::state::ReconnectHandler;
+
+        let request = lost_session_request();
+
+        // The registered owner is the one that reconnects. It is called once, with the lost
+        // session's description and nothing that could be replayed.
+        let asked = Arc::new(Mutex::new(Vec::<ReconnectRequest>::new()));
+        let asked_by_owner = Arc::clone(&asked);
+        let owner: ReconnectHandler =
+            Arc::new(move |request: &ReconnectRequest| -> Result<(), String> {
+                asked_by_owner
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(request.clone());
+                Ok(())
+            });
+        let outcome = run_manual_reconnect(&ReconnectRoute::Owner(owner), &request, || {
+            panic!("the owner route does not fall back to a seat refresh")
+        });
+        assert_eq!(outcome, ReconnectOutcome::Started);
+        assert_eq!(
+            asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_slice(),
+            std::slice::from_ref(&request)
+        );
+
+        // The owner got fresh authority and starts the viewer itself. The result only ends
+        // the request: it never claims the stream is live.
+        let session = standalone_session("manual-reconnect-started-test");
+        let listen: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+        let lost = |session: &SessionHandle| {
+            let mut st = ViewerState {
+                session: Some(session.clone()),
+                ..ViewerState::scene_viewer_live()
+            };
+            disconnect_update(
+                ViewerScope::shared(),
+                listen,
+                Some("QUIC transport idle timeout".into()),
+                None,
+            )(&mut st);
+            st.request_manual_reconnect();
+            assert_eq!(st.status, ConnectionStatus::Reconnecting);
+            assert!(st.reconnect.in_flight);
+            assert!(
+                st.notice.is_none(),
+                "the stale disconnect banner is cleared"
+            );
+            st
+        };
+        let mut st = lost(&session);
+        let seq = st.reconnect.request_seq();
+        assert!(manual_reconnect_result_update(seq, outcome)(&mut st));
+        assert_eq!(st.status, ConnectionStatus::Waiting);
+        assert!(!st.reconnect.in_flight);
+        assert!(!st.video_peer_connected);
+
+        // An owner that is refused says why, and the viewer goes back to Disconnected.
+        let refused: ReconnectHandler = Arc::new(|_: &ReconnectRequest| -> Result<(), String> {
+            Err("agent denied PrepareScreenViewer".into())
+        });
+        let outcome = run_manual_reconnect(&ReconnectRoute::Owner(refused), &request, || {
+            panic!("the owner route does not fall back to a seat refresh")
+        });
+        assert_eq!(
+            outcome,
+            ReconnectOutcome::Refused("Reconnect failed: agent denied PrepareScreenViewer".into())
+        );
+        let mut st = lost(&session);
+        let seq = st.reconnect.request_seq();
+        assert!(manual_reconnect_result_update(seq, outcome.clone())(
+            &mut st
+        ));
+        assert_eq!(st.status, ConnectionStatus::Disconnected);
+        assert!(!st.reconnect.in_flight && st.reconnect.can_manual_reconnect);
+        assert_eq!(
+            st.reconnect.reason.as_deref(),
+            Some("Reconnect failed: agent denied PrepareScreenViewer")
+        );
+        assert!(!st.video_peer_connected);
+        // The result of a request that is no longer in flight changes nothing.
+        assert!(!manual_reconnect_result_update(seq, outcome)(&mut st));
+
+        // A blank error still explains itself.
+        let silent: ReconnectHandler =
+            Arc::new(|_: &ReconnectRequest| -> Result<(), String> { Err("  ".into()) });
+        let ReconnectOutcome::Refused(reason) =
+            run_manual_reconnect(&ReconnectRoute::Owner(silent), &request, || {})
+        else {
+            panic!("an owner error is a refusal");
+        };
+        assert!(reason.contains("fresh authorization"), "{reason}");
+    }
+
+    #[test]
+    fn standalone_manual_reconnect_refreshes_the_seat_and_fabricates_no_authority() {
+        use std::sync::atomic::AtomicUsize;
+
+        let request = lost_session_request();
+        let refreshed = AtomicUsize::new(0);
+        let outcome = run_manual_reconnect(&ReconnectRoute::Standalone, &request, || {
+            refreshed.fetch_add(1, Ordering::SeqCst);
+        });
+        assert_eq!(refreshed.load(Ordering::SeqCst), 1, "RefreshSeat runs once");
+        assert_eq!(
+            outcome,
+            ReconnectOutcome::Refused(STANDALONE_RECONNECT_REASON.to_owned())
+        );
+        assert_eq!(
+            STANDALONE_RECONNECT_REASON,
+            "Reconnect requires fresh authorization from the signaling coordinator"
+        );
+
+        // Through the session: with no signalling owner and no harness the click attaches
+        // nothing. No viewer starts from anything this app kept.
+        let session = standalone_session("manual-reconnect-standalone-test");
+        assert!(matches!(
+            session.reconnect_route(),
+            ReconnectRoute::Standalone
+        ));
+        let listen: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+        let mut st = ViewerState {
+            session: Some(session.clone()),
+            ..ViewerState::scene_viewer_live()
+        };
+        disconnect_update(
+            ViewerScope::shared(),
+            listen,
+            Some("QUIC transport idle timeout".into()),
+            None,
+        )(&mut st);
+        st.request_manual_reconnect();
+        assert!(st.reconnect.in_flight);
+        assert!(session.active_pinned_viewer().is_none());
+
+        let seq = st.reconnect.request_seq();
+        assert!(manual_reconnect_result_update(seq, outcome)(&mut st));
+        assert_eq!(st.status, ConnectionStatus::Disconnected);
+        assert_eq!(
+            st.reconnect.reason.as_deref(),
+            Some(STANDALONE_RECONNECT_REASON)
+        );
+        assert!(!st.reconnect.in_flight && st.reconnect.can_manual_reconnect);
+        assert!(!st.video_peer_connected);
+        assert!(st.seat_viewer.is_none());
+        assert!(session.active_pinned_viewer().is_none());
+        let _ = session.teardown();
+    }
+
+    #[test]
+    fn harness_manual_reconnect_never_restarts_outgoing_sharing_to_another_peer() {
+        use crate::state::DispatchNote;
+
+        // The CLI harness shares this screen to peer B, and views peer A, which dialled in.
+        let peer_a: SocketAddr = "192.168.0.65:51820".parse().expect("addr");
+        let peer_b: SocketAddr = "10.0.0.9:24940".parse().expect("addr");
+        let listen: SocketAddr = "127.0.0.1:24940".parse().expect("addr");
+        let session = standalone_session("manual-reconnect-harness-test")
+            .with_reconnect_route(ReconnectRoute::Harness);
+        assert!(matches!(session.reconnect_route(), ReconnectRoute::Harness));
+        let mut st = ViewerState {
+            session: Some(session.clone()),
+            listen_addr: Some(listen.to_string()),
+            host_target: Some(peer_b.to_string()),
+            host_streaming: true,
+            host_status: Some(format!("Sharing to {peer_b}")),
+            ..ViewerState::scene_viewer_live()
+        };
+        assert!(peer_connected_update(ViewerScope::shared(), peer_a)(
+            &mut st
+        ));
+
+        // The dispatcher log sees a `StartHost` when there is one.
+        session.send(SessionCommand::StartHost {
+            target: peer_b,
+            source: st.host_source,
+        });
+        assert_eq!(session.dispatch_notes(), [DispatchNote::StartHost(peer_b)]);
+
+        // Peer A goes away, and the user asks to reconnect.
+        disconnect_update(ViewerScope::shared(), listen, None, None)(&mut st);
+        assert_eq!(st.reconnect.last_peer_addr, Some(peer_a));
+        st.request_manual_reconnect();
+        assert!(st.reconnect.in_flight);
+
+        // Nothing was dialled for it: no `StartHost` for B, or for anyone.
+        assert_eq!(
+            session.dispatch_notes(),
+            [DispatchNote::StartHost(peer_b)],
+            "a reconnect of the incoming peer must not start outgoing sharing"
+        );
+
+        // The command names the lost session and nothing else. This destructuring names
+        // every field: a host target added to it would stop it compiling.
+        let command = SessionCommand::ManualReconnect {
+            request: lost_session_request(),
+        };
+        let SessionCommand::ManualReconnect { request } = command else {
+            panic!("a manual reconnect command");
+        };
+
+        // The harness route has nothing to dial, and says what the user has to do.
+        let outcome = run_manual_reconnect(&ReconnectRoute::Harness, &request, || {
+            panic!("the harness route does not refresh the seat")
+        });
+        assert_eq!(
+            outcome,
+            ReconnectOutcome::Refused(HARNESS_RECONNECT_REASON.to_owned())
+        );
+        assert!(
+            HARNESS_RECONNECT_REASON.contains("only listens")
+                && HARNESS_RECONNECT_REASON.contains("on the peer again"),
+            "{HARNESS_RECONNECT_REASON}"
+        );
+
+        // The card says so, and still offers a reconnect. Nothing claims to be connecting.
+        let seq = st.reconnect.request_seq();
+        assert!(manual_reconnect_result_update(seq, outcome)(&mut st));
+        assert_eq!(st.status, ConnectionStatus::Disconnected);
+        assert!(st.shows_disconnect_card());
+        assert_eq!(
+            st.reconnect.reason.as_deref(),
+            Some(HARNESS_RECONNECT_REASON)
+        );
+        assert!(!st.reconnect.in_flight && st.reconnect.can_manual_reconnect);
+        assert!(!st.video_peer_connected);
+
+        // Outgoing sharing to B is as it was.
+        assert_eq!(st.host_target.as_deref(), Some("10.0.0.9:24940"));
+        assert!(st.host_streaming);
+        assert_eq!(session.dispatch_notes(), [DispatchNote::StartHost(peer_b)]);
+        let _ = session.teardown();
+    }
+
+    #[test]
+    fn idle_cursor_update_snaps_the_current_viewer_and_ignores_a_replaced_one() {
+        use crate::state::LOCAL_CURSOR_AUTHORITY_US;
+
+        let current = Arc::new(AtomicU64::new(1));
+        let scope = ViewerScope::viewer(Arc::clone(&current), 1);
+        let mut st = ViewerState::scene_viewer_live();
+        let t0 = 4_000_000;
+        st.apply_local_pointer(0.80, 0.20, t0);
+        let echo = CursorUpdate {
+            visible: true,
+            norm_x: 0.25,
+            norm_y: 0.75,
+            shape_id: 1,
+            seq: 913,
+            ..CursorUpdate::default()
+        };
+        assert!(!st.apply_remote_cursor(echo, t0 + 30_000));
+        let predicted = st.cursor_offset.get();
+
+        // The deadline comes due for the current viewer: the overlay moves, the view stays.
+        let due = idle_cursor_update(scope.clone());
+        assert!(!due(&mut st, t0 + LOCAL_CURSOR_AUTHORITY_US));
+        assert_ne!(st.cursor_offset.get(), predicted);
+        assert!((st.cursor.norm_x - 0.25).abs() < 1e-6);
+        assert_eq!(st.cursor.local_override_until_us, 0);
+
+        // A deadline queued by a viewer that has been replaced moves nothing.
+        let t1 = t0 + 1_000_000;
+        st.apply_local_pointer(0.10, 0.90, t1);
+        let held = st.cursor_offset.get();
+        let stale = idle_cursor_update(scope);
+        current.store(2, Ordering::Release);
+        assert!(!stale(&mut st, t1 + LOCAL_CURSOR_AUTHORITY_US));
+        assert_eq!(st.cursor_offset.get(), held);
+        assert_eq!(
+            st.cursor.local_override_until_us,
+            t1 + LOCAL_CURSOR_AUTHORITY_US
+        );
+    }
+
+    #[test]
+    fn idle_cursor_worker_stops_on_viewer_replacement_and_on_stop() {
+        let session = standalone_session("idle-cursor-worker-test");
+        let now = plugged_in_media::now_monotonic_us;
+
+        // Replaced viewer: its next deadline finds the scope stale and ends the worker.
+        let current = Arc::new(AtomicU64::new(1));
+        let replaced = Arc::new(IdleCursorSchedule::default());
+        spawn_idle_cursor_worker(
+            Arc::clone(&replaced),
+            ViewerScope::viewer(Arc::clone(&current), 1),
+            session.app.clone(),
+        );
+        current.store(2, Ordering::Release);
+        replaced.arm(now() + 1_000);
+        assert!(
+            replaced.wait_exited(WAIT),
+            "a replaced viewer's cursor worker must exit"
+        );
+        assert!(replaced.is_stopped());
+
+        // Stopped viewer (disconnect, retire, exit): the idle worker wakes and exits.
+        let stopped = Arc::new(IdleCursorSchedule::default());
+        spawn_idle_cursor_worker(
+            Arc::clone(&stopped),
+            ViewerScope::shared(),
+            session.app.clone(),
+        );
+        assert!(!stopped.wait_exited(Duration::from_millis(50)));
+        stopped.stop();
+        assert!(
+            stopped.wait_exited(WAIT),
+            "a stopped cursor worker must exit"
         );
     }
 
@@ -3480,15 +4687,17 @@ mod tests {
                 // is the sole strong owner of `ActiveViewer` when `on_peer_disconnected` fires on
                 // the `plugged-in-pinned-viewer` OS thread. Dropping `ActiveViewer` inline on that
                 // thread would self-join and panic/deadlock.
-                let (weak_active, wan_hud) = {
+                let (weak_active, wan_hud, idle_cursor) = {
                     let active = session.pinned_viewer.load_full().expect("installed");
                     assert!(!active.is_wan_hud_stopped());
+                    let idle_cursor = Arc::clone(active.idle_cursor());
+                    assert!(!idle_cursor.is_stopped());
                     let weak = Arc::downgrade(&active);
                     let hud = active.wan_hud_stop();
                     // Shut down the viewer thread directly without retiring through SessionHandle,
                     // simulating an abrupt remote disconnect while this generation is still active.
                     active.handle.shutdown();
-                    (weak, hud)
+                    (weak, hud, idle_cursor)
                 };
 
                 // Off-thread lease stop fires for exactly this session without blocking the viewer
@@ -3501,6 +4710,10 @@ mod tests {
                     "10 Hz WAN HUD ticker must stop and exit on abrupt disconnect"
                 );
                 assert!(wan_hud.is_stopped());
+                assert!(
+                    idle_cursor.wait_exited(WAIT),
+                    "idle cursor worker must stop and exit on abrupt disconnect"
+                );
 
                 // Wait for the off-thread retirement worker to finish joining and drop the last
                 // `Arc<ActiveViewer>` while `blocking_client` is STILL blocked.
@@ -3580,8 +4793,10 @@ mod tests {
                     .expect("replacement viewer 2 must remain installed");
                 assert_eq!(active2.generation(), 2);
                 let v2_hud = active2.wan_hud_stop();
+                let v2_idle_cursor = Arc::clone(active2.idle_cursor());
                 assert!(!active2.is_wan_hud_stopped());
                 assert!(!v2_hud.is_exited());
+                assert!(!v2_idle_cursor.is_stopped());
                 assert!(
                     noted(&log).is_empty(),
                     "stale disconnect must never stop the agent lease: {:?}",
@@ -3592,6 +4807,10 @@ mod tests {
                 // Clean exit teardown stops viewer 2 and its HUD ticker.
                 let _ = session.teardown().expect("first teardown");
                 assert!(v2_hud.wait_exited(WAIT));
+                assert!(
+                    v2_idle_cursor.wait_exited(WAIT),
+                    "exit teardown must stop the idle cursor worker"
+                );
             });
         }
 
@@ -3979,6 +5198,206 @@ mod tests {
                     "viewer B must remain installed"
                 );
 
+                let _ = session.teardown().expect("first teardown");
+            });
+        }
+
+        #[test]
+        fn release_for_a_replaced_viewer_never_reaches_its_replacement() {
+            use crate::state::{DispatchNote, WireInput};
+
+            with_session(|session| {
+                let agent = fake_client();
+                let (prep1, ans1) = prepare_and_answer(&agent, "scr-release-1");
+                session
+                    .commit_viewer_with(&agent, prep1, ans1)
+                    .expect("viewer 1 starts");
+                let scope1 = session
+                    .pinned_viewer
+                    .load_full()
+                    .expect("viewer 1 installed")
+                    .scope();
+                assert_eq!(scope1.generation(), Some(1));
+                let mut st = ViewerState {
+                    session: Some(session.clone()),
+                    ..ViewerState::scene_viewer_live()
+                };
+
+                // A queued update of viewer 1 runs and finds its scope current...
+                assert!(scope1.is_current());
+
+                // ...and viewer 2 is installed before that update dispatches its release.
+                let (prep2, ans2) = prepare_and_answer(&agent, "scr-release-2");
+                session
+                    .commit_viewer_with(&agent, prep2, ans2)
+                    .expect("viewer 2 starts");
+                let scope2 = session
+                    .pinned_viewer
+                    .load_full()
+                    .expect("viewer 2 installed")
+                    .scope();
+                assert_eq!(scope2.generation(), Some(2));
+                assert!(session.dispatch_notes().is_empty());
+
+                // The release is addressed to viewer 1. Viewer 2 receives no `ReleaseAll`.
+                st.release_all_for_scope(&scope1);
+                assert_eq!(st.wire_log, [WireInput::ReleaseAll]);
+                assert!(
+                    session.dispatch_notes().is_empty(),
+                    "viewer 2 received a ReleaseAll meant for viewer 1: {:?}",
+                    session.dispatch_notes()
+                );
+                assert!(!session.release_all_for_generation(scope1.generation()));
+                // The shared harness scope reaches no pinned viewer either.
+                assert!(!session.release_all_for_generation(None));
+                assert!(session.dispatch_notes().is_empty());
+
+                // Viewer 2's own updates release on viewer 2, and so does a focus loss.
+                st.release_all_for_scope(&scope2);
+                assert_eq!(session.dispatch_notes(), [DispatchNote::ReleasedViewer(2)]);
+                st.on_keyboard_lost();
+                assert_eq!(
+                    session.dispatch_notes(),
+                    [
+                        DispatchNote::ReleasedViewer(2),
+                        DispatchNote::ReleasedViewer(2)
+                    ]
+                );
+
+                let _ = session.teardown().expect("first teardown");
+            });
+        }
+
+        #[test]
+        fn dismissed_reconnect_owner_cannot_replace_the_viewer_that_overtook_it() {
+            use crate::state::{OBSOLETE_RECONNECT_REASON, ReconnectHandler};
+
+            with_session(|base_session| {
+                let agent = fake_client();
+                let session = base_session
+                    .with_lease_stopper(crate::state::seat_client_lease_stopper(agent.clone()));
+
+                // The signalling owner gets a fresh grant for the lost session at once, and
+                // is then slow to present it.
+                let (asked, was_asked) = mpsc::channel::<ReconnectRequest>();
+                let (resume, resumed) = mpsc::channel::<()>();
+                let (attached, attach_result) = mpsc::channel::<Result<(), String>>();
+                let owner: ReconnectHandler = {
+                    let session = session.clone();
+                    let agent = agent.clone();
+                    let asked = Mutex::new(asked);
+                    let resumed = Mutex::new(resumed);
+                    let attached = Mutex::new(attached);
+                    let grants = AtomicUsize::new(0);
+                    Arc::new(move |request: &ReconnectRequest| -> Result<(), String> {
+                        let n = grants.fetch_add(1, Ordering::SeqCst) + 1;
+                        let (prepared, answer) =
+                            prepare_and_answer(&agent, &format!("scr-reconnect-{n}"));
+                        let grant =
+                            commit_seat_screen_viewer_grant(&agent, &prepared.session_id, answer)?;
+                        let _ = asked
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .send(request.clone());
+                        let _ = resumed
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .recv();
+                        let result = session.attach_pinned_viewer_for_reconnect(
+                            request,
+                            grant,
+                            prepared.transport,
+                        );
+                        let _ = attached
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .send(result.clone());
+                        result
+                    })
+                };
+                session.set_reconnect_handler(owner);
+
+                // A session is lost and the user asks to reconnect. The owner holds grant 1.
+                let mut st = ViewerState {
+                    session: Some(session.clone()),
+                    ..ViewerState::scene_viewer_live()
+                };
+                st.note_disconnected(
+                    "QUIC transport idle timeout".into(),
+                    Some("maybe".into()),
+                    None,
+                );
+                st.request_manual_reconnect();
+                assert!(st.reconnect.in_flight);
+                let request = was_asked.recv_timeout(WAIT).expect("the owner is asked");
+                assert_eq!(request.request_seq, st.reconnect.request_seq());
+
+                // The user gives up on the request while the owner still works on it.
+                st.dismiss_disconnect();
+                assert!(!st.reconnect.in_flight);
+
+                // Another viewer, B, is authorized and installed.
+                let (prep_b, ans_b) = prepare_and_answer(&agent, "scr-viewer-b");
+                session
+                    .commit_viewer_with(&agent, prep_b, ans_b)
+                    .expect("viewer B starts");
+                let (b_generation, b_hud) = {
+                    let viewer_b = session
+                        .pinned_viewer
+                        .load_full()
+                        .expect("viewer B installed");
+                    (viewer_b.generation(), viewer_b.wan_hud_stop())
+                };
+                assert!(lease_stops(&agent).is_empty());
+
+                // The owner goes on and presents its obsolete grant. It is refused.
+                resume.send(()).expect("resume the owner");
+                let refused = attach_result
+                    .recv_timeout(WAIT)
+                    .expect("the owner presents its grant")
+                    .expect_err("an obsolete reconnect attaches nothing");
+                assert_eq!(refused, OBSOLETE_RECONNECT_REASON);
+
+                // Viewer B is still installed and still running.
+                {
+                    let viewer_b = session
+                        .pinned_viewer
+                        .load_full()
+                        .expect("viewer B remains installed");
+                    assert_eq!(viewer_b.generation(), b_generation);
+                    assert!(!viewer_b.is_wan_hud_stopped());
+                    assert!(!viewer_b.has_stopped());
+                }
+                assert!(!b_hud.is_exited());
+                // The lease of the obsolete grant was given back, and only that one.
+                assert_eq!(
+                    lease_stops(&agent),
+                    [Some("scr-reconnect-1".to_owned())],
+                    "the obsolete grant is relinquished and viewer B keeps its lease"
+                );
+
+                // A request that is still the one in flight does attach its viewer.
+                st.note_disconnected("viewer B went away".into(), Some("maybe".into()), None);
+                st.request_manual_reconnect();
+                was_asked
+                    .recv_timeout(WAIT)
+                    .expect("the owner is asked again");
+                resume.send(()).expect("resume the owner");
+                attach_result
+                    .recv_timeout(WAIT)
+                    .expect("the owner presents its grant")
+                    .expect("the request in flight attaches its viewer");
+                let reconnected = session
+                    .pinned_viewer
+                    .load_full()
+                    .expect("the reconnected viewer is installed")
+                    .generation();
+                assert!(reconnected > b_generation);
+
+                // The handler holds a clone of the session: let go of it.
+                session.set_reconnect_handler(Arc::new(
+                    |_: &ReconnectRequest| -> Result<(), String> { Err("test is over".into()) },
+                ));
                 let _ = session.teardown().expect("first teardown");
             });
         }
