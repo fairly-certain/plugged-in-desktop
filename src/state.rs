@@ -472,6 +472,9 @@ pub(crate) struct StreamTelemetry {
     pub(crate) zero_copy: bool,
     pub(crate) used_nv12_renderer: bool,
     pub(crate) frames_rendered: u64,
+    pub(crate) gpu_confirmed_frames: u64,
+    pub(crate) recovery_epoch: u64,
+    pub(crate) recovery_confirmed_frames: u64,
     pub(crate) fec_recovered: u64,
     pub(crate) fec_group_size: usize,
     pub(crate) needs_keyframe: bool,
@@ -499,6 +502,9 @@ impl Default for StreamTelemetry {
             zero_copy: false,
             used_nv12_renderer: false,
             frames_rendered: 0,
+            gpu_confirmed_frames: 0,
+            recovery_epoch: 0,
+            recovery_confirmed_frames: 0,
             fec_recovered: 0,
             fec_group_size: 0,
             needs_keyframe: false,
@@ -1397,8 +1403,10 @@ impl DisconnectContext {
         };
         let (disconnected_generation, taken, cleanup) = detached;
 
-        // Capture any active presentation error before `sink.stop()` clears session state.
+        // Capture any active presentation error and final GPU confirmations before `sink.stop()`
+        // clears session state.
         let reason = reason.or_else(|| sink.last_push_error());
+        let final_confirmations = sink.confirmation_snapshot();
         // Outside `viewer_lifecycle`: stopping the sink clears its surface and runs Rune's waker.
         sink.stop();
 
@@ -1419,7 +1427,13 @@ impl DisconnectContext {
         let scope =
             ViewerScope::viewer(Arc::clone(&self.viewer_generation), disconnected_generation);
         let surface = self.fallback_surface.clone();
-        let update = crate::receiver::disconnect_update(scope, addr, reason, Some(surface));
+        let update = crate::receiver::disconnect_update_with_confirmations(
+            scope,
+            addr,
+            reason,
+            Some(surface),
+            Some(final_confirmations),
+        );
         self.app.update(move |st, _tx| update(st));
 
         // Release this viewer's `plugged-in-agent` lease OFF-THREAD so neither the viewer thread
@@ -2845,6 +2859,8 @@ pub(crate) struct ViewerState {
     /// Active agent-authorized seat viewer session, if any.
     pub(crate) seat_viewer: Option<SeatViewerSummary>,
     pub(crate) flight_out_path: Option<PathBuf>,
+    pub(crate) is_fixture_scene: bool,
+    pub(crate) last_disconnect_summary: Option<crate::link_hud::RedactedAttemptInput>,
     pub(crate) notice: Option<String>,
     pub(crate) session: Option<SessionHandle>,
 }
@@ -2900,6 +2916,8 @@ impl Default for ViewerState {
             listen_addr: None,
             seat_viewer: None,
             flight_out_path: None,
+            is_fixture_scene: false,
+            last_disconnect_summary: None,
             notice: None,
             session: None,
         };
@@ -3371,6 +3389,7 @@ impl ViewerState {
     /// Dismiss on the disconnect card: the card and the disconnect banner both go away.
     pub(crate) fn dismiss_disconnect(&mut self) {
         self.clear_reconnect();
+        self.last_disconnect_summary = None;
         self.notice = None;
     }
 
@@ -3790,6 +3809,9 @@ impl ViewerState {
                 zero_copy: true,
                 used_nv12_renderer: true,
                 frames_rendered: 4820,
+                gpu_confirmed_frames: 0,
+                recovery_epoch: 0,
+                recovery_confirmed_frames: 0,
                 fec_recovered: 0,
                 fec_group_size: 8,
                 needs_keyframe: false,
@@ -3815,6 +3837,7 @@ impl ViewerState {
             input_events_sent_live: AtomicU64::new(1_240),
             appearance: ColorScheme::Dark,
             listen_addr: None,
+            is_fixture_scene: true,
             ..Self::default()
         };
         s.sync_cursor_offset();
@@ -4001,6 +4024,57 @@ impl ViewerState {
         path
     }
 
+    /// Captures the allowlisted summary input from the live telemetry before a disconnect reset.
+    #[must_use]
+    pub(crate) fn redacted_attempt_summary_input(&self) -> crate::link_hud::RedactedAttemptInput {
+        let status_label = match self.status {
+            ConnectionStatus::Waiting => "waiting",
+            ConnectionStatus::Live => "live",
+            ConnectionStatus::IdleSkipping => "idle_skipping",
+            ConnectionStatus::Degraded => "degraded",
+            ConnectionStatus::Reconnecting => "reconnecting",
+            ConnectionStatus::Disconnected => "disconnected",
+        };
+        let samples = self.waterfall.samples();
+        let waterfall = crate::link_hud::WaterfallHud::summarise(&samples);
+        crate::link_hud::RedactedAttemptInput {
+            runtime: crate::link_hud::RuntimeMediaProbe::detect(),
+            is_fixture_scene: self.is_fixture_scene,
+            status_label,
+            route: self.telemetry.route.clone(),
+            video_peer_connected: self.video_peer_connected,
+            frames_rendered: self.telemetry.frames_rendered,
+            gpu_confirmed_frames: self.telemetry.gpu_confirmed_frames,
+            recovery_epoch: self.telemetry.recovery_epoch,
+            recovery_confirmed_frames: self.telemetry.recovery_confirmed_frames,
+            zero_copy: self.telemetry.zero_copy,
+            push_frame_errors: self.telemetry.push_frame_errors,
+            drop_events: self.drop_events(),
+            fec_recovered: self
+                .telemetry
+                .has_stats
+                .then_some(self.telemetry.fec_recovered),
+            needs_keyframe: self
+                .telemetry
+                .has_stats
+                .then_some(self.telemetry.needs_keyframe),
+            waterfall,
+        }
+    }
+
+    /// Builds a strictly allowlisted, redacted attempt summary safe to copy for triage.
+    #[must_use]
+    pub(crate) fn redacted_attempt_summary(&self) -> String {
+        if self.status == ConnectionStatus::Disconnected
+            && let Some(mut saved) = self.last_disconnect_summary.clone()
+        {
+            saved.status_label = "disconnected";
+            return crate::link_hud::format_redacted_attempt_summary(&saved);
+        }
+        let input = self.redacted_attempt_summary_input();
+        crate::link_hud::format_redacted_attempt_summary(&input)
+    }
+
     #[must_use]
     pub(crate) fn scene_topology() -> Self {
         let mut s = Self::scene_viewer_live();
@@ -4038,7 +4112,10 @@ impl ViewerState {
 
     #[must_use]
     pub(crate) fn scene_connect() -> Self {
-        Self::default()
+        Self {
+            is_fixture_scene: true,
+            ..Self::default()
+        }
     }
 }
 

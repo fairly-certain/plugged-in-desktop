@@ -214,6 +214,10 @@ impl RuneScreenShareHost {
         self.frames().last_push_error()
     }
 
+    pub(crate) fn confirmation_snapshot(&self) -> presentation::PresentationConfirmation {
+        self.frames().confirmation_snapshot()
+    }
+
     fn record_last_error_notice(&self, message: String) {
         *self
             .last_error_notice
@@ -437,15 +441,37 @@ pub(crate) fn apply_stats_update_with_push_errors(
 ///
 /// A viewer that was replaced after it queued the tick changes nothing. Its `Waiting` would
 /// otherwise send a `ReleaseAll` to the replacement and drop the keys held there.
+#[cfg(test)]
 fn stats_update(
     scope: ViewerScope,
     stats: SessionStats,
     pending_rtt_ms: Option<f64>,
     push_errors: PushErrorSnapshot,
 ) -> impl FnOnce(&mut ViewerState) -> bool + Send + 'static {
+    stats_update_with_confirmations(
+        scope,
+        stats,
+        pending_rtt_ms,
+        push_errors,
+        presentation::PresentationConfirmation::default(),
+    )
+}
+
+fn stats_update_with_confirmations(
+    scope: ViewerScope,
+    stats: SessionStats,
+    pending_rtt_ms: Option<f64>,
+    push_errors: PushErrorSnapshot,
+    confirmations: presentation::PresentationConfirmation,
+) -> impl FnOnce(&mut ViewerState) -> bool + Send + 'static {
     move |st| {
-        scope.is_current()
-            && apply_stats_update_with_push_errors(st, &scope, stats, pending_rtt_ms, push_errors)
+        if !scope.is_current() {
+            return false;
+        }
+        st.telemetry.gpu_confirmed_frames = confirmations.session_completed;
+        st.telemetry.recovery_epoch = confirmations.recovery_epoch;
+        st.telemetry.recovery_confirmed_frames = confirmations.recovery_completed;
+        apply_stats_update_with_push_errors(st, &scope, stats, pending_rtt_ms, push_errors)
     }
 }
 
@@ -592,15 +618,31 @@ pub(crate) fn format_disconnect_notice(
 /// A session the user already dismissed or stopped (a recovery that gave up showed its card
 /// before the viewer ended) is cleaned up the same way, and nothing more: no card and no
 /// notice come back for it.
+#[cfg(test)]
 pub(crate) fn disconnect_update(
     scope: ViewerScope,
     listen_addr: SocketAddr,
     reason: Option<String>,
     restored_surface: Option<NativeSurface>,
 ) -> impl FnOnce(&mut ViewerState) + Send + 'static {
+    disconnect_update_with_confirmations(scope, listen_addr, reason, restored_surface, None)
+}
+
+pub(crate) fn disconnect_update_with_confirmations(
+    scope: ViewerScope,
+    listen_addr: SocketAddr,
+    reason: Option<String>,
+    restored_surface: Option<NativeSurface>,
+    final_confirmations: Option<presentation::PresentationConfirmation>,
+) -> impl FnOnce(&mut ViewerState) + Send + 'static {
     move |st| {
         if !scope.is_current() {
             return;
+        }
+        if let Some(c) = final_confirmations {
+            st.telemetry.gpu_confirmed_frames = c.session_completed;
+            st.telemetry.recovery_epoch = c.recovery_epoch;
+            st.telemetry.recovery_confirmed_frames = c.recovery_completed;
         }
         let dismissed = st.reconnect.is_dismissed();
         let prev_peer = st.seat_viewer.as_ref().map(|v| v.host_label.clone());
@@ -614,9 +656,13 @@ pub(crate) fn disconnect_update(
         let earlier_reason = (st.status == ConnectionStatus::Disconnected)
             .then(|| st.reconnect.reason.clone())
             .flatten();
+        let pre_disconnect_summary = st.redacted_attempt_summary_input();
         st.release_all_for_scope(&scope);
         st.consumed_keys.clear();
         st.reset_viewer();
+        if !dismissed {
+            st.last_disconnect_summary = Some(pre_disconnect_summary);
+        }
         if let Some(surface) = restored_surface {
             st.surface = surface;
         }
@@ -664,6 +710,10 @@ pub(crate) fn peer_connected_update(
         st.video_peer_connected = true;
         st.video_peer_addr = Some(peer_addr);
         st.telemetry.peer_label = peer_addr.to_string();
+        st.telemetry.gpu_confirmed_frames = 0;
+        st.telemetry.recovery_epoch = 0;
+        st.telemetry.recovery_confirmed_frames = 0;
+        st.last_disconnect_summary = None;
         st.note_connected_for_scope(&scope);
         true
     }
@@ -967,14 +1017,24 @@ impl ScreenShareHost for RuneScreenShareHost {
         self.pending_rtt_ms_bits
             .store(RTT_UNSET_BITS, Ordering::Release);
         let reason = self.take_disconnect_reason();
+        let final_confirmations = self.frames().confirmation_snapshot();
         self.frames().disconnect();
         self.surface.clear();
-        let update = disconnect_update(self.scope.clone(), listen_addr, reason, None);
+        let update = disconnect_update_with_confirmations(
+            self.scope.clone(),
+            listen_addr,
+            reason,
+            None,
+            Some(final_confirmations),
+        );
         self.handle.update(move |st, _tx| update(st));
     }
 
     fn on_recovery_state(&self, status: plugged_in_session::RecoveryStatus) {
         if let Some(mapped) = RecoveryStatus::from_session(status) {
+            if matches!(mapped, RecoveryStatus::Reconnecting { .. }) {
+                self.frames().begin_recovery();
+            }
             let update = recovery_status_update(self.scope.clone(), mapped);
             self.handle.update_if(move |st, _tx| update(st));
         }
@@ -991,11 +1051,13 @@ impl ScreenShareHost for RuneScreenShareHost {
             _ => {}
         }
         let push_errors = self.push_error_snapshot();
-        let update = stats_update(
+        let confirmations = self.frames().confirmation_snapshot();
+        let update = stats_update_with_confirmations(
             self.scope.clone(),
             stats,
             self.take_pending_rtt_ms(),
             push_errors,
+            confirmations,
         );
         self.handle.update_if(move |st, _tx| update(st));
     }

@@ -144,6 +144,16 @@ struct Pending {
     start: Instant,
     accepted: bool,
     early: Option<u64>,
+    epoch: u64,
+}
+
+/// Session-scoped compositor GPU completion counters, isolated from prior peers and pre-recovery
+/// frame submissions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PresentationConfirmation {
+    pub(crate) session_completed: u64,
+    pub(crate) recovery_epoch: u64,
+    pub(crate) recovery_completed: u64,
 }
 
 #[derive(Default)]
@@ -153,6 +163,9 @@ pub(super) struct Presentations {
     awaiting_handle: VecDeque<(u32, u64)>,
     notify: Option<NotifyFn>,
     pub(super) completed: u64,
+    session_completed: u64,
+    recovery_epoch: u64,
+    recovery_completed: u64,
     stopped: bool,
     push_errors: PushErrorTracker,
 }
@@ -180,6 +193,22 @@ impl Presentations {
         self.pending.clear();
         self.awaiting_handle.clear();
         self.push_errors.clear_session();
+        self.session_completed = 0;
+        self.recovery_epoch = 0;
+        self.recovery_completed = 0;
+    }
+
+    pub(super) fn begin_recovery(&mut self) {
+        self.recovery_epoch = self.recovery_epoch.saturating_add(1);
+        self.recovery_completed = 0;
+    }
+
+    pub(super) fn confirmation_snapshot(&self) -> PresentationConfirmation {
+        PresentationConfirmation {
+            session_completed: self.session_completed,
+            recovery_epoch: self.recovery_epoch,
+            recovery_completed: self.recovery_completed,
+        }
     }
 
     pub(super) fn stop(&mut self) {
@@ -219,6 +248,7 @@ impl Presentations {
             start,
             accepted: false,
             early: None,
+            epoch: self.recovery_epoch,
         });
     }
 
@@ -232,8 +262,9 @@ impl Presentations {
             None
         } else if let Some(at) = last.early {
             let id = last.id;
+            let epoch = last.epoch;
             self.pending.pop_back();
-            self.confirm(id, at)
+            self.confirm(id, at, epoch)
         } else {
             last.accepted = true;
             None
@@ -248,16 +279,21 @@ impl Presentations {
             .iter()
             .rposition(|p| p.id == id && drawn >= p.start)?;
         if self.pending[index].accepted {
+            let epoch = self.pending[index].epoch;
             self.pending.remove(index);
-            self.confirm(id, at)
+            self.confirm(id, at, epoch)
         } else {
             self.pending[index].early.get_or_insert(at);
             None
         }
     }
 
-    fn confirm(&mut self, id: u32, at: u64) -> Option<PresentConfirm> {
+    fn confirm(&mut self, id: u32, at: u64, epoch: u64) -> Option<PresentConfirm> {
         self.completed += 1;
+        self.session_completed = self.session_completed.saturating_add(1);
+        if self.recovery_epoch > 0 && epoch == self.recovery_epoch {
+            self.recovery_completed = self.recovery_completed.saturating_add(1);
+        }
         if let Some(notify) = &self.notify {
             Some(PresentConfirm {
                 notify: Arc::clone(notify),
@@ -605,5 +641,63 @@ mod tests {
                 .is_some()
         );
         assert_eq!(tracker.snapshot().notices_emitted, emitted + 1);
+    }
+
+    #[test]
+    fn disconnect_resets_session_completions_and_recovery_ignores_pre_recovery_submissions() {
+        let t0 = Instant::now();
+        let mut tracker = Presentations::default();
+
+        // Pre-recovery submission #1 completes normally.
+        tracker.begin(1, false, t0);
+        let _ = tracker.finish(true);
+        let _ = tracker.complete(1, t0, 100);
+        assert_eq!(
+            tracker.confirmation_snapshot(),
+            PresentationConfirmation {
+                session_completed: 1,
+                recovery_epoch: 0,
+                recovery_completed: 0,
+            }
+        );
+
+        // Pre-recovery submission #2 is in flight when recovery starts.
+        tracker.begin(2, false, t0);
+        let _ = tracker.finish(true);
+        tracker.begin_recovery();
+        // Completing pre-recovery submission #2 MUST NOT credit `recovery_completed`.
+        let _ = tracker.complete(2, t0, 200);
+        assert_eq!(
+            tracker.confirmation_snapshot(),
+            PresentationConfirmation {
+                session_completed: 2,
+                recovery_epoch: 1,
+                recovery_completed: 0,
+            }
+        );
+
+        // Post-recovery submission #3 completes and credits `recovery_completed`.
+        tracker.begin(3, false, t0);
+        let _ = tracker.finish(true);
+        let _ = tracker.complete(3, t0, 300);
+        assert_eq!(
+            tracker.confirmation_snapshot(),
+            PresentationConfirmation {
+                session_completed: 3,
+                recovery_epoch: 1,
+                recovery_completed: 1,
+            }
+        );
+
+        // Disconnect resets session-scoped counters so a reused host cannot leak prior peers.
+        tracker.disconnect();
+        assert_eq!(
+            tracker.confirmation_snapshot(),
+            PresentationConfirmation {
+                session_completed: 0,
+                recovery_epoch: 0,
+                recovery_completed: 0,
+            }
+        );
     }
 }

@@ -345,6 +345,259 @@ impl WaterfallHud {
     }
 }
 
+/// Tri-state operator answer keeping unknown states explicit rather than defaulting to false.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TriState {
+    Yes,
+    No,
+    Unknown,
+}
+
+impl TriState {
+    #[must_use]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Yes => "yes",
+            Self::No => "no",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Allowlisted runtime version and launch-context environment hints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RuntimeMediaProbe {
+    pub(crate) os: &'static str,
+    pub(crate) app_version: &'static str,
+    pub(crate) launch_media_env_hint: &'static str,
+    pub(crate) local_trusted_sound_config: &'static str,
+}
+
+impl RuntimeMediaProbe {
+    /// Captures running version, launch-context media env hints, and local sound config file
+    /// presence using strictly allowlisted labels with zero subprocesses or path leaks.
+    #[must_use]
+    pub(crate) fn detect() -> Self {
+        Self {
+            os: std::env::consts::OS,
+            app_version: env!("CARGO_PKG_VERSION"),
+            launch_media_env_hint: detect_launch_media_env_hint(),
+            local_trusted_sound_config: detect_local_trusted_sound_config(),
+        }
+    }
+}
+
+#[must_use]
+fn detect_launch_media_env_hint() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macos_videotoolbox"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows_dxgi"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let ld = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+        let has_gst_registry = std::env::var("GST_REGISTRY")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty());
+        classify_linux_media_env_hint(
+            std::path::Path::new("/opt/amdgpu").is_dir(),
+            &ld,
+            has_gst_registry,
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        "unknown"
+    }
+}
+
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+#[must_use]
+fn classify_linux_media_env_hint(
+    vendor_amdgpu_present: bool,
+    ld_library_path: &str,
+    has_gst_registry_env: bool,
+) -> &'static str {
+    let mut system_mesa_idx = None;
+    let mut vendor_amdgpu_idx = None;
+    for (idx, raw) in ld_library_path.split(':').enumerate() {
+        let entry = raw.trim().trim_end_matches('/');
+        if entry == "/usr/lib/x86_64-linux-gnu" && system_mesa_idx.is_none() {
+            system_mesa_idx = Some(idx);
+        } else if (entry == "/opt/amdgpu" || entry.starts_with("/opt/amdgpu/"))
+            && vendor_amdgpu_idx.is_none()
+        {
+            vendor_amdgpu_idx = Some(idx);
+        }
+    }
+    let system_mesa_first = match (system_mesa_idx, vendor_amdgpu_idx) {
+        (Some(sys), Some(vendor)) => sys < vendor,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    if vendor_amdgpu_present {
+        if system_mesa_first && has_gst_registry_env {
+            "system_mesa_first_with_gst_registry_env"
+        } else if system_mesa_first {
+            "system_mesa_first"
+        } else {
+            "vendor_amdgpu_shadow_risk"
+        }
+    } else if has_gst_registry_env {
+        "default_env_with_gst_registry_env"
+    } else {
+        "default_env"
+    }
+}
+
+#[must_use]
+fn detect_local_trusted_sound_config() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let path = std::path::PathBuf::from(home).join(".config/plugged-in/trusted-sound");
+            if path.is_file() {
+                return "present";
+            }
+            return "absent";
+        }
+        "unknown"
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        "unknown"
+    }
+}
+
+/// Strictly allowlisted inputs for [`format_redacted_attempt_summary`].
+#[derive(Debug, Clone)]
+pub(crate) struct RedactedAttemptInput {
+    pub(crate) runtime: RuntimeMediaProbe,
+    pub(crate) is_fixture_scene: bool,
+    pub(crate) status_label: &'static str,
+    pub(crate) route: LinkRoute,
+    pub(crate) video_peer_connected: bool,
+    pub(crate) frames_rendered: u64,
+    pub(crate) gpu_confirmed_frames: u64,
+    pub(crate) recovery_epoch: u64,
+    pub(crate) recovery_confirmed_frames: u64,
+    pub(crate) zero_copy: bool,
+    pub(crate) push_frame_errors: u64,
+    pub(crate) drop_events: Option<u64>,
+    pub(crate) fec_recovered: Option<u64>,
+    pub(crate) needs_keyframe: Option<bool>,
+    pub(crate) waterfall: WaterfallSummary,
+}
+
+/// Builds a concise, strictly allowlisted attempt summary safe to paste into issues or agent
+/// triage without exposing peer names, IPs, session IDs, socket paths, or raw error strings.
+#[must_use]
+pub(crate) fn format_redacted_attempt_summary(input: &RedactedAttemptInput) -> String {
+    let mode = if input.is_fixture_scene {
+        "fixture"
+    } else {
+        "live"
+    };
+    let (host_media_observed, viewer_presented, fresh_after_recovery) = if input.is_fixture_scene {
+        (TriState::Unknown, TriState::Unknown, "n/a")
+    } else {
+        // Viewer-side absence cannot prove the host produced no media, and empty waterfall
+        // ticks do not prove host video arrived.
+        let media_seen = input.gpu_confirmed_frames > 0 || input.frames_rendered > 0;
+        let host_media = if media_seen {
+            TriState::Yes
+        } else {
+            TriState::Unknown
+        };
+        // Only real compositor GPU completions count as presented; later push errors do not
+        // erase an earlier confirmed presentation.
+        let presented = if input.gpu_confirmed_frames > 0 {
+            TriState::Yes
+        } else if input.video_peer_connected
+            || input.frames_rendered > 0
+            || input.push_frame_errors > 0
+        {
+            TriState::No
+        } else {
+            TriState::Unknown
+        };
+        let fresh = if input.recovery_epoch == 0 {
+            "n/a"
+        } else if input.recovery_confirmed_frames > 0 {
+            "yes"
+        } else {
+            "pending"
+        };
+        (host_media, presented, fresh)
+    };
+    // Standalone viewer state does not track an independent remote Stop RPC acknowledgement.
+    let stop_confirmed = TriState::Unknown;
+
+    let zero_copy = if !input.is_fixture_scene && input.gpu_confirmed_frames > 0 {
+        if input.zero_copy { "true" } else { "false" }
+    } else {
+        "unknown"
+    };
+    let drops = input
+        .drop_events
+        .map_or_else(|| "unavailable".into(), |n| n.to_string());
+    let fec = input
+        .fec_recovered
+        .map_or_else(|| "unavailable".into(), |n| n.to_string());
+    let keyframe = match input.needs_keyframe {
+        Some(true) => "true",
+        Some(false) => "false",
+        None => "unknown",
+    };
+    let rtt_p50 = input
+        .waterfall
+        .rtt_p50_ms
+        .map_or_else(|| "unavailable".into(), |v| format!("{v:.1}ms"));
+    let rtt_p99 = input
+        .waterfall
+        .rtt_p99_ms
+        .map_or_else(|| "unavailable".into(), |v| format!("{v:.1}ms"));
+
+    format!(
+        "Plugged-In Desktop attempt summary (redacted)\n\
+         Mode: {mode}\n\
+         OS: {}\n\
+         Desktop version: {}\n\
+         Launch media env hint: {}\n\
+         Status: {}\n\
+         Host media observed by viewer: {}\n\
+         Viewer presented source: {} (fresh_after_recovery={fresh_after_recovery})\n\
+         Exact attempt Stop confirmed: {}\n\
+         Carrier: {} (relayed_capped={})\n\
+         Zero-copy: {zero_copy}\n\
+         Frames: gpu_confirmed={} submitted={} push_errors={}\n\
+         Receiver counters: drops={drops} fec_recovered={fec} needs_keyframe={keyframe}\n\
+         Waterfall: samples={} fps_mean={:.1} peak_mbps={:.2} rtt_p50={rtt_p50} rtt_p99={rtt_p99} cap_breaches={}\n\
+         Sound: remote_consent=unknown local_trusted_sound_config={}",
+        input.runtime.os,
+        input.runtime.app_version,
+        input.runtime.launch_media_env_hint,
+        input.status_label,
+        host_media_observed.as_str(),
+        viewer_presented.as_str(),
+        stop_confirmed.as_str(),
+        input.route.label(),
+        input.route.is_capped_recovery(),
+        input.gpu_confirmed_frames,
+        input.frames_rendered,
+        input.push_frame_errors,
+        input.waterfall.samples,
+        input.waterfall.fps_mean,
+        input.waterfall.bitrate_peak_mbps,
+        input.waterfall.cap_breaches,
+        input.runtime.local_trusted_sound_config,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,5 +786,119 @@ mod tests {
         assert_eq!(v["carrier_tier"]["capped_recovery"], true);
         assert_eq!(v["waterfall"].as_array().map(Vec::len), Some(20));
         assert_eq!(v["metrics"]["relayed_low_bandwidth_samples"], 20);
+    }
+
+    #[test]
+    fn redacted_attempt_summary_distinguishes_fixtures_submissions_compositor_and_recovery() {
+        let runtime = RuntimeMediaProbe {
+            os: "linux",
+            app_version: "0.2.0",
+            launch_media_env_hint: "system_mesa_first_with_gst_registry_env",
+            local_trusted_sound_config: "absent",
+        };
+        // Fixture scenes must never claim live host media or compositor presentation.
+        let fixture = format_redacted_attempt_summary(&RedactedAttemptInput {
+            runtime,
+            is_fixture_scene: true,
+            status_label: "live",
+            route: LinkRoute::live(CarrierTier::DirectLan, NetworkPath::DirectLan),
+            video_peer_connected: true,
+            frames_rendered: 4820,
+            gpu_confirmed_frames: 4820,
+            recovery_epoch: 0,
+            recovery_confirmed_frames: 0,
+            zero_copy: true,
+            push_frame_errors: 0,
+            drop_events: Some(0),
+            fec_recovered: Some(0),
+            needs_keyframe: Some(false),
+            waterfall: WaterfallSummary::default(),
+        });
+        assert!(fixture.contains("Mode: fixture"));
+        assert!(fixture.contains("Host media observed by viewer: unknown"));
+        assert!(fixture.contains("Viewer presented source: unknown (fresh_after_recovery=n/a)"));
+        assert!(fixture.contains("Zero-copy: unknown"));
+
+        // Connected with empty waterfall samples keeps Host media observed = unknown (never no).
+        let connected_no_media = format_redacted_attempt_summary(&RedactedAttemptInput {
+            runtime,
+            is_fixture_scene: false,
+            status_label: "waiting",
+            route: LinkRoute::live(CarrierTier::TailscaleDirect, NetworkPath::TailscaleDirect),
+            video_peer_connected: true,
+            frames_rendered: 0,
+            gpu_confirmed_frames: 0,
+            recovery_epoch: 0,
+            recovery_confirmed_frames: 0,
+            zero_copy: false,
+            push_frame_errors: 0,
+            drop_events: Some(0),
+            fec_recovered: None,
+            needs_keyframe: None,
+            waterfall: WaterfallSummary {
+                samples: 5,
+                ..WaterfallSummary::default()
+            },
+        });
+        assert!(connected_no_media.contains("Host media observed by viewer: unknown"));
+        assert!(connected_no_media.contains("Viewer presented source: no"));
+
+        // Occluded submission (`frames_rendered > 0`) without compositor GPU completion is NOT presented.
+        let occluded = format_redacted_attempt_summary(&RedactedAttemptInput {
+            runtime,
+            is_fixture_scene: false,
+            status_label: "live",
+            route: LinkRoute::live(CarrierTier::DirectLan, NetworkPath::DirectLan),
+            video_peer_connected: true,
+            frames_rendered: 15,
+            gpu_confirmed_frames: 0,
+            recovery_epoch: 0,
+            recovery_confirmed_frames: 0,
+            zero_copy: true,
+            push_frame_errors: 0,
+            drop_events: Some(0),
+            fec_recovered: Some(0),
+            needs_keyframe: Some(false),
+            waterfall: WaterfallSummary::default(),
+        });
+        assert!(occluded.contains("Host media observed by viewer: yes"));
+        assert!(occluded.contains("Viewer presented source: no"));
+
+        // Confirmed compositor presentation survives later push errors and tracks fresh recovery.
+        let reconnecting = format_redacted_attempt_summary(&RedactedAttemptInput {
+            runtime,
+            is_fixture_scene: false,
+            status_label: "reconnecting",
+            route: LinkRoute::live(CarrierTier::DirectLan, NetworkPath::DirectLan),
+            video_peer_connected: true,
+            frames_rendered: 120,
+            gpu_confirmed_frames: 118,
+            recovery_epoch: 1,
+            recovery_confirmed_frames: 0,
+            zero_copy: true,
+            push_frame_errors: 2,
+            drop_events: Some(1),
+            fec_recovered: Some(2),
+            needs_keyframe: Some(true),
+            waterfall: WaterfallSummary {
+                samples: 10,
+                fps_mean: 60.0,
+                bitrate_peak_mbps: 14.5,
+                rtt_p50_ms: Some(5.2),
+                rtt_p99_ms: Some(7.8),
+                cap_breaches: 0,
+                idle_bins: 0,
+            },
+        });
+        assert!(reconnecting.contains("Host media observed by viewer: yes"));
+        assert!(
+            reconnecting.contains("Viewer presented source: yes (fresh_after_recovery=pending)")
+        );
+        assert!(reconnecting.contains("Exact attempt Stop confirmed: unknown"));
+        assert!(reconnecting.contains("Frames: gpu_confirmed=118 submitted=120 push_errors=2"));
+        assert_eq!(
+            classify_linux_media_env_hint(true, "/opt/amdgpu/lib:/usr/lib/x86_64-linux-gnu", true),
+            "vendor_amdgpu_shadow_risk"
+        );
     }
 }

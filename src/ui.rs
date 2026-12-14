@@ -383,6 +383,17 @@ fn stress_controls(stage: StressStage, p: Paint) -> El {
                 .build(p.k)
                 .key("flight-bundle-export"),
         )
+        .child(
+            Button::new("Copy summary")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut ViewerState, tx: &mut Tx| {
+                    tx.copy(s.redacted_attempt_summary());
+                    s.notice = Some("Copied redacted attempt summary.".into());
+                })
+                .build(p.k)
+                .key("flight-summary-copy")
+                .label("Copy a redacted screen attempt summary"),
+        )
 }
 
 /// Toggleable 10 Hz waterfall diagnostics / stress HUD (Cmd/Ctrl+Shift+L).
@@ -1002,6 +1013,17 @@ fn disconnected_view(state: &ViewerState, p: Paint) -> El {
                         })
                         .build(p.k)
                         .key("viewer-disconnect-dismiss"),
+                )
+                .child(
+                    Button::new("Copy summary")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut ViewerState, tx: &mut Tx| {
+                            tx.copy(s.redacted_attempt_summary());
+                            s.notice = Some("Copied redacted attempt summary.".into());
+                        })
+                        .build(p.k)
+                        .key("viewer-disconnect-copy-summary")
+                        .label("Copy a redacted screen attempt summary"),
                 ),
         );
 
@@ -1052,6 +1074,19 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>) -> El {
                 .w_full(),
             )
             .child(share_host_controls_card(state, p))
+            .child(
+                row().items_center().gap(METRICS.gap_sm).child(
+                    Button::new("Copy summary")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|s: &mut ViewerState, tx: &mut Tx| {
+                            tx.copy(s.redacted_attempt_summary());
+                            s.notice = Some("Copied redacted attempt summary.".into());
+                        })
+                        .build(p.k)
+                        .key("viewer-waiting-copy-summary")
+                        .label("Copy a redacted screen attempt summary"),
+                ),
+            )
             .child(
                 text("Zero-copy IOSurface (macOS) & Vulkan DMA-BUF + Nv12Renderer (Linux) armed. Press Cmd/Ctrl+1..4 to switch views, Cmd/Ctrl+I for HUD, Cmd/Ctrl+Shift+L for the waterfall & stress HUD, Cmd/Ctrl+Shift+D to dump flight recorder.")
                     .font(p.mono_metric())
