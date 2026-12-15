@@ -12,6 +12,7 @@
 //! surface generation are refused. See [`recovery`].
 
 pub mod audio_summary;
+pub mod capture;
 mod convert;
 pub mod cursor;
 pub mod geometry;
