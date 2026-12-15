@@ -7,8 +7,8 @@ publish = false
 description = "Isolated zero-copy VideoFrame & plugged-in-wgpu::Nv12Renderer bridge into Rune NativeSurface."
 
 [dependencies]
-plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "ea743e4cc18e22882782d6a5ca86d6398147c913" }
-plugged-in-wgpu = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "ea743e4cc18e22882782d6a5ca86d6398147c913" }
+plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "52631f520a6aae47145293367ac66639af7943f0" }
+plugged-in-wgpu = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "52631f520a6aae47145293367ac66639af7943f0" }
 rune-media = { git = "https://github.com/anomalyco/rune.git", rev = "1f013266da1cde07c1d1e7d56d6eab312ee2b5d8", default-features = false, features = ["metal-backend"] }
 
 [dev-dependencies]
