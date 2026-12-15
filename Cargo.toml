@@ -9,7 +9,7 @@ members = [
 name = "plugged-in-desktop"
 version = "0.2.0"
 edition = "2024"
-license = "Apache-2.0 OR MIT"
+license = "Apache-2.0"
 publish = false
 description = "Thin native Rune GPU desktop viewer & peer HUD for Plugged-In (macOS & Linux)."
 

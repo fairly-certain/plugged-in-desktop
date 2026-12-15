@@ -1,6 +1,9 @@
 # plugged-in-desktop
 
-Standalone native desktop & mobile frontends wrapping [`plugged-in`](../plugged-in).
+> [!NOTE]
+> **Very early alpha software.** `plugged-in-desktop` is in active development and is heavily tailored to the author's own setup and workflows while being made more general. Expect rough edges, breaking changes, and parts that assume a specific environment. Feedback, questions, and issues are very welcome.
+
+Standalone native desktop & mobile frontends wrapping [`plugged-in`](https://github.com/fairly-certain/plugged-in) (`Apache-2.0`).
 
 ## Planned Frontends
 
