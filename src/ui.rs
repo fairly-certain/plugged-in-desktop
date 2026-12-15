@@ -9,6 +9,9 @@
 //! - Progressive macOS TCC (`Plugged-In Agent.app` + macOS 27 `Device Control and Data Access`)
 //!   & Linux Wayland Portal Permissions Onboarding.
 
+use std::sync::atomic::Ordering;
+
+use plugged_in_desktop_surface::capture::{CaptureTier, is_release_chord};
 use plugged_in_desktop_surface::cursor::CanvasCursorKind;
 use plugged_in_desktop_surface::geometry::local_to_stream_norm;
 use plugged_in_desktop_surface::wheel::{
@@ -20,11 +23,12 @@ use plugged_in_protocol::{
     PermissionStatus, SeatReadiness, StressPreset,
 };
 use rune::{
-    ColorScheme, Cursor, Cx, Drag, El, GesturePhase, KeyEvent, Mods, Phase, PhysicalInput,
+    ColorScheme, Cursor, Cx, Drag, El, GesturePhase, Key, KeyEvent, Mods, Phase, PhysicalInput,
     PhysicalKeyCode, PointerEvent, SurfaceFit, Tx, WheelEvent, col, el, row, text,
 };
 use rune_kit::{Button, ButtonVariant, TextInput};
 
+use crate::capture::{has_super_or_mac_cmd, is_typing_physical_key};
 use crate::keymap::keycode_to_hid;
 use plugged_in_session::{StressStage, WaterfallSnapshot};
 
@@ -43,24 +47,47 @@ fn is_dark(state: &ViewerState, cx: &Cx<ViewerState>) -> bool {
 }
 
 pub(crate) fn handle_shortcut(state: &mut ViewerState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // Universal capture release chord (`⌃⌥Esc` / `⌃⌥⇧Esc`): always acts locally and never
+    // forwards `Escape` to the remote host.
+    if is_release_chord(
+        ev.mods.ctrl,
+        ev.mods.alt,
+        has_super_or_mac_cmd(ev.mods),
+        ev.key == Key::Escape,
+    ) {
+        if !tx.key_repeat() {
+            state.release_capture(Some(tx), plugged_in_media::now_monotonic_us());
+        }
+        return true;
+    }
+    // While Tier 2 (`KeyboardCaptured`) or Tier 3 (`PointerLocked`) is active, suppress all local
+    // shell shortcuts so app chords (`Cmd+1..4`, `Cmd+I`, `Cmd+T`, `Cmd+Shift+L/D/...`) flow
+    // cleanly to the remote host.
+    if state.capture.is_captured() {
+        return false;
+    }
     if tx.key_repeat() {
         return false;
     }
     // `set_tab` releases everything held on the host before the canvas unmounts.
     if ev.is_command('1') {
         state.set_tab(ShellTab::Viewer);
+        state.flush_pointer_mode(tx);
         return true;
     }
     if ev.is_command('2') {
         state.set_tab(ShellTab::Topology);
+        state.flush_pointer_mode(tx);
         return true;
     }
     if ev.is_command('3') {
         state.set_tab(ShellTab::Peers);
+        state.flush_pointer_mode(tx);
         return true;
     }
     if ev.is_command('4') {
         state.set_tab(ShellTab::Onboarding);
+        state.flush_pointer_mode(tx);
         return true;
     }
     if ev.is_command('i') {
@@ -256,34 +283,123 @@ fn viewer_input_toolbar_controls(state: &ViewerState, p: Paint) -> Option<El> {
     }
     let profile_label = keyboard_profile_label(state.keyboard_profile());
     let interactive = state.input_gate_open();
-    Some(
-        row()
-            .key("viewer-input-controls")
-            .items_center()
-            .gap(METRICS.gap_xs)
-            .flex_wrap()
-            .child(
-                Button::new(profile_label)
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(|s: &mut ViewerState| {
-                        s.cycle_keyboard_profile();
-                    })
-                    .build(p.k)
-                    .key("viewer-keyboard-profile")
-                    .help("Cycle keyboard shortcut translation profile (Mac → Linux, Terminal ⌘C, 1:1 Gaming)"),
-            )
-            .child(
-                Button::new("Activities (Super)")
-                    .variant(ButtonVariant::Neutral)
-                    .disabled(!interactive)
-                    .on_press(|s: &mut ViewerState| {
-                        s.send_super_tap();
-                    })
-                    .build(p.k)
-                    .key("viewer-send-super")
-                    .help("Send a Super (Activities) key tap to the remote desktop"),
-            ),
-    )
+    let tier = state.capture.tier();
+    let keyboard_captured = tier == CaptureTier::KeyboardCaptured;
+    let pointer_locked = tier == CaptureTier::PointerLocked;
+    let capture_chord = if cfg!(target_os = "macos") {
+        "⌃⌥K"
+    } else {
+        "Ctrl+Alt+K"
+    };
+    let lock_chord = if cfg!(target_os = "macos") {
+        "⌃⌥M"
+    } else {
+        "Ctrl+Alt+M"
+    };
+    let release_chord = if cfg!(target_os = "macos") {
+        "⌃⌥Esc"
+    } else {
+        "Ctrl+Alt+Esc"
+    };
+
+    let controls = row()
+        .key("viewer-input-controls")
+        .items_center()
+        .gap(METRICS.gap_xs)
+        .flex_wrap()
+        .child(
+            Button::new(profile_label)
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut ViewerState, tx: &mut Tx| {
+                    s.cycle_keyboard_profile();
+                    if s.capture.is_captured() {
+                        tx.focus("viewer-capture", false);
+                    }
+                })
+                .build(p.k)
+                .key("viewer-keyboard-profile")
+                .help("Cycle keyboard shortcut translation profile (Mac → Linux, Terminal ⌘C, 1:1 Gaming)"),
+        )
+        .child(
+            Button::new("Activities (Super)")
+                .variant(ButtonVariant::Neutral)
+                .disabled(!interactive)
+                .on_press(|s: &mut ViewerState, tx: &mut Tx| {
+                    s.send_super_tap();
+                    if s.capture.is_captured() {
+                        tx.focus("viewer-capture", false);
+                    }
+                })
+                .build(p.k)
+                .key("viewer-send-super")
+                .help("Send a Super (Activities) key tap to the remote desktop"),
+        )
+        .child(
+            Button::new(if keyboard_captured {
+                "Keys captured"
+            } else {
+                "Capture keys"
+            })
+            .variant(if keyboard_captured {
+                ButtonVariant::Contrast
+            } else {
+                ButtonVariant::Neutral
+            })
+            .disabled(!interactive)
+            .on_press(|s: &mut ViewerState, tx: &mut Tx| {
+                let _ = s.toggle_keyboard_capture(tx, plugged_in_media::now_monotonic_us());
+                if s.capture.is_captured() {
+                    tx.focus("viewer-capture", false);
+                }
+            })
+            .build(p.k)
+            .key("viewer-capture-keyboard")
+            .help(format!(
+                "Toggle Tier 2 immersive keyboard capture ({capture_chord}; press {release_chord} to release)"
+            )),
+        )
+        .child(
+            Button::new(if pointer_locked {
+                "FPS locked"
+            } else {
+                "Pointer lock"
+            })
+            .variant(if pointer_locked {
+                ButtonVariant::Contrast
+            } else {
+                ButtonVariant::Neutral
+            })
+            .disabled(!interactive)
+            .on_press(|s: &mut ViewerState, tx: &mut Tx| {
+                let _ = s.toggle_pointer_lock(tx, plugged_in_media::now_monotonic_us());
+                if s.capture.is_captured() {
+                    tx.focus("viewer-capture", false);
+                }
+            })
+            .build(p.k)
+            .key("viewer-pointer-lock")
+            .help(format!(
+                "Toggle Tier 3 FPS pointer lock ({lock_chord}; Esc goes to remote; press {release_chord} to release)"
+            )),
+        );
+
+    #[cfg(target_os = "macos")]
+    let controls = if state.capture.is_captured() && !state.macos_ax_trusted {
+        controls.child(
+            Button::new("OS shortcuts (⌘Tab): Grant Accessibility")
+                .variant(ButtonVariant::Neutral)
+                .on_press(|s: &mut ViewerState, tx: &mut Tx| {
+                    s.prompt_macos_accessibility_for_capture(tx);
+                })
+                .build(p.k)
+                .key("viewer-grant-accessibility")
+                .help("Optional: grant macOS Accessibility so ⌘Tab, ⌘Space, and ⌃Arrows forward to the remote host"),
+        )
+    } else {
+        controls
+    };
+
+    Some(controls)
 }
 
 fn top_bar(state: &ViewerState, p: Paint) -> El {
@@ -306,7 +422,10 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
                 } else {
                     ButtonVariant::Neutral
                 })
-                .on_press(move |s: &mut ViewerState| s.set_tab(tab))
+                .on_press(move |s: &mut ViewerState, tx: &mut Tx| {
+                    s.set_tab(tab);
+                    s.flush_pointer_mode(tx);
+                })
                 .build(p.k)
                 .key(tab.key())
                 .help(format!(
@@ -796,6 +915,35 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
         )
 }
 
+/// Subtle top-centre 2.2 s HUD pill shown when entering/exiting Tier 2 or Tier 3 capture.
+fn capture_hud_pill(state: &ViewerState, p: Paint) -> Option<El> {
+    let (msg, _) = state.capture_hud_message?;
+    let accent = if state.capture.is_pointer_locked() {
+        p.info()
+    } else if state.capture.is_captured() {
+        p.success()
+    } else {
+        p.neutral()
+    };
+    Some(
+        row()
+            .inert()
+            .absolute(0.0, 14.0)
+            .w_full()
+            .justify_center()
+            .child(
+                el().key("viewer-capture-hud-pill")
+                    .inert()
+                    .fill(p.bg_panel())
+                    .border(1.0, accent.fg)
+                    .radius(999.0)
+                    .px(14.0)
+                    .py(6.0)
+                    .child(text(msg).font(p.mono_metric()).color(p.text())),
+            ),
+    )
+}
+
 /// Hardware cursor glyph over the video (mounted only in `ViewOnly`, paused, or physical host
 /// mouse takeover — never alongside a visible local OS cursor inside `fit_rect`).
 ///
@@ -994,12 +1142,64 @@ fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx:
             repeat,
             ..
         } => {
+            let super_or_cmd = has_super_or_mac_cmd(*mods);
+            // Universal release chord (`⌃⌥Esc` / `⌃⌥⇧Esc`): NEVER forwarded to the remote host.
+            if is_release_chord(
+                mods.ctrl,
+                mods.alt,
+                super_or_cmd,
+                *key == PhysicalKeyCode::Escape,
+            ) {
+                if *pressed && !*repeat {
+                    state.consume_key(*key);
+                    state.release_capture(Some(tx), plugged_in_media::now_monotonic_us());
+                } else {
+                    if !*pressed {
+                        state.release_consumed_key(*key);
+                    }
+                    tx.live_only();
+                }
+                return true;
+            }
+
+            // Tier 2 (`⌃⌥K`) and Tier 3 (`⌃⌥M`) capture toggles: act locally and never forward.
+            if *pressed && !*repeat && mods.ctrl && mods.alt && !super_or_cmd {
+                if *key == PhysicalKeyCode::KeyK {
+                    state.consume_key(*key);
+                    if state.capture.tier() == CaptureTier::Uncaptured {
+                        state.release_for_local_shortcut();
+                    }
+                    let changed =
+                        state.toggle_keyboard_capture(tx, plugged_in_media::now_monotonic_us());
+                    if !changed {
+                        tx.live_only();
+                    }
+                    return true;
+                }
+                if *key == PhysicalKeyCode::KeyM {
+                    state.consume_key(*key);
+                    if !state.capture.is_pointer_locked() {
+                        state.release_for_local_shortcut();
+                    }
+                    let changed =
+                        state.toggle_pointer_lock(tx, plugged_in_media::now_monotonic_us());
+                    if !changed {
+                        tx.live_only();
+                    }
+                    return true;
+                }
+            }
+
             // Who gets a key is decided on its first press and holds until the key comes up.
             // The modifiers can change while it repeats: letting go of Cmd/Ctrl must not
             // turn the repeats of a shortcut key into typing on the host, and pressing
             // Cmd/Ctrl must not turn the repeats of a typed key into a shortcut.
+            // While Tier 2/3 capture is active, all local diagnostic shortcuts are suppressed so
+            // they pass straight through to the remote host.
             if *pressed && !*repeat {
-                if let Some(shortcut) = local_shortcut(*key, *mods) {
+                if !state.capture.is_captured()
+                    && let Some(shortcut) = local_shortcut(*key, *mods)
+                {
                     state.consume_key(*key);
                     // The shortcut's modifiers went to the host when they were pressed.
                     // Release them before acting, so the host is not left with
@@ -1025,6 +1225,12 @@ fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx:
                 tx.live_only();
                 return true;
             }
+            if *pressed && is_typing_physical_key(*key) && !mods.ctrl && !mods.alt && !super_or_cmd
+            {
+                state
+                    .auto_lock
+                    .on_typing_key_down(plugged_in_media::now_monotonic_us());
+            }
             if let Some(hid_code) = keycode_to_hid(*key) {
                 // Route every physical HID edge through `KeyTranslator` before `forward_key` so
                 // `ViewerKeyTracker` and `PIKS` remain authoritative in translated HID space.
@@ -1035,9 +1241,14 @@ fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx:
             false
         }
         PhysicalInput::FocusLost => {
-            // Safety invariant: always send an ungated redundant ReleaseAll burst on FocusLost!
+            // Safety invariant: always exit capture and send an ungated redundant ReleaseAll burst
+            // on FocusLost!
+            let had_capture = state.capture.is_captured();
             state.on_keyboard_lost();
-            tx.live_only();
+            state.flush_pointer_mode(tx);
+            if !had_capture {
+                tx.live_only();
+            }
             true
         }
         PhysicalInput::Modifiers(mods) => {
@@ -1052,8 +1263,9 @@ fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx:
 /// Primary-button gesture on the viewer canvas.
 fn handle_viewer_drag(state: &mut ViewerState, d: &Drag) {
     match d.phase {
-        // Reconnecting or disconnected: no press and no position reaches the host.
-        Phase::Down if state.status.blocks_input() => {}
+        // Reconnecting, disconnected, or Tier 3 pointer lock (buttons flow via raw pointer / RT tap):
+        // no press and no position reaches the host through element drag.
+        Phase::Down if state.status.blocks_input() || state.capture.is_pointer_locked() => {}
         Phase::Down => {
             // The host cursor goes under the press first, then the button goes down. A press
             // can arrive with no pointer move before it (the click that activates the window).
@@ -1066,6 +1278,7 @@ fn handle_viewer_drag(state: &mut ViewerState, d: &Drag) {
                 state.telemetry.width,
                 state.telemetry.height,
             ) {
+                state.auto_lock.on_pointer_click_in_video();
                 state.send_input_kind(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
                 state.forward_button(true);
             }
@@ -1377,9 +1590,9 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
         })
         .on_physical_input(handle_viewer_physical_input)
         .on_pointer_move_local(|s: &mut ViewerState, pe: PointerEvent, tx: &mut Tx| {
-            if s.status.blocks_input() {
-                // Reconnecting or disconnected: the pointer moves nothing on the host and
-                // predicts no cursor here.
+            if s.status.blocks_input() || s.capture.is_pointer_locked() {
+                // Reconnecting, disconnected, or Tier 3 FPS pointer lock (relative deltas flow via
+                // `MouseAccum`): do not emit `MouseAbs` or predict an overlay cursor here.
                 tx.live_only();
                 return;
             }
@@ -1425,7 +1638,9 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
             tx.live_only();
         })
         .on_wheel(|s: &mut ViewerState, w: WheelEvent, tx: &mut Tx| {
-            if s.status.blocks_input() {
+            if s.status.blocks_input()
+                || (s.capture.is_pointer_locked() && s.is_rt_tap_streaming_pointer())
+            {
                 tx.live_only();
                 return true;
             }
@@ -1465,7 +1680,14 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
                 for action in actions.into_iter().take(count).flatten() {
                     match action {
                         WheelWireAction::MouseAbs { ax, ay } => {
-                            s.send_input_kind(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
+                            if !s.capture.is_pointer_locked() {
+                                s.send_input_kind(
+                                    InputKind::MouseAbs,
+                                    0,
+                                    i32::from(ax),
+                                    i32::from(ay),
+                                );
+                            }
                         }
                         WheelWireAction::ScrollContinuous {
                             packed_code,
@@ -1497,6 +1719,10 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
         && let Some(cursor_el) = hardware_cursor_overlay(state, p)
     {
         surface_box = surface_box.child(cursor_el);
+    }
+
+    if let Some(pill) = capture_hud_pill(state, p) {
+        surface_box = surface_box.child(pill);
     }
 
     if immersive {
@@ -2306,9 +2532,10 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                                 "Remote input: off"
                             })
                             .variant(ButtonVariant::Neutral)
-                            .on_press(|s: &mut ViewerState| {
+                            .on_press(|s: &mut ViewerState, tx: &mut Tx| {
                                 let next = !s.input_forwarding;
                                 s.set_input_forwarding(next);
+                                s.flush_pointer_mode(tx);
                             })
                             .build(p.k)
                             .key("peers-toggle-input")
@@ -2550,6 +2777,9 @@ pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
         && state.status == ConnectionStatus::Live
         && !state.shows_disconnect_card()
         && state.notice.is_none();
+    state
+        .immersive_fullscreen
+        .store(immersive, Ordering::Release);
     let body = match state.tab {
         ShellTab::Viewer => viewer_view(state, p, immersive),
         ShellTab::Topology => topology_view(state, p),
@@ -4513,5 +4743,512 @@ mod tests {
         rt.state.wire_log.clear();
         click(&mut rt, "viewer-send-super");
         assert!(rt.state.wire_log.is_empty());
+    }
+
+    fn ctrl_alt_mods() -> Mods {
+        Mods {
+            ctrl: true,
+            alt: true,
+            cmd: !cfg!(target_os = "macos"),
+            ..Mods::default()
+        }
+    }
+
+    #[test]
+    fn tier2_keyboard_capture_suppresses_local_shortcuts_and_releases_on_ctrl_opt_esc() {
+        use plugged_in_protocol::hid;
+
+        let mut s = ViewerState::scene_viewer_live();
+        s.set_keyboard_profile(KeyboardProfile::Physical);
+        let (mut rt, _, _) = focused_viewer(s);
+
+        // Toggle Tier 2 via Ctrl+Opt+K.
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyK, true, ctrl_alt_mods()),
+        );
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyK, false, ctrl_alt_mods()),
+        );
+        assert_eq!(rt.state.capture.tier(), CaptureTier::KeyboardCaptured);
+        assert!(rt.find("viewer-capture-hud-pill").is_some());
+        rt.state.wire_log.clear();
+
+        // In Tier 2, `handle_shortcut` suppresses Cmd+1..4, Cmd+I, Cmd+T, Cmd+Shift+L/D.
+        let mut tx = Tx::default();
+        let hud_before = rt.state.show_hud;
+        let theme_before = rt.state.appearance;
+        let waterfall_before = rt.state.waterfall.visible;
+        assert!(!handle_shortcut(
+            &mut rt.state,
+            &KeyEvent {
+                key: Key::Command('2'),
+                mods: command_mods(),
+            },
+            &mut tx,
+        ));
+        assert!(!handle_shortcut(
+            &mut rt.state,
+            &KeyEvent {
+                key: Key::Command('i'),
+                mods: command_mods(),
+            },
+            &mut tx,
+        ));
+        assert!(!handle_shortcut(
+            &mut rt.state,
+            &KeyEvent {
+                key: Key::Command('t'),
+                mods: command_mods(),
+            },
+            &mut tx,
+        ));
+        assert!(!handle_shortcut(
+            &mut rt.state,
+            &KeyEvent {
+                key: Key::Command('l'),
+                mods: with_shift(command_mods()),
+            },
+            &mut tx,
+        ));
+        assert_eq!(rt.state.tab, ShellTab::Viewer);
+        assert_eq!(rt.state.show_hud, hud_before);
+        assert_eq!(rt.state.appearance, theme_before);
+        assert_eq!(rt.state.waterfall.visible, waterfall_before);
+
+        // Physical Cmd+I and Cmd+Shift+L pass through to the remote host instead of acting locally.
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyI, true, command_mods()),
+        );
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyI, false, command_mods()),
+        );
+        assert_eq!(rt.state.show_hud, hud_before);
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::key_down(u16::from(hid::KEY_I)),
+                WireInput::key_up(u16::from(hid::KEY_I)),
+            ]
+        );
+
+        // Ctrl+Opt+Esc releases Tier 2 -> Tier 1, emits ReleaseAll, never forwards Escape, and
+        // shows `"Input released"`.
+        rt.state.wire_log.clear();
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::Escape, true, ctrl_alt_mods()),
+        );
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::Escape, false, Mods::default()),
+        );
+        assert_eq!(rt.state.capture.tier(), CaptureTier::Uncaptured);
+        assert_eq!(rt.state.wire_log, [WireInput::ReleaseAll]);
+        assert_eq!(
+            rt.state.capture_hud_message.map(|(m, _)| m),
+            Some(crate::capture::HUD_INPUT_RELEASED)
+        );
+
+        // Ctrl+Opt+Shift+Esc alias also releases cleanly from `handle_shortcut` without forwarding.
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyK, true, ctrl_alt_mods()),
+        );
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyK, false, ctrl_alt_mods()),
+        );
+        assert_eq!(rt.state.capture.tier(), CaptureTier::KeyboardCaptured);
+        rt.state.wire_log.clear();
+        assert!(handle_shortcut(
+            &mut rt.state,
+            &KeyEvent {
+                key: Key::Escape,
+                mods: with_shift(ctrl_alt_mods()),
+            },
+            &mut tx,
+        ));
+        assert_eq!(rt.state.capture.tier(), CaptureTier::Uncaptured);
+        assert_eq!(rt.state.wire_log, [WireInput::ReleaseAll]);
+    }
+
+    #[test]
+    fn tier3_pointer_lock_passes_plain_escape_and_switches_and_restores_physical_profile() {
+        use plugged_in_desktop_surface::capture::{HUD_POINTER_LOCKED, PointerLockReason};
+        use plugged_in_protocol::hid;
+
+        let mut s = ViewerState::scene_viewer_live();
+        s.set_keyboard_profile(KeyboardProfile::MacToLinux);
+        let (mut rt, cx, cy) = focused_viewer(s);
+
+        // Toggle Tier 3 via Ctrl+Opt+M.
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyM, true, ctrl_alt_mods()),
+        );
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyM, false, ctrl_alt_mods()),
+        );
+        assert_eq!(rt.state.capture.tier(), CaptureTier::PointerLocked);
+        assert_eq!(
+            rt.state.capture.lock_reason(),
+            Some(PointerLockReason::Manual)
+        );
+        // Auto-switched to 1:1 Physical while locked and remembered MacToLinux.
+        assert_eq!(rt.state.keyboard_profile(), KeyboardProfile::Physical);
+        assert_eq!(
+            rt.state.saved_profile_before_lock,
+            Some(KeyboardProfile::MacToLinux)
+        );
+        assert_eq!(
+            rt.state.capture_hud_message.map(|(m, _)| m),
+            Some(HUD_POINTER_LOCKED)
+        );
+        // Cursor is hidden and remote overlay unmounted.
+        let decision = rt.state.viewer_cursor_decision();
+        assert_eq!(decision.canvas_cursor, CanvasCursorKind::Hidden);
+        assert!(!decision.mount_remote_overlay);
+        assert!(rt.find("hardware-cursor-overlay").is_none());
+
+        // Plain Escape passes straight through to the remote game and does NOT unlock Tier 3!
+        rt.state.wire_log.clear();
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::Escape, true, Mods::default()),
+        );
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::Escape, false, Mods::default()),
+        );
+        assert_eq!(rt.state.capture.tier(), CaptureTier::PointerLocked);
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::key_down(u16::from(hid::KEY_ESCAPE)),
+                WireInput::key_up(u16::from(hid::KEY_ESCAPE)),
+            ]
+        );
+
+        // Pointer move inside canvas while locked must NOT emit MouseAbs.
+        rt.state.wire_log.clear();
+        rt.pointer_move(cx + 12.0, cy + 8.0);
+        let _ = rt.frame(2.0 / 60.0);
+        assert!(
+            rt.state
+                .wire_log
+                .iter()
+                .all(|e| !e.is_pointer_position()),
+            "unexpected MouseAbs while pointer-locked: {:?}",
+            rt.state.wire_log
+        );
+
+        // Ctrl+Opt+Esc releases Tier 3, restores MacToLinux profile, suppresses auto-relock,
+        // emits ReleaseAll, and never forwards Escape.
+        rt.state.wire_log.clear();
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::Escape, true, ctrl_alt_mods()),
+        );
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::Escape, false, ctrl_alt_mods()),
+        );
+        assert_eq!(rt.state.capture.tier(), CaptureTier::Uncaptured);
+        assert_eq!(rt.state.keyboard_profile(), KeyboardProfile::MacToLinux);
+        assert_eq!(rt.state.saved_profile_before_lock, None);
+        assert!(rt.state.auto_lock.is_suppressed());
+        assert_eq!(rt.state.wire_log, [WireInput::ReleaseAll]);
+    }
+
+    #[test]
+    fn auto_pointer_lock_wiring_excludes_typing_locks_on_game_hide_and_unlocks_with_mouse_abs() {
+        use plugged_in_desktop_surface::capture::PointerLockReason;
+        use plugged_in_session::CursorUpdate;
+
+        let mut s = ViewerState::scene_viewer_live();
+        s.set_keyboard_profile(KeyboardProfile::MacToLinux);
+        let (mut rt, cx, cy) = focused_viewer(s);
+        let mut tx = Tx::default();
+
+        // Hover inside fit_rect so pointer_in_video_rect == true.
+        rt.pointer_move(cx, cy);
+        let _ = rt.frame(2.0 / 60.0);
+        assert!(rt.state.pointer_in_video_rect);
+
+        let t0 = plugged_in_media::now_monotonic_us() + 1_000_000;
+
+        // 1. Visible Arrow sample -> typing key down -> cursor hides within 400 ms -> NO lock.
+        let _ = rt.state.apply_remote_cursor(
+            CursorUpdate {
+                visible: true,
+                norm_x: 0.5,
+                norm_y: 0.5,
+                shape: CursorShape::Arrow,
+                shape_id: 1,
+                seq: 1001,
+                ..CursorUpdate::default()
+            },
+            t0,
+        );
+        assert!(!rt.state.evaluate_auto_lock(Some(&mut tx), t0));
+        rt.state.auto_lock.on_typing_key_down(t0 + 10_000);
+        let _ = rt.state.apply_remote_cursor(
+            CursorUpdate {
+                visible: false,
+                norm_x: 0.5,
+                norm_y: 0.5,
+                shape: CursorShape::Hidden,
+                shape_id: 0,
+                seq: 1002,
+                ..CursorUpdate::default()
+            },
+            t0 + 50_000,
+        );
+        assert!(!rt.state.evaluate_auto_lock(Some(&mut tx), t0 + 50_000));
+        assert!(!rt.state.evaluate_auto_lock(Some(&mut tx), t0 + 250_000));
+        assert_eq!(rt.state.capture.tier(), CaptureTier::Uncaptured);
+
+        // 2. Visible IBeam -> hidden > 150 ms -> NO lock (editor/terminal exclusion).
+        let _ = rt.state.apply_remote_cursor(
+            CursorUpdate {
+                visible: true,
+                norm_x: 0.5,
+                norm_y: 0.5,
+                shape: CursorShape::IBeam,
+                shape_id: 2,
+                seq: 1003,
+                ..CursorUpdate::default()
+            },
+            t0 + 600_000,
+        );
+        let _ = rt.state.evaluate_auto_lock(Some(&mut tx), t0 + 600_000);
+        let _ = rt.state.apply_remote_cursor(
+            CursorUpdate {
+                visible: false,
+                norm_x: 0.5,
+                norm_y: 0.5,
+                shape: CursorShape::Hidden,
+                shape_id: 0,
+                seq: 1004,
+                ..CursorUpdate::default()
+            },
+            t0 + 610_000,
+        );
+        assert!(!rt.state.evaluate_auto_lock(Some(&mut tx), t0 + 610_000));
+        assert!(!rt.state.evaluate_auto_lock(Some(&mut tx), t0 + 800_000));
+        assert_eq!(rt.state.capture.tier(), CaptureTier::Uncaptured);
+
+        // 3. Game shows Arrow -> user clicks inside fit_rect -> game hides cursor -> 120 ms -> auto-locks!
+        let _ = rt.state.apply_remote_cursor(
+            CursorUpdate {
+                visible: true,
+                norm_x: 0.5,
+                norm_y: 0.5,
+                shape: CursorShape::Arrow,
+                shape_id: 1,
+                seq: 1005,
+                ..CursorUpdate::default()
+            },
+            t0 + 1_000_000,
+        );
+        let _ = rt.state.evaluate_auto_lock(Some(&mut tx), t0 + 1_000_000);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        let _ = rt.frame(3.0 / 60.0);
+
+        let _ = rt.state.apply_remote_cursor(
+            CursorUpdate {
+                visible: false,
+                norm_x: 0.5,
+                norm_y: 0.5,
+                shape: CursorShape::Hidden,
+                shape_id: 0,
+                seq: 1006,
+                ..CursorUpdate::default()
+            },
+            t0 + 1_010_000,
+        );
+        assert!(!rt.state.evaluate_auto_lock(Some(&mut tx), t0 + 1_010_000));
+        assert!(rt.state.evaluate_auto_lock(Some(&mut tx), t0 + 1_130_000));
+        assert_eq!(rt.state.capture.tier(), CaptureTier::PointerLocked);
+        assert_eq!(
+            rt.state.capture.lock_reason(),
+            Some(PointerLockReason::AutoHostHidden)
+        );
+        assert_eq!(rt.state.keyboard_profile(), KeyboardProfile::Physical);
+
+        // 4. Pause menu opens (cursor visible at 0.25, 0.75) -> 60 ms -> drops to Tier 2,
+        //    restores MacToLinux, emits ReleaseAll + synced MouseAbs!
+        rt.state.wire_log.clear();
+        let _ = rt.state.apply_remote_cursor(
+            CursorUpdate {
+                visible: true,
+                norm_x: 0.25,
+                norm_y: 0.75,
+                shape: CursorShape::Arrow,
+                shape_id: 1,
+                seq: 1007,
+                ..CursorUpdate::default()
+            },
+            t0 + 2_000_000,
+        );
+        assert!(!rt.state.evaluate_auto_lock(Some(&mut tx), t0 + 2_000_000));
+        assert!(rt.state.evaluate_auto_lock(Some(&mut tx), t0 + 2_060_000));
+        assert_eq!(rt.state.capture.tier(), CaptureTier::KeyboardCaptured);
+        assert_eq!(rt.state.keyboard_profile(), KeyboardProfile::MacToLinux);
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::ReleaseAll,
+                WireInput::Event {
+                    kind: InputKind::MouseAbs,
+                    code: 0,
+                    val_a: (0.25_f32 * 65535.0).round() as i32,
+                    val_b: (0.75_f32 * 65535.0).round() as i32,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn safety_invariants_always_exit_capture_restore_profile_and_release_all() {
+        use plugged_in_desktop_surface::capture::PointerLockReason;
+        use rune::PointerMode;
+
+        let setup_locked = || {
+            let mut s = ViewerState::scene_viewer_live();
+            s.set_keyboard_profile(KeyboardProfile::MacToLinux);
+            let mut tx = Tx::default();
+            assert!(s.enter_pointer_lock(PointerLockReason::Manual, Some(&mut tx), 1_000_000));
+            assert_eq!(s.capture.tier(), CaptureTier::PointerLocked);
+            assert_eq!(s.keyboard_profile(), KeyboardProfile::Physical);
+            s.wire_log.clear();
+            s
+        };
+
+        // 1. FocusLost via PhysicalInput
+        {
+            let (mut rt, _, _) = focused_viewer(setup_locked());
+            rt.state.wire_log.clear();
+            send(&mut rt, PhysicalInput::FocusLost);
+            assert_eq!(rt.state.capture.tier(), CaptureTier::Uncaptured);
+            assert_eq!(rt.state.keyboard_profile(), KeyboardProfile::MacToLinux);
+            assert_eq!(rt.state.wire_log, [WireInput::ReleaseAll]);
+        }
+
+        // 2. Window blur (`on_window_focus(false)`)
+        {
+            let mut s = setup_locked();
+            s.on_window_focus(false);
+            assert!(!s.window_is_focused);
+            assert_eq!(s.capture.tier(), CaptureTier::Uncaptured);
+            assert_eq!(s.keyboard_profile(), KeyboardProfile::MacToLinux);
+            assert_eq!(s.pending_pointer_mode, Some(PointerMode::FREE));
+            assert_eq!(s.wire_log, [WireInput::ReleaseAll]);
+        }
+
+        // 3. ViewOnly (`set_input_forwarding(false)`)
+        {
+            let mut s = setup_locked();
+            s.set_input_forwarding(false);
+            assert_eq!(s.capture.tier(), CaptureTier::Uncaptured);
+            assert_eq!(s.keyboard_profile(), KeyboardProfile::MacToLinux);
+            assert_eq!(s.pending_pointer_mode, Some(PointerMode::FREE));
+            assert_eq!(s.wire_log, [WireInput::ReleaseAll]);
+        }
+
+        // 4. Tab leave (`set_tab(ShellTab::Peers)`)
+        {
+            let mut s = setup_locked();
+            s.set_tab(ShellTab::Peers);
+            assert_eq!(s.capture.tier(), CaptureTier::Uncaptured);
+            assert_eq!(s.keyboard_profile(), KeyboardProfile::MacToLinux);
+            assert_eq!(s.pending_pointer_mode, Some(PointerMode::FREE));
+            assert_eq!(s.wire_log, [WireInput::ReleaseAll]);
+        }
+
+        // 5. Reconnecting (`recovery_status_update`)
+        {
+            let mut s = setup_locked();
+            let update = crate::receiver::recovery_status_update(
+                crate::receiver::ViewerScope::shared(),
+                crate::receiver::RecoveryStatus::Reconnecting {
+                    attempt: 1,
+                    max_attempts: 3,
+                    next_retry_ms: Some(500),
+                    reason: Some("path lost".into()),
+                },
+            );
+            assert!(update(&mut s));
+            assert_eq!(s.capture.tier(), CaptureTier::Uncaptured);
+            assert_eq!(s.keyboard_profile(), KeyboardProfile::MacToLinux);
+            assert_eq!(s.pending_pointer_mode, Some(PointerMode::FREE));
+            assert_eq!(s.wire_log, [WireInput::ReleaseAll]);
+        }
+
+        // 6. Disconnected (`disconnect_update`)
+        {
+            let mut s = setup_locked();
+            let update = crate::receiver::disconnect_update(
+                crate::receiver::ViewerScope::shared(),
+                "127.0.0.1:24940".parse().expect("addr"),
+                Some("peer closed".into()),
+                None,
+            );
+            update(&mut s);
+            assert_eq!(s.capture.tier(), CaptureTier::Uncaptured);
+            assert_eq!(s.keyboard_profile(), KeyboardProfile::MacToLinux);
+            assert_eq!(s.pending_pointer_mode, Some(PointerMode::FREE));
+            assert_eq!(s.wire_log, [WireInput::ReleaseAll]);
+        }
+    }
+
+    #[test]
+    fn toolbar_capture_buttons_and_accessibility_pill_toggle_cleanly() {
+        let mut s = ViewerState::scene_viewer_live();
+        s.macos_ax_trusted = false;
+        let (mut rt, _, _) = focused_viewer(s);
+
+        assert!(rt.find("viewer-capture-keyboard").is_some());
+        assert!(rt.find("viewer-pointer-lock").is_some());
+        assert!(rt.find("viewer-capture-hud-pill").is_none());
+        #[cfg(target_os = "macos")]
+        assert!(rt.find("viewer-grant-accessibility").is_none());
+
+        // Click Capture keys -> Tier 2, HUD pill mounts, macOS AX pill mounts when untrusted.
+        click(&mut rt, "viewer-capture-keyboard");
+        assert_eq!(rt.state.capture.tier(), CaptureTier::KeyboardCaptured);
+        assert!(rt.find("viewer-capture-hud-pill").is_some());
+        #[cfg(target_os = "macos")]
+        assert!(rt.find("viewer-grant-accessibility").is_some());
+
+        // Once trusted on macOS, AX pill hides cleanly.
+        #[cfg(target_os = "macos")]
+        {
+            rt.update(|s, _| s.macos_ax_trusted = true);
+            let _ = rt.frame(2.0 / 60.0);
+            assert!(rt.find("viewer-grant-accessibility").is_none());
+        }
+
+        // Click Pointer lock -> Tier 3 (`PointerMode::locked()` diverts clicks from chrome).
+        click(&mut rt, "viewer-pointer-lock");
+        assert_eq!(rt.state.capture.tier(), CaptureTier::PointerLocked);
+        // Toggle back off via `⌃⌥M`, restoring `PointerMode::FREE` so chrome clicks work again.
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyM, true, ctrl_alt_mods()),
+        );
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyM, false, ctrl_alt_mods()),
+        );
+        assert_eq!(rt.state.capture.tier(), CaptureTier::Uncaptured);
+        click(&mut rt, "viewer-capture-keyboard");
+        assert_eq!(rt.state.capture.tier(), CaptureTier::KeyboardCaptured);
     }
 }

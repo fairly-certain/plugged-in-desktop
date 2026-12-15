@@ -16,6 +16,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::{ArcSwapOption, Guard};
 use plugged_in_desktop_surface::RuneVideoBridge;
+use plugged_in_desktop_surface::capture::{
+    AutoLockAction, AutoPointerLockDetector, CURSOR_SHAPE_IBEAM, CaptureState, CaptureTier,
+    HIDDEN_LOCK_DEBOUNCE_US, PointerLockReason, VISIBLE_UNLOCK_DEBOUNCE_US,
+};
 use plugged_in_desktop_surface::cursor::{
     HostTakeoverDetector, ViewerCursorDecision, ViewerCursorInputs, resolve_viewer_cursor,
 };
@@ -33,8 +37,17 @@ use plugged_in_session::{
     CursorUpdate, PinnedViewerHandle, PinnedViewerTransport, ScreenShareHandle, ScreenShareHost,
     TelemetryHub, WaterfallSnapshot,
 };
-use rune::{AppHandle, ColorScheme, Live, Mods, NativeSurface, PhysicalKeyCode, TextEdit};
+use rune::{
+    AppHandle, ColorScheme, Live, Mods, NativeSurface, PhysicalKeyCode, PointerButtonEvent,
+    PointerMode, TextEdit, Tx,
+};
 
+#[cfg(target_os = "macos")]
+use crate::capture::MacTapController;
+use crate::capture::{
+    CAPTURE_HUD_TTL_US, HUD_INPUT_RELEASED, RelativeMouseAccumulator, RtTapBridge,
+    WAKE_KEY_AUTO_LOCK, WAKE_KEY_CAPTURE_HUD, pointer_button_to_wire,
+};
 use crate::link_hud::{FlightBundleSnapshot, LinkRoute, WaterfallHud};
 use crate::receiver::{
     EXIT_TEARDOWN_BUDGET, ExitStep, ExitTeardown, PreparedSeatScreenViewer, RuneScreenShareHost,
@@ -1315,6 +1328,7 @@ fn wait_for_disconnects(pending: &[Arc<DisconnectCleanupHandle>], deadline: Inst
 /// self-join.
 struct DisconnectContext {
     pinned_viewer: Weak<ArcSwapOption<ActiveViewer>>,
+    pinned_viewer_handle: Weak<ArcSwapOption<PinnedViewerHandle>>,
     viewer_lifecycle: Arc<Mutex<ViewerLifecycle>>,
     viewer_generation: Arc<AtomicU64>,
     fallback_surface: NativeSurface,
@@ -1409,6 +1423,13 @@ impl DisconnectContext {
                     .is_some_and(|v| v.generation() == generation);
                 if matches { slot.swap(None) } else { None }
             });
+            if taken.is_some()
+                && let Some(handle_slot) = self.pinned_viewer_handle.upgrade()
+            {
+                // `taken` still owns an `Arc<ActiveViewer>` -> `Arc<PinnedViewerHandle>`, so
+                // clearing the RT handle slot never drops the last `PinnedViewerHandle` here.
+                handle_slot.store(None);
+            }
             let cleanup = if let Some(stopper) = self.lease_stopper.clone()
                 && !self.lease_stop_claimed.swap(true, Ordering::AcqRel)
             {
@@ -1458,7 +1479,10 @@ impl DisconnectContext {
             Some(surface),
             Some(final_confirmations),
         );
-        self.app.update(move |st, _tx| update(st));
+        self.app.update(move |st, tx| {
+            update(st);
+            st.flush_pointer_mode(tx);
+        });
 
         // Release this viewer's `plugged-in-agent` lease OFF-THREAD so neither the viewer thread
         // nor the UI thread ever blocks on `seat.sock`. The RAII `guard` moves into the worker
@@ -1858,6 +1882,9 @@ pub(crate) struct SessionHandle {
     /// Active agent-authorized dual-channel (`VO` + `VI`) pinned viewer, read lock-free on every
     /// input event and 10 Hz WAN HUD tick without cloning `PinnedViewerHandle`.
     pub(crate) pinned_viewer: Arc<ArcSwapOption<ActiveViewer>>,
+    /// Lock-free `PinnedViewerHandle` mirror shared with `RtTapBridge` so Tier 3 macOS
+    /// `CGEventTap` mouse/button/scroll events forward directly at 1000 Hz without UI hops.
+    pub(crate) pinned_viewer_handle: Arc<ArcSwapOption<PinnedViewerHandle>>,
     /// Serialises rare viewer install/retire/exit transitions against `viewer_generation`
     /// (never locked on the input or telemetry hot paths, and never held across a callback
     /// or a seat request).
@@ -1915,6 +1942,7 @@ impl SessionHandle {
             host,
             harness_session,
             pinned_viewer: Arc::new(ArcSwapOption::empty()),
+            pinned_viewer_handle: Arc::new(ArcSwapOption::empty()),
             viewer_lifecycle: Arc::default(),
             startups_settled: Arc::default(),
             viewer_generation: Arc::default(),
@@ -2442,6 +2470,7 @@ impl SessionHandle {
         let app = self.app.clone();
         let disconnect_ctx = DisconnectContext {
             pinned_viewer: Arc::downgrade(&self.pinned_viewer),
+            pinned_viewer_handle: Arc::downgrade(&self.pinned_viewer_handle),
             viewer_lifecycle: Arc::clone(&self.viewer_lifecycle),
             viewer_generation: Arc::clone(&self.viewer_generation),
             fallback_surface: self.host.surface.clone(),
@@ -2527,6 +2556,8 @@ impl SessionHandle {
             let refused = !host.active() || state.exited || reconnect_obsolete;
             if !refused {
                 self.pinned_viewer.store(Some(Arc::clone(&active)));
+                self.pinned_viewer_handle
+                    .store(Some(Arc::clone(&active.handle)));
                 if reconnect.is_some() {
                     // One request attaches one viewer.
                     state.reconnect_request = None;
@@ -2586,11 +2617,12 @@ impl SessionHandle {
             host_label: grant.host_label.clone(),
             interactive,
         };
-        self.app.update(move |st, _tx| {
+        self.app.update(move |st, tx| {
             if current.load(Ordering::Acquire) != generation {
                 return;
             }
-            st.input_forwarding = interactive;
+            st.set_input_forwarding(interactive);
+            st.flush_pointer_mode(tx);
             if !st.video_peer_connected {
                 st.telemetry.peer_label = format!(
                     "connecting to {} (authorized seat viewer)",
@@ -2622,10 +2654,11 @@ impl SessionHandle {
         let scope = ViewerScope::viewer(Arc::clone(&self.viewer_generation), generation);
         let surface = self.host.surface.clone();
         let update_scope = scope.clone();
-        self.app.update(move |st, _tx| {
+        self.app.update(move |st, tx| {
             if update_scope.is_current() {
                 st.surface = surface;
                 st.reset_viewer();
+                st.flush_pointer_mode(tx);
             }
         });
         scope
@@ -2672,7 +2705,9 @@ impl SessionHandle {
             .viewer_generation
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1);
-        (generation, self.pinned_viewer.swap(None))
+        let taken = self.pinned_viewer.swap(None);
+        self.pinned_viewer_handle.store(None);
+        (generation, taken)
     }
 
     /// Stop and retire a viewer that was taken out. Outside `viewer_lifecycle`: stopping the
@@ -2734,8 +2769,10 @@ impl SessionHandle {
             }
             // Late callbacks from the viewer's threads are ignored from here on.
             self.viewer_generation.fetch_add(1, Ordering::AcqRel);
+            let taken = self.pinned_viewer.swap(None);
+            self.pinned_viewer_handle.store(None);
             (
-                self.pinned_viewer.swap(None),
+                taken,
                 state.pending_startups > 0,
                 state.pending_disconnects.clone(),
             )
@@ -2826,6 +2863,14 @@ pub(crate) struct SeatViewerSummary {
     pub(crate) interactive: bool,
 }
 
+/// Reason capture is forcibly exited without a user-initiated release pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureExitReason {
+    FocusLost,
+    ViewOnly,
+    Disconnect,
+}
+
 #[derive(Debug)]
 pub(crate) struct ViewerState {
     pub(crate) tab: ShellTab,
@@ -2844,6 +2889,40 @@ pub(crate) struct ViewerState {
     pub(crate) last_synced_abs: Option<(u16, u16)>,
     /// Client-side stateful keyboard shortcut translator running before `forward_key`.
     pub(crate) key_translator: KeyTranslator,
+    /// Three-tier input capture state machine (`Uncaptured`, `KeyboardCaptured`, `PointerLocked`).
+    pub(crate) capture: CaptureState,
+    /// False-positive-free auto-pointer-lock / auto-unlock detector driven by `PICR` visibility.
+    pub(crate) auto_lock: AutoPointerLockDetector,
+    /// Automatically engage Tier 3 FPS pointer lock when a remote game hides its cursor.
+    pub(crate) auto_pointer_lock_enabled: bool,
+    /// Automatically switch `KeyTranslator` to 1:1 `Physical` while Tier 3 pointer lock is active
+    /// and restore the previous profile on exit.
+    pub(crate) auto_physical_keys_on_lock: bool,
+    /// Profile saved before entering Tier 3 so exiting restores the user's preferred profile.
+    pub(crate) saved_profile_before_lock: Option<KeyboardProfile>,
+    /// Short-lived top-centre capture HUD pill `(message, expires_monotonic_us)` (2.2 s TTL).
+    pub(crate) capture_hud_message: Option<(&'static str, u64)>,
+    /// `true` while this Rune window is the OS key / focused window.
+    pub(crate) window_is_focused: bool,
+    /// Relative pointer sensitivity multiplier in Tier 3 FPS pointer lock (default `1.0`).
+    pub(crate) pointer_lock_sensitivity: f32,
+    /// Cumulative relative mouse accumulator for Rune's zero-TCC `PointerMode::locked()` fallback.
+    pub(crate) mouse_accum: RelativeMouseAccumulator,
+    /// `true` once at least one `PICR` cursor sample arrived on the active stream.
+    pub(crate) has_remote_cursor_sample: bool,
+    /// Tracks whether the viewer is currently in native fullscreen immersive mode (`view()` syncs).
+    pub(crate) immersive_fullscreen: AtomicBool,
+    /// Previous fullscreen flag observed by `poll_viewer` (used for edge-triggered auto-Tier-2).
+    pub(crate) was_immersive_fullscreen: bool,
+    /// Pending `PointerMode` transition flushed immediately to the next available `Tx` / `poll`.
+    pub(crate) pending_pointer_mode: Option<PointerMode>,
+    /// Cached non-prompting macOS Accessibility trust state (refreshed on capture entry / focus).
+    pub(crate) macos_ax_trusted: bool,
+    /// Lock-free bridge connecting the RT macOS `CGEventTap` thread to the active viewer and UI.
+    pub(crate) rt_bridge: Arc<RtTapBridge>,
+    /// Optional viewer-scoped macOS `CGEventTap` (lazily started only when TCC is already granted).
+    #[cfg(target_os = "macos")]
+    pub(crate) mac_tap: MacTapController,
     /// Top-left of the hardware cursor glyph inside `viewer-capture`, in points. Bound with
     /// `El::live_offset`, so a 120 Hz `PICR` move redraws the overlay without re-running the view.
     /// Every write to `cursor`, `viewport_size` or the stream size calls
@@ -2858,6 +2937,8 @@ pub(crate) struct ViewerState {
     /// on the 250 ms `on_stats` tick so pointer/drag/wheel events stay `Tx::live_only()`.
     pub(crate) input_events_sent: u64,
     pub(crate) input_events_sent_live: AtomicU64,
+    /// Monotonic wire sequence counter shared between UI-thread input and `rt_bridge`.
+    pub(crate) shared_input_seq: Arc<AtomicU64>,
     pub(crate) input_seq: u64,
     /// Keys and buttons held on the host. The view never reads it, so key and button
     /// handlers stay `Tx::live_only()`.
@@ -2910,6 +2991,11 @@ impl Default for ViewerState {
             || "~/Library/Application Support/plugged-in/run/seat.sock".into(),
             |p| p.display().to_string(),
         );
+        let shared_input_seq = Arc::new(AtomicU64::new(0));
+        let rt_bridge = Arc::new(RtTapBridge::new(
+            Arc::new(ArcSwapOption::empty()),
+            Arc::clone(&shared_input_seq),
+        ));
         let state = Self {
             tab: ShellTab::Viewer,
             surface: NativeSurface::new(),
@@ -2922,6 +3008,23 @@ impl Default for ViewerState {
             host_takeover: HostTakeoverDetector::new(),
             last_synced_abs: None,
             key_translator: KeyTranslator::new(default_keyboard_profile()),
+            capture: CaptureState::new(),
+            auto_lock: AutoPointerLockDetector::new(),
+            auto_pointer_lock_enabled: true,
+            auto_physical_keys_on_lock: true,
+            saved_profile_before_lock: None,
+            capture_hud_message: None,
+            window_is_focused: true,
+            pointer_lock_sensitivity: 1.0,
+            mouse_accum: RelativeMouseAccumulator::default(),
+            has_remote_cursor_sample: false,
+            immersive_fullscreen: AtomicBool::new(false),
+            was_immersive_fullscreen: false,
+            pending_pointer_mode: None,
+            macos_ax_trusted: false,
+            rt_bridge,
+            #[cfg(target_os = "macos")]
+            mac_tap: MacTapController::new(),
             cursor_offset: Live::new([0.0, 0.0]),
             viewport_size: [1280.0, 720.0],
             show_hud: true,
@@ -2929,6 +3032,7 @@ impl Default for ViewerState {
             input_forwarding: true,
             input_events_sent: 0,
             input_events_sent_live: AtomicU64::new(0),
+            shared_input_seq,
             input_seq: 0,
             remote_held: RemoteHeld::default(),
             consumed_keys: Vec::new(),
@@ -2973,8 +3077,10 @@ impl ViewerState {
         // host when it shut down. A disconnect goes through `release_all_for_scope` first.
         self.remote_held.clear();
         self.key_translator.reset();
+        self.exit_capture_without_release(CaptureExitReason::Disconnect);
         self.last_synced_abs = None;
         self.pointer_in_video_rect = false;
+        self.has_remote_cursor_sample = false;
         self.host_takeover.reset();
         self.cursor.clear_on_disconnect();
         self.seat_viewer = None;
@@ -3054,7 +3160,7 @@ impl ViewerState {
         };
         resolve_viewer_cursor(ViewerCursorInputs {
             can_send_input,
-            pointer_locked: false,
+            pointer_locked: self.capture.is_pointer_locked(),
             pointer_in_video_rect: self.pointer_in_video_rect,
             picr_renders_overlay: self.cursor.owner.picr_renders_overlay(),
             host_visible: stream_active && effective_visible,
@@ -3086,12 +3192,16 @@ impl ViewerState {
             self.sync_cursor_offset();
         }
         if in_order && cursor.owner.picr_renders_overlay() {
+            self.has_remote_cursor_sample = true;
             self.host_takeover.on_host_sample(
                 cursor.norm_x,
                 cursor.norm_y,
                 self.cursor.remote_visible,
                 now_us,
             );
+        } else if in_order && !cursor.owner.picr_renders_overlay() {
+            self.has_remote_cursor_sample = false;
+            self.auto_lock.reset();
         }
         self.cursor.glyph() != before_glyph || self.viewer_cursor_render_key() != before_render
     }
@@ -3150,6 +3260,12 @@ impl ViewerState {
         flight_out_path: Option<PathBuf>,
         session: SessionHandle,
     ) -> Self {
+        let shared_input_seq = Arc::new(AtomicU64::new(0));
+        let rt_bridge = Arc::new(RtTapBridge::new(
+            Arc::clone(&session.pinned_viewer_handle),
+            Arc::clone(&shared_input_seq),
+        ));
+        rt_bridge.set_harness_session(session.harness_session.clone());
         let mut s = Self {
             surface,
             listen_addr: listen_addr.clone(),
@@ -3162,9 +3278,16 @@ impl ViewerState {
             seat_descriptor: None,
             permissions: plugged_in_platform::probe_permissions(),
             flight_out_path,
+            shared_input_seq,
+            rt_bridge,
             session: Some(session),
             ..Self::default()
         };
+        #[cfg(target_os = "macos")]
+        {
+            // Non-prompting read only — NEVER prompt macOS Accessibility on startup!
+            s.macos_ax_trusted = plugged_in_platform::macos_accessibility_trusted();
+        }
         s.telemetry.peer_label = listen_addr.map_or_else(
             || SEAT_MODE_PEER_LABEL.to_owned(),
             |addr| format!("listening on {addr}"),
@@ -3296,6 +3419,10 @@ impl ViewerState {
 
     /// Stop the active screen-sharing session hosted by `plugged-in-agent` via `seat.sock`.
     pub(crate) fn stop_seat_screen_session(&mut self) {
+        if self.capture.is_captured() {
+            self.exit_capture_without_release(CaptureExitReason::Disconnect);
+            self.release_all_remote();
+        }
         // A stop the user asked for is not a failure: no disconnect card follows it.
         self.clear_reconnect();
         let session_id = self
@@ -3325,7 +3452,9 @@ impl ViewerState {
         self.video_peer_connected = false;
         self.last_synced_abs = None;
         self.pointer_in_video_rect = false;
+        self.has_remote_cursor_sample = false;
         self.host_takeover.reset();
+        self.exit_capture_without_release(CaptureExitReason::Disconnect);
         let reconnect = &mut self.reconnect;
         reconnect.attempt = 0;
         reconnect.max_attempts = 0;
@@ -3557,14 +3686,20 @@ impl ViewerState {
     }
 
     pub(crate) fn next_input_seq(&mut self) -> u64 {
-        self.input_seq = self.input_seq.wrapping_add(1);
-        self.input_seq
+        let seq = self
+            .shared_input_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        self.input_seq = seq;
+        seq
     }
 
     /// Live count of forwarded input events (updated atomically without dirtying view state).
     #[must_use]
     pub(crate) fn live_input_events_sent(&self) -> u64 {
-        self.input_events_sent_live.load(Ordering::Relaxed)
+        self.input_events_sent_live
+            .load(Ordering::Relaxed)
+            .saturating_add(self.rt_bridge.events_sent())
     }
 
     /// Synchronize the atomic live input counter into the HUD display snapshot (`on_stats` 250 ms
@@ -3585,6 +3720,352 @@ impl ViewerState {
     #[must_use]
     pub(crate) fn input_gate_open(&self) -> bool {
         self.input_forwarding && !self.status.blocks_input()
+    }
+
+    /// Whether interactive screen-viewer input forwarding is currently active on the Viewer tab.
+    #[must_use]
+    pub(crate) fn can_forward_input(&self) -> bool {
+        self.tab == ShellTab::Viewer
+            && self.status != ConnectionStatus::Waiting
+            && !self.shows_disconnect_card()
+            && self.input_gate_open()
+    }
+
+    /// Returns `true` while the RT macOS `MacViewerInputTap` is actively streaming Tier 3 pointer
+    /// deltas and buttons directly (so Rune's `poll` discards its own raw pointer drain).
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_rt_tap_streaming_pointer(&self) -> bool {
+        self.rt_bridge.is_streaming_pointer()
+    }
+
+    /// Flush any pending programmatic [`PointerMode`] request onto `tx`.
+    pub(crate) fn flush_pointer_mode(&mut self, tx: &mut Tx) {
+        if let Some(mode) = self.pending_pointer_mode.take() {
+            tx.set_pointer_mode(mode);
+        }
+    }
+
+    /// Show a 2.2-second capture HUD pill at the top-centre of the viewer canvas.
+    pub(crate) fn set_capture_hud(&mut self, message: &'static str, now_us: u64) {
+        self.capture_hud_message = Some((message, now_us.saturating_add(CAPTURE_HUD_TTL_US)));
+    }
+
+    /// Expire the capture HUD pill once its 2.2 s TTL elapses. Returns `true` if a pill expired.
+    pub(crate) fn expire_capture_hud(&mut self, now_us: u64) -> bool {
+        if let Some((_, expires_us)) = self.capture_hud_message
+            && now_us >= expires_us
+        {
+            self.capture_hud_message = None;
+            return true;
+        }
+        false
+    }
+
+    /// Synchronise `RtTapBridge` gates, optional macOS `MacViewerInputTap`, and pending
+    /// `PointerMode` onto `tx` (when available).
+    pub(crate) fn sync_capture_backends(&mut self, tx: Option<&mut Tx>) {
+        let can_forward = self.can_forward_input();
+        self.rt_bridge.set_input_allowed(can_forward);
+        self.rt_bridge.set_sensitivity(self.pointer_lock_sensitivity);
+        #[cfg(target_os = "macos")]
+        {
+            self.mac_tap.sync(
+                &self.rt_bridge,
+                self.capture.tier(),
+                self.window_is_focused,
+                can_forward,
+                self.is_fixture_scene,
+            );
+        }
+        if let Some(tx) = tx {
+            self.flush_pointer_mode(tx);
+            if let Some((_, expires_us)) = self.capture_hud_message {
+                let now_us = plugged_in_media::now_monotonic_us();
+                let rem = expires_us.saturating_sub(now_us).max(1_000);
+                tx.wake_after_key(WAKE_KEY_CAPTURE_HUD, Duration::from_micros(rem));
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn refresh_macos_ax_trust(&mut self) {
+        if !self.is_fixture_scene {
+            self.macos_ax_trusted = plugged_in_platform::macos_accessibility_trusted();
+        }
+    }
+
+    /// Explicit user-clicked opt-in to prompt macOS Accessibility trust for OS-eaten shortcuts
+    /// (`⌘Tab`, `⌘Space`, `⌃Arrows`) and 1000 Hz RT pointer tap. Never called on startup.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn prompt_macos_accessibility_for_capture(&mut self, tx: &mut Tx) {
+        let trusted = if self.is_fixture_scene {
+            true
+        } else {
+            plugged_in_platform::prompt_macos_accessibility_trust()
+        };
+        self.macos_ax_trusted = trusted;
+        if trusted {
+            self.sync_capture_backends(Some(tx));
+        }
+        if self.capture.is_captured() {
+            tx.focus("viewer-capture", false);
+        }
+    }
+
+    /// Restore any keyboard profile saved when entering Tier 3 pointer lock.
+    fn restore_saved_profile_after_lock(&mut self) {
+        if let Some(saved) = self.saved_profile_before_lock.take() {
+            self.set_keyboard_profile(saved);
+        }
+    }
+
+    /// Exit capture to `Uncaptured` without emitting `ReleaseAll` (for callers that already emit
+    /// `release_all_remote` or `release_all_for_scope`).
+    fn exit_capture_without_release(&mut self, reason: CaptureExitReason) {
+        let was_locked = self.capture.is_pointer_locked();
+        let tr = match reason {
+            CaptureExitReason::FocusLost => self.capture.on_focus_lost(),
+            CaptureExitReason::ViewOnly => self.capture.on_view_only_or_paused(),
+            CaptureExitReason::Disconnect => self.capture.on_disconnect(),
+        };
+        self.auto_lock.reset();
+        self.mouse_accum.reset();
+        self.rt_bridge.reset_mouse_accum();
+        if was_locked || tr.pointer_locked_changed {
+            self.pending_pointer_mode = Some(PointerMode::FREE);
+            self.restore_saved_profile_after_lock();
+        }
+        #[cfg(target_os = "macos")]
+        self.mac_tap.disable(&self.rt_bridge);
+        self.rt_bridge.set_input_allowed(self.can_forward_input());
+    }
+
+    /// Enter Tier 2 (`KeyboardCaptured`), or step down from Tier 3 (`PointerLocked`) to Tier 2.
+    pub(crate) fn enter_keyboard_capture(&mut self, tx: Option<&mut Tx>, now_us: u64) -> bool {
+        if !self.can_forward_input() || !self.window_is_focused {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        self.refresh_macos_ax_trust();
+
+        let was_locked = self.capture.is_pointer_locked();
+        let tr = self.capture.enter_keyboard_capture();
+        if tr.should_release_all {
+            self.release_all_remote();
+        }
+        if was_locked || tr.pointer_locked_changed {
+            self.pending_pointer_mode = Some(PointerMode::FREE);
+            self.mouse_accum.reset();
+            self.rt_bridge.reset_mouse_accum();
+            self.restore_saved_profile_after_lock();
+        }
+        if let Some(msg) = tr.hud_message {
+            self.set_capture_hud(msg, now_us);
+        }
+        self.sync_capture_backends(tx);
+        tr.tier_changed || tr.hud_message.is_some()
+    }
+
+    /// Enter Tier 3 FPS Pointer Lock (`PointerMode::locked()` + `MouseAccum`), optionally
+    /// switching `KeyTranslator` to 1:1 `Physical` while locked.
+    pub(crate) fn enter_pointer_lock(
+        &mut self,
+        reason: PointerLockReason,
+        tx: Option<&mut Tx>,
+        now_us: u64,
+    ) -> bool {
+        if !self.can_forward_input() || !self.window_is_focused {
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        self.refresh_macos_ax_trust();
+
+        let tr = self.capture.enter_pointer_lock(reason);
+        if tr.pointer_locked_changed {
+            self.mouse_accum.reset();
+            self.rt_bridge.reset_mouse_accum();
+            if self.auto_physical_keys_on_lock {
+                let current = self.keyboard_profile();
+                if current != KeyboardProfile::Physical {
+                    self.saved_profile_before_lock = Some(current);
+                    self.set_keyboard_profile(KeyboardProfile::Physical);
+                } else {
+                    self.saved_profile_before_lock = None;
+                }
+            }
+            self.pending_pointer_mode = Some(PointerMode::locked());
+        }
+        if let Some(msg) = tr.hud_message {
+            self.set_capture_hud(msg, now_us);
+        }
+        self.sync_capture_backends(tx);
+        tr.tier_changed || tr.hud_message.is_some()
+    }
+
+    /// Universal release chord (`⌃⌥Esc` / `⌃⌥⇧Esc`) or explicit capture release:
+    /// exits Tier 3/2 -> Tier 1 (`Uncaptured`), notifies `auto_lock.on_manual_release()`, restores
+    /// any saved keyboard profile, requests `PointerMode::FREE`, disables `MacViewerInputTap`,
+    /// flushes `key_translator`, emits `ReleaseAll`, and displays `"Input released"`.
+    pub(crate) fn release_capture(&mut self, tx: Option<&mut Tx>, now_us: u64) -> bool {
+        self.auto_lock.on_manual_release();
+        let was_locked = self.capture.is_pointer_locked();
+        let tr = self.capture.release_to_uncaptured();
+        self.consumed_keys.clear();
+        self.release_all_remote();
+        self.mouse_accum.reset();
+        self.rt_bridge.reset_mouse_accum();
+        if was_locked || tr.pointer_locked_changed {
+            self.restore_saved_profile_after_lock();
+        }
+        self.pending_pointer_mode = Some(PointerMode::FREE);
+        if tr.tier_changed {
+            self.set_capture_hud(HUD_INPUT_RELEASED, now_us);
+        }
+        self.sync_capture_backends(tx);
+        tr.tier_changed
+    }
+
+    /// Toggle Tier 2 (`KeyboardCaptured` <-> `Uncaptured`) via `⌃⌥K` or toolbar button.
+    pub(crate) fn toggle_keyboard_capture(&mut self, tx: &mut Tx, now_us: u64) -> bool {
+        if self.capture.tier() == CaptureTier::KeyboardCaptured {
+            self.release_capture(Some(tx), now_us)
+        } else {
+            self.enter_keyboard_capture(Some(tx), now_us)
+        }
+    }
+
+    /// Toggle Tier 3 (`PointerLocked(Manual)` <-> `Uncaptured`) via `⌃⌥M` or toolbar button.
+    pub(crate) fn toggle_pointer_lock(&mut self, tx: &mut Tx, now_us: u64) -> bool {
+        if self.capture.is_pointer_locked() {
+            self.release_capture(Some(tx), now_us)
+        } else {
+            self.enter_pointer_lock(PointerLockReason::Manual, Some(tx), now_us)
+        }
+    }
+
+    /// Process Rune's drained raw pointer motion & buttons in Tier 3 (zero-TCC / non-macOS
+    /// fallback). Discards everything when the RT `MacViewerInputTap` is already streaming Tier 3.
+    pub(crate) fn process_rune_raw_pointer(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        buttons: &[PointerButtonEvent],
+    ) {
+        if !self.capture.is_pointer_locked()
+            || !self.can_forward_input()
+            || self.is_rt_tap_streaming_pointer()
+        {
+            return;
+        }
+        if let Some((acc_x, acc_y)) =
+            self.mouse_accum
+                .push_f32(dx, dy, self.pointer_lock_sensitivity)
+        {
+            self.send_input_kind(InputKind::MouseAccum, 0, acc_x, acc_y);
+        }
+        for ev in buttons {
+            if let Some(code) = pointer_button_to_wire(ev.button) {
+                self.send_input_kind(InputKind::MouseButton, code, i32::from(ev.pressed), 0);
+            }
+        }
+    }
+
+    /// Latest host `PICR` visibility flag (respecting `remote_visible` while local prediction holds
+    /// position authority).
+    #[must_use]
+    fn effective_host_cursor_visible(&self) -> bool {
+        if self.cursor.local_override_until_us != 0 && self.cursor.seq != 0 {
+            self.cursor.remote_visible
+        } else {
+            self.cursor.visible
+        }
+    }
+
+    /// Whether conditions allow `AutoPointerLockDetector` to engage Tier 3 on a hidden host cursor.
+    #[must_use]
+    pub(crate) fn can_auto_lock_now(&self) -> bool {
+        self.auto_pointer_lock_enabled
+            && self.can_forward_input()
+            && self.window_is_focused
+            && self.pointer_in_video_rect
+    }
+
+    /// Evaluate `AutoPointerLockDetector` against the latest remote `PICR` cursor state at `now_us`
+    /// and apply any `EngageAutoLock` / `ReleaseAutoLock` transition.
+    pub(crate) fn evaluate_auto_lock(&mut self, mut tx: Option<&mut Tx>, now_us: u64) -> bool {
+        if !self.has_remote_cursor_sample || !self.cursor.owner.picr_renders_overlay() {
+            return false;
+        }
+        let host_visible = self.effective_host_cursor_visible();
+        let shape_code = cursor_shape_code(self.cursor.shape);
+        let can_auto_lock = self.can_auto_lock_now();
+        let is_auto_locked = self.capture.is_auto_pointer_locked();
+
+        match self.auto_lock.on_cursor_sample(
+            host_visible,
+            shape_code,
+            can_auto_lock,
+            is_auto_locked,
+            now_us,
+        ) {
+            AutoLockAction::None => false,
+            AutoLockAction::EngageAutoLock => {
+                self.enter_pointer_lock(PointerLockReason::AutoHostHidden, tx, now_us)
+            }
+            AutoLockAction::ReleaseAutoLock => {
+                let changed = self.enter_keyboard_capture(tx.as_deref_mut(), now_us);
+                self.sync_mouse_abs_to_host_cursor();
+                if let Some(tx) = tx {
+                    self.flush_pointer_mode(tx);
+                }
+                changed
+            }
+        }
+    }
+
+    /// Schedule a one-shot keyed Rune wake when a cursor visibility transition needs a follow-up
+    /// `poll` tick to finish the 100 ms hide or 50 ms show debounce.
+    pub(crate) fn schedule_auto_lock_wake(&self, tx: &mut Tx) {
+        if !self.has_remote_cursor_sample || !self.cursor.owner.picr_renders_overlay() {
+            tx.cancel_wake(WAKE_KEY_AUTO_LOCK);
+            return;
+        }
+        let host_visible = self.effective_host_cursor_visible();
+        let shape_code = cursor_shape_code(self.cursor.shape);
+        let effectively_visible = host_visible && shape_code != 0;
+
+        if effectively_visible && self.capture.is_auto_pointer_locked() {
+            tx.wake_after_key(
+                WAKE_KEY_AUTO_LOCK,
+                Duration::from_micros(VISIBLE_UNLOCK_DEBOUNCE_US + 5_000),
+            );
+        } else if !effectively_visible
+            && !self.capture.is_auto_pointer_locked()
+            && self.can_auto_lock_now()
+            && !self.auto_lock.is_suppressed()
+            && self.auto_lock.last_visible_shape_code() != CURSOR_SHAPE_IBEAM
+        {
+            tx.wake_after_key(
+                WAKE_KEY_AUTO_LOCK,
+                Duration::from_micros(HIDDEN_LOCK_DEBOUNCE_US + 5_000),
+            );
+        } else {
+            tx.cancel_wake(WAKE_KEY_AUTO_LOCK);
+        }
+    }
+
+    /// Emit one `MouseAbs` aligned to the host's latest `PICR` cursor coordinates (called on
+    /// auto-unlock from Tier 3 -> Tier 2 so the cursor lands on the remote menu cursor).
+    fn sync_mouse_abs_to_host_cursor(&mut self) {
+        let (nx, ny) = if self.cursor.seq != 0 {
+            (self.cursor.remote_norm_x, self.cursor.remote_norm_y)
+        } else {
+            (self.cursor.norm_x, self.cursor.norm_y)
+        };
+        let ax = (nx.clamp(0.0, 1.0) * 65535.0).round() as i32;
+        let ay = (ny.clamp(0.0, 1.0) * 65535.0).round() as i32;
+        self.send_input_kind(InputKind::MouseAbs, 0, ax, ay);
     }
 
     /// Forward an input event when `input_forwarding` is enabled (only incrementing `input_seq`
@@ -3641,6 +4122,8 @@ impl ViewerState {
 
     /// Cycle through `MacToLinux` -> `MacToLinuxTerminalCopy` -> `Physical` -> `MacToLinux`.
     pub(crate) fn cycle_keyboard_profile(&mut self) {
+        // An explicit manual profile choice overrides any auto-saved Tier 3 profile.
+        self.saved_profile_before_lock = None;
         let next = match self.keyboard_profile() {
             KeyboardProfile::MacToLinux => KeyboardProfile::MacToLinuxTerminalCopy,
             KeyboardProfile::MacToLinuxTerminalCopy => KeyboardProfile::Physical,
@@ -3871,6 +4354,7 @@ impl ViewerState {
     pub(crate) fn release_all_for_scope(&mut self, scope: &ViewerScope) {
         self.remote_held.clear();
         self.key_translator.reset();
+        self.exit_capture_without_release(CaptureExitReason::Disconnect);
         self.last_synced_abs = None;
         #[cfg(test)]
         self.wire_log.push(WireInput::ReleaseAll);
@@ -3917,17 +4401,26 @@ impl ViewerState {
             self.pointer_in_video_rect = false;
             self.host_takeover.reset();
             self.release_all_remote();
+            self.exit_capture_without_release(CaptureExitReason::FocusLost);
         }
         self.tab = tab;
+        self.sync_capture_backends(None);
         self.sync_input_events_sent();
     }
 
     /// The window gained or lost focus. Losing it releases everything on the host at once,
     /// whichever element had the keyboard.
     pub(crate) fn on_window_focus(&mut self, focused: bool) {
+        self.window_is_focused = focused;
+        #[cfg(target_os = "macos")]
+        self.mac_tap.set_window_is_key(focused);
         if !focused {
             self.pointer_in_video_rect = false;
             self.on_keyboard_lost();
+        } else {
+            #[cfg(target_os = "macos")]
+            self.refresh_macos_ax_trust();
+            self.sync_capture_backends(None);
         }
     }
 
@@ -3937,6 +4430,7 @@ impl ViewerState {
     pub(crate) fn on_keyboard_lost(&mut self) {
         self.consumed_keys.clear();
         self.release_all_remote();
+        self.exit_capture_without_release(CaptureExitReason::FocusLost);
     }
 
     /// Window close or app quit. Runs the session's bounded exit teardown. Both hooks call
@@ -3945,6 +4439,9 @@ impl ViewerState {
         self.consumed_keys.clear();
         self.remote_held.clear();
         self.key_translator.reset();
+        self.exit_capture_without_release(CaptureExitReason::Disconnect);
+        #[cfg(target_os = "macos")]
+        self.mac_tap.shutdown(&self.rt_bridge);
         self.last_synced_abs = None;
         self.session.as_ref().and_then(SessionHandle::teardown)
     }
@@ -3953,8 +4450,13 @@ impl ViewerState {
     pub(crate) fn set_input_forwarding(&mut self, enabled: bool) {
         let was_enabled = self.input_forwarding;
         self.input_forwarding = enabled;
-        if was_enabled && !enabled {
-            self.release_all_remote();
+        if !enabled {
+            if was_enabled {
+                self.release_all_remote();
+            }
+            self.exit_capture_without_release(CaptureExitReason::ViewOnly);
+        } else {
+            self.sync_capture_backends(None);
         }
     }
 

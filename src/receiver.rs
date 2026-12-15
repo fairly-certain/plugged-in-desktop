@@ -1029,7 +1029,10 @@ impl ScreenShareHost for RuneScreenShareHost {
             None,
             Some(final_confirmations),
         );
-        self.handle.update(move |st, _tx| update(st));
+        self.handle.update(move |st, tx| {
+            update(st);
+            st.flush_pointer_mode(tx);
+        });
     }
 
     fn on_recovery_state(&self, status: plugged_in_session::RecoveryStatus) {
@@ -1038,7 +1041,11 @@ impl ScreenShareHost for RuneScreenShareHost {
                 self.frames().begin_recovery();
             }
             let update = recovery_status_update(self.scope.clone(), mapped);
-            self.handle.update_if(move |st, _tx| update(st));
+            self.handle.update_if(move |st, tx| {
+                let changed = update(st);
+                st.flush_pointer_mode(tx);
+                changed
+            });
         }
     }
 
@@ -1061,7 +1068,11 @@ impl ScreenShareHost for RuneScreenShareHost {
             push_errors,
             confirmations,
         );
-        self.handle.update_if(move |st, _tx| update(st));
+        self.handle.update_if(move |st, tx| {
+            let changed = update(st);
+            st.flush_pointer_mode(tx);
+            changed
+        });
     }
 
     fn on_cursor(&self, cursor: CursorUpdate) {
@@ -1080,7 +1091,7 @@ impl ScreenShareHost for RuneScreenShareHost {
             let pending = Arc::clone(&self.pending_cursor);
             let scheduled = Arc::clone(&self.cursor_update_scheduled);
             let scope = self.scope.clone();
-            self.handle.update_if(move |st, _tx| {
+            self.handle.update_if(move |st, tx| {
                 // Clear scheduled flag BEFORE taking the latest cursor so any concurrent
                 // `on_cursor` arriving right after immediately schedules a follow-up.
                 scheduled.store(false, Ordering::Release);
@@ -1094,8 +1105,13 @@ impl ScreenShareHost for RuneScreenShareHost {
                 if !scope.is_current() {
                     return false;
                 }
-                // Moves land through `cursor_offset` (`Live`); only glyph changes rebuild the view.
-                st.apply_remote_cursor(cursor, plugged_in_media::now_monotonic_us())
+                let now_us = plugged_in_media::now_monotonic_us();
+                // Moves land through `cursor_offset` (`Live`); only glyph changes or
+                // auto-lock capture transitions rebuild the view.
+                let cursor_changed = st.apply_remote_cursor(cursor, now_us);
+                let lock_changed = st.evaluate_auto_lock(Some(tx), now_us);
+                st.schedule_auto_lock_wake(tx);
+                cursor_changed || lock_changed
             });
         }
     }

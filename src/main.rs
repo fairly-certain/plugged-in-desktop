@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+mod capture;
 mod host_timings;
 mod keymap;
 mod link_hud;
@@ -474,11 +475,13 @@ fn main() {
         ui::view,
     );
     spec.min_size = Some((840.0, 520.0));
+    spec.poll = Some(capture::poll_viewer);
     spec.on_key = Some(ui::handle_shortcut);
     spec.setup = Some(|s, waker| {
         if let Some(session) = &s.session {
             let _ = session.host.waker.set(waker.clone());
         }
+        s.rt_bridge.set_waker(waker.clone());
         s.surface.set_waker(waker);
     });
     spec.fonts = rune_theme_opencode::FONTS;
@@ -514,7 +517,10 @@ fn main() {
     let app = App::new(spec)
         .keyboard_dispatch(KeyboardDispatch::Immediate)
         .pointer_dispatch(PointerDispatch::Immediate)
-        .on_focus(|s, focused, _| s.on_window_focus(focused))
+        .on_focus(|s, focused, tx| {
+            s.on_window_focus(focused);
+            s.flush_pointer_mode(tx);
+        })
         .on_close(|s, _| {
             let _ = s.teardown_for_exit();
         })
