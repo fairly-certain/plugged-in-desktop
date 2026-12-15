@@ -1,0 +1,77 @@
+name: Check Plugged-In Desktop
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  guards:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Verify plugged-in and Rune git pins
+        run: python3 scripts/check-pins.py
+      - name: Verify macOS codesign contract
+        run: python3 scripts/check-codesign.py
+
+  linux-check:
+    needs: guards
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          components: clippy, rustfmt
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake clang libclang-dev mold \
+            libxkbcommon-dev libwayland-dev libx11-dev \
+            libpipewire-0.3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libopus-dev libasound2-dev
+      - name: Clippy (all targets, -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit & integration tests
+        env:
+          RUST_MIN_STACK: "8388608"
+        run: cargo test --workspace
+
+  macos-check:
+    needs: guards
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          components: clippy, rustfmt
+      - name: Install macOS build dependencies
+        run: brew install opus pkg-config
+      - name: Clippy (all targets, -D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit & integration tests
+        env:
+          RUST_MIN_STACK: "8388608"
+        run: cargo test --workspace

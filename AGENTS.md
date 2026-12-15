@@ -1,0 +1,15 @@
+# Agent Guidelines for `plugged-in-desktop`
+
+## Pin & Dependency Hygiene
+- Keep every `fairly-certain/plugged-in` git dependency in `Cargo.toml` and `crates/plugged-in-desktop-surface/Cargo.toml` pinned to one exact 40-char SHA, matching `Cargo.lock`.
+- Keep all `anomalyco/rune` `[patch.crates-io]` patches pinned to one exact 40-char SHA.
+- Always run `python3 scripts/check-pins.py` and `python3 scripts/check-codesign.py` after updating manifests or signing scripts.
+
+## 120 Hz ProMotion & Viewer Invariants
+- Never hard-clamp negotiated receiver `max_fps` to `60` on seat offers or harness paths (`1..=120` is supported; `120` is advertised for seat offers).
+- Preserve zero-copy GPU presentation and `CAFrameRateRange` 120 Hz ProMotion cadence on macOS (`present_call_to_vsync max <= 8.5 ms` on 120 Hz displays).
+- Keep cross-platform compilation warning-free on both Linux and macOS (`cargo clippy --workspace --all-targets -- -D warnings`). Gate macOS-only RT tap helpers cleanly instead of leaving Linux `dead_code` warnings.
+
+## Installs & Signing
+- On macOS, install `/Applications/Plugged-In.app` via `scripts/install-macos.sh` with `CODESIGN_IDENTITY="Apple Development: ratmreilly@gmail.com (9769Q2AJ9M)"` (Team `T28GRFP54C`), then verify with `codesign --verify --deep --strict --verbose=2 /Applications/Plugged-In.app` and `../plugged-in/scripts/check-macos-codesign-contract.py --verify-installed`.
+- On Linux, run `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` with `LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu` and `RUST_MIN_STACK=8388608` before installing to `~/.local/bin/plugged-in-desktop`.

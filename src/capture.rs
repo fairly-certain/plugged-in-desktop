@@ -180,6 +180,7 @@ impl RelativeMouseAccumulator {
 
 /// Rare control / OS-chord event sent from the RT `MacViewerInputTap` callback thread to the UI
 /// thread (drained in [`poll_viewer`]).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TapUiEvent {
     /// OS-eaten chord key edge (`Cmd+Tab`, `Cmd+Space`, `Cmd+H`, `Cmd+M`, `Ctrl+Arrows`) routed
@@ -201,6 +202,7 @@ pub(crate) struct RtTapBridge {
     harness_session: ArcSwapOption<ScreenShareHandle>,
     /// Shared monotonic input sequence counter (same counter as `ViewerState`, preventing `SeqWindow`
     /// collisions between RT mouse events and UI keyboard events).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     seq: Arc<AtomicU64>,
     /// Count of RT-forwarded input events (added into `ViewerState::live_input_events_sent`).
     events_sent: AtomicU64,
@@ -279,6 +281,7 @@ impl RtTapBridge {
             .store(sens.to_bits(), Ordering::Release);
     }
 
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn set_streaming_pointer(&self, streaming: bool) {
         self.streaming_pointer.store(streaming, Ordering::Release);
     }
@@ -300,6 +303,7 @@ impl RtTapBridge {
         self.acc_y.store(0, Ordering::Release);
     }
 
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     #[inline]
     fn next_seq(&self) -> u64 {
         self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
@@ -307,6 +311,7 @@ impl RtTapBridge {
 
     /// Lock-free forward of a single [`InputEvent`] directly from the RT tap thread into the live
     /// `PinnedViewerHandle` (or CLI harness fallback).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     fn forward_rt_event(&self, kind: InputKind, code: u16, val_a: i32, val_b: i32) {
         if !self.input_allowed.load(Ordering::Acquire) {
             return;
@@ -330,6 +335,7 @@ impl RtTapBridge {
     }
 
     /// Lock-free RT handler for raw relative mouse motion (`InputKind::MouseAccum`).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn handle_rt_mouse_relative(&self, dx: i32, dy: i32) {
         if dx == 0 && dy == 0 {
             return;
@@ -354,22 +360,26 @@ impl RtTapBridge {
     }
 
     /// Lock-free RT handler for mouse button press/release (`InputKind::MouseButton`).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn handle_rt_mouse_button(&self, button: u16, pressed: bool) {
         self.forward_rt_event(InputKind::MouseButton, button, i32::from(pressed), 0);
     }
 
     /// Lock-free RT handler for continuous trackpad scroll (`InputKind::ScrollContinuous`).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn handle_rt_scroll_continuous(&self, packed_code: u16, dx: i32, dy: i32) {
         self.forward_rt_event(InputKind::ScrollContinuous, packed_code, dx, dy);
     }
 
     /// Lock-free RT handler for discrete wheel scroll (`InputKind::ScrollDiscrete`).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn handle_rt_scroll_discrete(&self, dx: i32, dy: i32) {
         self.forward_rt_event(InputKind::ScrollDiscrete, 0, dx, dy);
     }
 
     /// Queue a rare UI-thread event (`Key`, `ReleaseChordTriggered`, `TapDisabledByTimeout`) and
     /// wake Rune's event loop so `poll_viewer` drains it promptly.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) fn push_ui_event(&self, event: TapUiEvent) {
         if matches!(event, TapUiEvent::ReleaseChordTriggered) {
             self.streaming_pointer.store(false, Ordering::Release);

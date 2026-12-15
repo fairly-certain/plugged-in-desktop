@@ -2917,6 +2917,7 @@ pub(crate) struct ViewerState {
     /// Pending `PointerMode` transition flushed immediately to the next available `Tx` / `poll`.
     pub(crate) pending_pointer_mode: Option<PointerMode>,
     /// Cached non-prompting macOS Accessibility trust state (refreshed on capture entry / focus).
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     pub(crate) macos_ax_trusted: bool,
     /// Lock-free bridge connecting the RT macOS `CGEventTap` thread to the active viewer and UI.
     pub(crate) rt_bridge: Arc<RtTapBridge>,
