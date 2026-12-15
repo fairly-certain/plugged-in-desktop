@@ -1307,6 +1307,9 @@ pub(crate) fn prepare_seat_screen_viewer<C: SeatClient>(
     } else {
         ScreenPermission::ViewOnly
     };
+    // Warm VideoToolbox once with a local test frame while the agent negotiates the grant.
+    #[cfg(target_os = "macos")]
+    plugged_in_media::prewarm_platform_decoder_async();
     let offer = client
         .prepare_screen_viewer_v2(PrepareScreenViewerParams {
             session_id: session_id.clone(),
