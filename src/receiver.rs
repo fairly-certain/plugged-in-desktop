@@ -805,6 +805,7 @@ pub(crate) fn recovery_status_update(
                     // still armed would otherwise come back with the stream and keep the
                     // first fresh remote position out.
                     st.cursor.clear_on_disconnect();
+                    st.host_takeover.reset();
                     st.sync_cursor_offset();
                     st.status = ConnectionStatus::Reconnecting;
                 }
@@ -846,6 +847,7 @@ pub(crate) fn recovery_status_update(
                 st.release_all_for_scope(&scope);
                 st.consumed_keys.clear();
                 st.cursor.clear_on_disconnect();
+                st.host_takeover.reset();
                 st.sync_cursor_offset();
                 let peer_label = st.seat_viewer.as_ref().map(|v| v.host_label.clone());
                 let peer_addr = st.video_peer_addr;
@@ -4317,9 +4319,12 @@ mod tests {
         assert!(!st.apply_remote_cursor(echo, t0 + 30_000));
         let predicted = st.cursor_offset.get();
 
-        // The deadline comes due for the current viewer: the overlay moves, the view stays.
+        // The deadline comes due for the current viewer: the remote cursor at (0.25, 0.75) is
+        // far from the local pointer at (0.80, 0.20), so the overlay snaps and host takeover
+        // engages (rebuilding once to mount the remote overlay).
         let due = idle_cursor_update(scope.clone());
-        assert!(!due(&mut st, t0 + LOCAL_CURSOR_AUTHORITY_US));
+        assert!(due(&mut st, t0 + LOCAL_CURSOR_AUTHORITY_US));
+        assert!(st.host_takeover.is_takeover());
         assert_ne!(st.cursor_offset.get(), predicted);
         assert!((st.cursor.norm_x - 0.25).abs() < 1e-6);
         assert_eq!(st.cursor.local_override_until_us, 0);

@@ -16,11 +16,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arc_swap::{ArcSwapOption, Guard};
 use plugged_in_desktop_surface::RuneVideoBridge;
+use plugged_in_desktop_surface::cursor::{
+    HostTakeoverDetector, ViewerCursorDecision, ViewerCursorInputs, resolve_viewer_cursor,
+};
 use plugged_in_protocol::{
     ActiveSeatSession, CursorOwner, CursorShape, DisplayRect, DisplayTopology, Edge, FormFactor,
-    InputEvent, InputKind, PermissionEntry, PermissionKind, PermissionReport, PermissionStatus,
-    SEAT_PROTOCOL_VERSION, ScreenDialDirection, ScreenPermission, ScreenShareAnswer,
-    SeatDescriptor, SeatReadiness, SeatRole, ViewerSessionGrant, cursor_overlay_top_left_px, hid,
+    InputEvent, InputKind, KeyTranslator, KeyboardProfile, PermissionEntry, PermissionKind,
+    PermissionReport, PermissionStatus, SEAT_PROTOCOL_VERSION, ScreenDialDirection,
+    ScreenPermission, ScreenShareAnswer, SeatDescriptor, SeatReadiness, SeatRole,
+    ViewerSessionGrant, cursor_overlay_top_left_px, hid,
 };
 use plugged_in_protocol::{CarrierTier, NetworkPath, StressDirective, StressPreset};
 use plugged_in_seat_client::{SeatClient, UnixSeatClient, default_seat_socket_path};
@@ -640,6 +644,28 @@ pub(crate) fn fixture_seat_descriptor(
     }
 }
 
+/// Default client-side keyboard translation profile for this viewer platform:
+/// macOS viewers default to `MacToLinux`; Linux/other viewers default to 1:1 `Physical`.
+#[must_use]
+pub(crate) const fn default_keyboard_profile() -> KeyboardProfile {
+    if cfg!(target_os = "macos") {
+        KeyboardProfile::MacToLinux
+    } else {
+        KeyboardProfile::Physical
+    }
+}
+
+/// Wire discriminant for [`CursorShape`] clamped into `u8` for `plugged-in-desktop-surface`.
+#[inline]
+const fn cursor_shape_code(shape: CursorShape) -> u8 {
+    let raw = shape.as_u16();
+    if raw <= u8::MAX as u16 {
+        raw as u8
+    } else {
+        u8::MAX
+    }
+}
+
 /// `true` for the eight USB HID modifier usages (left/right Ctrl, Shift, Alt, GUI).
 const fn is_modifier_hid(code: u16) -> bool {
     code >= hid::KEY_LEFT_CTRL as u16 && code <= hid::KEY_RIGHT_GUI as u16
@@ -711,12 +737,6 @@ impl RemoteHeld {
         self.button
     }
 
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn parked(&self, code: u16) -> bool {
-        self.parked.contains(&code)
-    }
-
     /// Nothing is held any more and nothing is known about this keyboard (focus loss, tab
     /// switch, disconnect).
     fn clear(&mut self) {
@@ -762,6 +782,7 @@ pub(crate) enum WireInput {
         kind: InputKind,
         code: u16,
         val_a: i32,
+        val_b: i32,
     },
     ReleaseAll,
 }
@@ -773,6 +794,7 @@ impl WireInput {
             kind: InputKind::KeyDown,
             code,
             val_a: 1,
+            val_b: 0,
         }
     }
 
@@ -781,6 +803,7 @@ impl WireInput {
             kind: InputKind::KeyUp,
             code,
             val_a: 0,
+            val_b: 0,
         }
     }
 
@@ -789,6 +812,7 @@ impl WireInput {
             kind: InputKind::MouseButton,
             code: 0,
             val_a: pressed as i32,
+            val_b: 0,
         }
     }
 
@@ -2811,6 +2835,15 @@ pub(crate) struct ViewerState {
     pub(crate) viewer_drops: Option<Arc<AtomicU64>>,
     pub(crate) viewer_telemetry: Option<Arc<TelemetryHub>>,
     pub(crate) cursor: CursorOverlayState,
+    /// `true` while the local viewer pointer is inside the fitted video rectangle (`fit_rect`).
+    pub(crate) pointer_in_video_rect: bool,
+    /// Tracks whether a physical host mouse moved while the local viewer pointer was idle.
+    pub(crate) host_takeover: HostTakeoverDetector,
+    /// Last absolute pointer coordinates (`0..=65535`) forwarded to the host (used for pre-scroll
+    /// `MouseAbs` sync in `plugged_in_desktop_surface::wheel::encode_wheel_event`).
+    pub(crate) last_synced_abs: Option<(u16, u16)>,
+    /// Client-side stateful keyboard shortcut translator running before `forward_key`.
+    pub(crate) key_translator: KeyTranslator,
     /// Top-left of the hardware cursor glyph inside `viewer-capture`, in points. Bound with
     /// `El::live_offset`, so a 120 Hz `PICR` move redraws the overlay without re-running the view.
     /// Every write to `cursor`, `viewport_size` or the stream size calls
@@ -2885,6 +2918,10 @@ impl Default for ViewerState {
             viewer_drops: None,
             viewer_telemetry: None,
             cursor: CursorOverlayState::default(),
+            pointer_in_video_rect: false,
+            host_takeover: HostTakeoverDetector::new(),
+            last_synced_abs: None,
+            key_translator: KeyTranslator::new(default_keyboard_profile()),
             cursor_offset: Live::new([0.0, 0.0]),
             viewport_size: [1280.0, 720.0],
             show_hud: true,
@@ -2935,6 +2972,10 @@ impl ViewerState {
         // The session these keys were held in is gone. A retired viewer released them on the
         // host when it shut down. A disconnect goes through `release_all_for_scope` first.
         self.remote_held.clear();
+        self.key_translator.reset();
+        self.last_synced_abs = None;
+        self.pointer_in_video_rect = false;
+        self.host_takeover.reset();
         self.cursor.clear_on_disconnect();
         self.seat_viewer = None;
         self.viewer_drops = None;
@@ -2998,22 +3039,69 @@ impl ViewerState {
         self.cursor_offset.set(self.cursor_overlay_origin())
     }
 
+    /// Resolve the single-cursor rendering decision (native OS cursor + whether the remote `PICR`
+    /// overlay should be mounted) for the viewer canvas.
+    #[must_use]
+    pub(crate) fn viewer_cursor_decision(&self) -> ViewerCursorDecision {
+        let stream_active =
+            self.status != ConnectionStatus::Waiting && !self.status.blocks_input();
+        let can_send_input = stream_active && self.input_forwarding;
+        let effective_visible = if self.cursor.local_override_until_us != 0 && self.cursor.seq != 0
+        {
+            self.cursor.remote_visible
+        } else {
+            self.cursor.visible
+        };
+        resolve_viewer_cursor(ViewerCursorInputs {
+            can_send_input,
+            pointer_locked: false,
+            pointer_in_video_rect: self.pointer_in_video_rect,
+            picr_renders_overlay: self.cursor.owner.picr_renders_overlay(),
+            host_visible: stream_active && effective_visible,
+            host_shape_code: cursor_shape_code(self.cursor.shape),
+            host_cursor_takeover: self.host_takeover.is_takeover(),
+        })
+    }
+
+    /// Coarse view-rebuild key for cursor rendering: changes only when the native canvas cursor,
+    /// overlay mount state, or mounted overlay shape actually changes.
+    #[must_use]
+    pub(crate) fn viewer_cursor_render_key(&self) -> (ViewerCursorDecision, Option<CursorShape>) {
+        let decision = self.viewer_cursor_decision();
+        let overlay_shape = decision.mount_remote_overlay.then_some(self.cursor.shape);
+        (decision, overlay_shape)
+    }
+
     /// Apply a remote `PICR` cursor update and move the overlay through its `Live` binding.
-    /// Returns `true` only when the view must re-run: the effective mounted glyph appeared,
-    /// disappeared, or changed visible shape. Sub-pixel jitter within the same quantised cell is
-    /// suppressed so it never wakes the renderer.
+    /// Returns `true` only when the view must re-run: the effective native cursor, overlay mount
+    /// state, host takeover state, or mounted glyph shape changed. Sub-pixel jitter within the
+    /// same quantised cell is suppressed so it never wakes the renderer.
     pub(crate) fn apply_remote_cursor(&mut self, cursor: CursorUpdate, now_us: u64) -> bool {
-        let before = self.cursor.glyph();
+        let in_order = cursor.seq == 0
+            || self.cursor.seq == 0
+            || cursor.seq.wrapping_sub(self.cursor.seq) <= (u32::MAX / 2);
+        let before_glyph = self.cursor.glyph();
+        let before_render = self.viewer_cursor_render_key();
         if self.cursor.apply_remote(cursor, now_us) {
             self.sync_cursor_offset();
         }
-        self.cursor.glyph() != before
+        if in_order && cursor.owner.picr_renders_overlay() {
+            self.host_takeover.on_host_sample(
+                cursor.norm_x,
+                cursor.norm_y,
+                self.cursor.remote_visible,
+                now_us,
+            );
+        }
+        self.cursor.glyph() != before_glyph || self.viewer_cursor_render_key() != before_render
     }
 
     /// The local pointer moved over the stream: show the cursor there at once, hold position
-    /// authority for [`LOCAL_CURSOR_AUTHORITY_US`], and schedule the reconciliation that hands
-    /// the cursor back to the remote position when the pointer rests.
+    /// authority for [`LOCAL_CURSOR_AUTHORITY_US`], reclaim control from any host takeover, and
+    /// schedule the reconciliation that hands the cursor back to the remote position when the
+    /// pointer rests.
     pub(crate) fn apply_local_pointer(&mut self, norm_x: f32, norm_y: f32, now_us: u64) {
+        self.host_takeover.on_local_move(norm_x, norm_y, now_us);
         if self.cursor.apply_local_pointer(norm_x, norm_y, now_us) {
             self.sync_cursor_offset();
         }
@@ -3026,15 +3114,25 @@ impl ViewerState {
     }
 
     /// The local pointer has rested for [`LOCAL_CURSOR_AUTHORITY_US`]: move the overlay to the
-    /// last remote `PICR` position through its `Live` binding. Returns `true` only when the
-    /// view must re-run because the mounted glyph appeared or disappeared. A move alone
-    /// redraws the overlay and rebuilds nothing.
+    /// last remote `PICR` position through its `Live` binding and check whether a distant host
+    /// cursor triggers takeover. Returns `true` only when the view must re-run because the native
+    /// cursor or mounted overlay state changed. A move alone redraws the overlay and rebuilds
+    /// nothing.
     pub(crate) fn reconcile_idle_cursor(&mut self, now_us: u64) -> bool {
-        let before = self.cursor.glyph();
+        let before_glyph = self.cursor.glyph();
+        let before_render = self.viewer_cursor_render_key();
         if self.cursor.reconcile_local_override(now_us) {
             self.sync_cursor_offset();
         }
-        self.cursor.glyph() != before
+        if self.cursor.owner.picr_renders_overlay() {
+            self.host_takeover.on_host_sample(
+                self.cursor.remote_norm_x,
+                self.cursor.remote_norm_y,
+                self.cursor.remote_visible,
+                now_us,
+            );
+        }
+        self.cursor.glyph() != before_glyph || self.viewer_cursor_render_key() != before_render
     }
 
     /// Record the viewer canvas size from layout and keep the cursor glyph on its stream point.
@@ -3225,6 +3323,9 @@ impl ViewerState {
     ) {
         self.status = ConnectionStatus::Disconnected;
         self.video_peer_connected = false;
+        self.last_synced_abs = None;
+        self.pointer_in_video_rect = false;
+        self.host_takeover.reset();
         let reconnect = &mut self.reconnect;
         reconnect.attempt = 0;
         reconnect.max_attempts = 0;
@@ -3502,24 +3603,98 @@ impl ViewerState {
         if !self.input_gate_open() {
             return;
         }
+        if kind == InputKind::MouseAbs
+            && let (Ok(ax), Ok(ay)) = (u16::try_from(val_a), u16::try_from(val_b))
+        {
+            self.last_synced_abs = Some((ax, ay));
+        }
         let seq = self.next_input_seq();
         let ts = plugged_in_media::now_monotonic_us();
         let ev = InputEvent::new(seq, ts, kind, code, val_a, val_b);
         self.input_events_sent_live.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
-        self.wire_log.push(WireInput::Event { kind, code, val_a });
+        self.wire_log.push(WireInput::Event {
+            kind,
+            code,
+            val_a,
+            val_b,
+        });
         if let Some(sess) = &self.session {
             sess.send(SessionCommand::ForwardInput(ev));
         }
     }
 
-    /// Forward one physical key edge and keep the host's key state symmetric. Returns whether
+    /// Return the currently active client-side [`KeyboardProfile`].
+    #[must_use]
+    pub(crate) const fn keyboard_profile(&self) -> KeyboardProfile {
+        self.key_translator.profile()
+    }
+
+    /// Switch the active [`KeyboardProfile`] live, flushing any currently held translated keys via
+    /// [`Self::forward_key`] so switching mid-session never sticks a key on the host.
+    pub(crate) fn set_keyboard_profile(&mut self, next: KeyboardProfile) {
+        let releases = self.key_translator.set_profile(next);
+        for action in releases {
+            self.forward_key_inner(u16::from(action.hid), action.pressed, false);
+        }
+    }
+
+    /// Cycle through `MacToLinux` -> `MacToLinuxTerminalCopy` -> `Physical` -> `MacToLinux`.
+    pub(crate) fn cycle_keyboard_profile(&mut self) {
+        let next = match self.keyboard_profile() {
+            KeyboardProfile::MacToLinux => KeyboardProfile::MacToLinuxTerminalCopy,
+            KeyboardProfile::MacToLinuxTerminalCopy => KeyboardProfile::Physical,
+            KeyboardProfile::Physical => KeyboardProfile::MacToLinux,
+        };
+        self.set_keyboard_profile(next);
+    }
+
+    /// Send a single `LeftGui` (`Super`) tap via `KeyTranslator` for the toolbar "Activities
+    /// (Super)" button when the viewer is interactive.
+    pub(crate) fn send_super_tap(&mut self) {
+        if !self.input_gate_open() || self.status == ConnectionStatus::Waiting {
+            return;
+        }
+        let actions = self.key_translator.send_super_tap();
+        for action in actions {
+            self.forward_key_inner(u16::from(action.hid), action.pressed, false);
+        }
+    }
+
+    /// Translate one physical HID key edge through [`Self::key_translator`] and forward every
+    /// resulting wire transition through [`Self::forward_key`].
+    pub(crate) fn forward_physical_key(&mut self, hid_code: u8, pressed: bool) -> bool {
+        if pressed && !self.input_gate_open() {
+            return false;
+        }
+        if pressed
+            && is_modifier_hid(u16::from(hid_code))
+            && !self.key_translator.physical_held().contains(hid_code)
+        {
+            self.remote_held.note_key_down(u16::from(hid_code));
+        }
+        let actions = self.key_translator.on_key(hid_code, pressed);
+        let mut sent = false;
+        for action in actions {
+            if self.forward_key_inner(u16::from(action.hid), action.pressed, false) {
+                sent = true;
+            }
+        }
+        sent
+    }
+
+    /// Forward one translated key edge and keep the host's key state symmetric. Returns whether
     /// an event went out.
     ///
     /// A release is sent only for a key the host holds. The release of a key that a local
     /// shortcut took, that went down before the canvas had focus, or that a `ReleaseAll`
     /// already released, is dropped.
+    #[cfg(test)]
     pub(crate) fn forward_key(&mut self, code: u16, pressed: bool) -> bool {
+        self.forward_key_inner(code, pressed, true)
+    }
+
+    fn forward_key_inner(&mut self, code: u16, pressed: bool, track_direct_modifier: bool) -> bool {
         if pressed {
             if !self.input_gate_open() {
                 return false;
@@ -3531,7 +3706,9 @@ impl ViewerState {
             self.press_parked_modifiers();
             if !self.remote_held.keys.contains(&code) {
                 self.remote_held.keys.push(code);
-                self.remote_held.note_key_down(code);
+                if track_direct_modifier {
+                    self.remote_held.note_key_down(code);
+                }
             }
             self.send_input_kind(InputKind::KeyDown, code, 1, 0);
             return true;
@@ -3560,19 +3737,16 @@ impl ViewerState {
         self.remote_held.parked = parked;
     }
 
-    /// Bring held and parked modifiers back in line with a `Modifiers` snapshot. Returns
-    /// whether a release went out.
+    /// Bring held and parked modifiers back in line with a `Modifiers` snapshot without fighting
+    /// `KeyTranslator`'s virtual modifiers. Returns whether a release went out.
     ///
-    /// The `KeyUp` of a modifier can be lost. A held modifier then stays down on the host,
-    /// and a parked one goes down again in front of the next key. When a snapshot shows a
-    /// family going up, every key of that family is up: a held one is released on the host
-    /// and a parked one is forgotten. While the family stays down nothing changes, because
-    /// the snapshot does not say which side is still held.
+    /// Physical modifiers tracked by `key_translator.physical_held()` are reconciled by feeding
+    /// synthetic physical releases through `key_translator.on_key(phys_mod, false)`, so virtual
+    /// modifiers (such as virtual `LeftCtrl` produced from physical `Cmd` in `MacToLinux`) stay
+    /// 100% consistent and never drop mid-chord while `mods.ctrl == false` and `mods.logo == true`.
     ///
-    /// Keys are forwarded by position, and a local layout can give a modifier key another
-    /// family (`altwin:swap_alt_win`). So only a modifier whose own press raised its HID
-    /// family in a snapshot is reconciled. A key the layout maps elsewhere keeps waiting for
-    /// its own `KeyUp`.
+    /// Only a physical modifier whose own press raised its HID family in a snapshot is reconciled,
+    /// preserving swapped layouts such as `altwin:swap_alt_win`.
     pub(crate) fn reconcile_modifiers(&mut self, mods: Mods) -> bool {
         let now = modifier_families(mods);
         let held = &mut self.remote_held;
@@ -3597,11 +3771,43 @@ impl ViewerState {
                 && went_up & modifier_family(code) != 0
         };
         held.parked.retain(|code| !is_up(*code));
-        let released: Vec<u16> = held.keys.iter().copied().filter(|c| is_up(*c)).collect();
-        for code in &released {
-            self.forward_key(*code, false);
+
+        // 1. Reconcile physical modifiers owned by `KeyTranslator` via synthetic physical ups.
+        let mut phys_released = Vec::new();
+        for code in hid::KEY_LEFT_CTRL..=hid::KEY_RIGHT_GUI {
+            if self.key_translator.physical_held().contains(code) && is_up(u16::from(code)) {
+                phys_released.push(code);
+            }
         }
-        !released.is_empty()
+        let mut emitted = false;
+        for phys_mod in phys_released {
+            let actions = self.key_translator.on_key(phys_mod, false);
+            for action in actions {
+                if self.forward_key_inner(u16::from(action.hid), action.pressed, false) {
+                    emitted = true;
+                }
+            }
+        }
+
+        // 2. Reconcile any direct (untranslated) modifiers in `remote_held.keys` that are NOT
+        //    owned by `key_translator.virtual_held()`.
+        let direct_released: Vec<u16> = self
+            .remote_held
+            .keys
+            .iter()
+            .copied()
+            .filter(|&c| {
+                is_up(c)
+                    && u8::try_from(c)
+                        .map_or(true, |b| !self.key_translator.virtual_held().contains(b))
+            })
+            .collect();
+        for code in direct_released {
+            if self.forward_key_inner(code, false, false) {
+                emitted = true;
+            }
+        }
+        emitted
     }
 
     /// Whether a local shortcut took `key` on its first press and the key is still down.
@@ -3664,6 +3870,8 @@ impl ViewerState {
     /// other: a replacement never gets a `ReleaseAll` that was meant for its predecessor.
     pub(crate) fn release_all_for_scope(&mut self, scope: &ViewerScope) {
         self.remote_held.clear();
+        self.key_translator.reset();
+        self.last_synced_abs = None;
         #[cfg(test)]
         self.wire_log.push(WireInput::ReleaseAll);
         if let Some(sess) = &self.session {
@@ -3676,20 +3884,28 @@ impl ViewerState {
     /// sends, whatever [`RemoteHeld`] believes.
     pub(crate) fn release_all_remote(&mut self) {
         self.remote_held.clear();
+        self.key_translator.reset();
+        self.last_synced_abs = None;
         self.send_release_all_ungated();
     }
 
     /// A local shortcut is about to act and its key never reaches the host. When the host
-    /// already holds something (the shortcut's own modifiers), release it first. Returns
+    /// already holds something (the shortcut's own modifiers), release it first. Always resets
+    /// `key_translator` alongside `ReleaseAll` so translator state can never desync. Returns
     /// whether a `ReleaseAll` went out.
-    ///
-    /// The canvas keeps the keyboard, so modifiers that are still down are parked: their
-    /// release here is dropped, and they go down again in front of the next forwarded key.
     pub(crate) fn release_for_local_shortcut(&mut self) -> bool {
+        let had_translator_held = !self.key_translator.physical_held().is_empty()
+            || !self.key_translator.virtual_held().is_empty();
+        self.key_translator.reset();
         if !self.remote_held.any() {
             return false;
         }
-        self.remote_held.park_modifiers();
+        if had_translator_held {
+            // `key_translator` was reset, so do not park modifiers it no longer tracks.
+            self.remote_held.clear();
+        } else {
+            self.remote_held.park_modifiers();
+        }
         self.send_release_all_ungated();
         true
     }
@@ -3698,6 +3914,8 @@ impl ViewerState {
     /// hear a release, so everything held on the host is released first.
     pub(crate) fn set_tab(&mut self, tab: ShellTab) {
         if self.tab == ShellTab::Viewer && tab != ShellTab::Viewer {
+            self.pointer_in_video_rect = false;
+            self.host_takeover.reset();
             self.release_all_remote();
         }
         self.tab = tab;
@@ -3708,6 +3926,7 @@ impl ViewerState {
     /// whichever element had the keyboard.
     pub(crate) fn on_window_focus(&mut self, focused: bool) {
         if !focused {
+            self.pointer_in_video_rect = false;
             self.on_keyboard_lost();
         }
     }
@@ -3725,6 +3944,8 @@ impl ViewerState {
     pub(crate) fn teardown_for_exit(&mut self) -> Option<ExitTeardown> {
         self.consumed_keys.clear();
         self.remote_held.clear();
+        self.key_translator.reset();
+        self.last_synced_abs = None;
         self.session.as_ref().and_then(SessionHandle::teardown)
     }
 
@@ -3826,8 +4047,11 @@ impl ViewerState {
             },
             cursor: CursorOverlayState {
                 visible: true,
+                remote_visible: true,
                 norm_x: 0.62,
                 norm_y: 0.44,
+                remote_norm_x: 0.62,
+                remote_norm_y: 0.44,
                 shape_id: 1,
                 seq: 912,
                 ..CursorOverlayState::default()
@@ -5085,7 +5309,9 @@ mod tests {
         );
 
         // `PICR` echoes arrive inside the 150 ms window. They are kept, not applied.
-        for (seq, x, y) in [(913, 0.70, 0.26), (914, 0.78, 0.22)] {
+        // The final echo `(0.79, 0.21)` is within the 0.02 takeover threshold (minor rounding
+        // drift, not a physical host mouse takeover).
+        for (seq, x, y) in [(913, 0.70, 0.26), (914, 0.79, 0.21)] {
             let echo = CursorUpdate {
                 visible: true,
                 norm_x: x,
@@ -5097,21 +5323,23 @@ mod tests {
             assert!(!s.apply_remote_cursor(echo, t0 + 40_000));
         }
         assert_eq!(s.cursor_offset.get(), predicted);
-        assert!((s.cursor.remote_norm_x - 0.78).abs() < 1e-6);
-        assert!((s.cursor.remote_norm_y - 0.22).abs() < 1e-6);
+        assert!((s.cursor.remote_norm_x - 0.79).abs() < 1e-6);
+        assert!((s.cursor.remote_norm_y - 0.21).abs() < 1e-6);
 
         // The pointer stops and no further `PICR` arrives. Inside the window nothing moves.
         assert!(!s.reconcile_idle_cursor(t0 + LOCAL_CURSOR_AUTHORITY_US - 1));
         assert_eq!(s.cursor_offset.get(), predicted);
 
         // The window ends: the overlay snaps to the last remote position through `Live`.
-        // The glyph is the same, so the view is not rebuilt.
+        // Because the drift is below the takeover threshold and the glyph is unchanged, the view
+        // is not rebuilt.
         assert!(
             !s.reconcile_idle_cursor(t0 + LOCAL_CURSOR_AUTHORITY_US),
-            "a position-only snap must not rebuild the view"
+            "a sub-takeover position-only snap must not rebuild the view"
         );
-        assert!((s.cursor.norm_x - 0.78).abs() < 1e-6);
-        assert!((s.cursor.norm_y - 0.22).abs() < 1e-6);
+        assert!(!s.host_takeover.is_takeover());
+        assert!((s.cursor.norm_x - 0.79).abs() < 1e-6);
+        assert!((s.cursor.norm_y - 0.21).abs() < 1e-6);
         assert!(s.cursor.visible);
         assert_eq!(s.cursor.local_override_until_us, 0);
         assert_ne!(s.cursor_offset.get(), predicted);
@@ -5121,6 +5349,18 @@ mod tests {
         let snapped = s.cursor_offset.get();
         assert!(!s.reconcile_idle_cursor(t0 + 3 * LOCAL_CURSOR_AUTHORITY_US));
         assert_eq!(s.cursor_offset.get(), snapped);
+
+        // A distant physical host mouse move after the idle window triggers takeover and rebuilds.
+        let takeover_move = CursorUpdate {
+            visible: true,
+            norm_x: 0.20,
+            norm_y: 0.75,
+            shape_id: 1,
+            seq: 915,
+            ..CursorUpdate::default()
+        };
+        assert!(s.apply_remote_cursor(takeover_move, t0 + 4 * LOCAL_CURSOR_AUTHORITY_US));
+        assert!(s.host_takeover.is_takeover());
     }
 
     #[test]

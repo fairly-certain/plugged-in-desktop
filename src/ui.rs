@@ -9,19 +9,23 @@
 //! - Progressive macOS TCC (`Plugged-In Agent.app` + macOS 27 `Device Control and Data Access`)
 //!   & Linux Wayland Portal Permissions Onboarding.
 
+use plugged_in_desktop_surface::cursor::CanvasCursorKind;
+use plugged_in_desktop_surface::geometry::local_to_stream_norm;
+use plugged_in_desktop_surface::wheel::{
+    WheelEncodeOutcome, WheelGesturePhase, WheelInput, WheelRouting, WheelWireAction,
+    encode_wheel_event,
+};
 use plugged_in_protocol::{
-    CursorShape, Edge, InputKind, PermissionEntry, PermissionKind, PermissionStatus, ScrollPhase,
-    SeatReadiness,
+    CarrierTier, CursorShape, Edge, InputKind, KeyboardProfile, PermissionEntry, PermissionKind,
+    PermissionStatus, SeatReadiness, StressPreset,
 };
 use rune::{
-    ColorScheme, Cx, Drag, El, GesturePhase, KeyEvent, Mods, Phase, PhysicalInput, PhysicalKeyCode,
-    PointerEvent, SurfaceFit, Tx, WheelEvent, col, el, row, text,
+    ColorScheme, Cursor, Cx, Drag, El, GesturePhase, KeyEvent, Mods, Phase, PhysicalInput,
+    PhysicalKeyCode, PointerEvent, SurfaceFit, Tx, WheelEvent, col, el, row, text,
 };
 use rune_kit::{Button, ButtonVariant, TextInput};
 
 use crate::keymap::keycode_to_hid;
-use plugged_in_desktop_surface::geometry::local_to_stream_norm;
-use plugged_in_protocol::{CarrierTier, StressPreset};
 use plugged_in_session::{StressStage, WaterfallSnapshot};
 
 use crate::link_hud::{CAPPED_RECOVERY_MAX_FPS, CAPPED_RECOVERY_MAX_MBPS, LinkRoute, breaches_cap};
@@ -211,6 +215,77 @@ fn sound_controls(state: &ViewerState, p: Paint) -> Option<(Option<El>, Option<E
     Some((button, hint))
 }
 
+/// Maps the shared [`CanvasCursorKind`] vocabulary to native [`rune::Cursor`] shapes.
+#[must_use]
+const fn canvas_cursor_to_rune(kind: CanvasCursorKind) -> Cursor {
+    match kind {
+        CanvasCursorKind::Default | CanvasCursorKind::ContextMenu => Cursor::Default,
+        CanvasCursorKind::Text => Cursor::Text,
+        CanvasCursorKind::Pointer => Cursor::Pointer,
+        CanvasCursorKind::Grab => Cursor::Grab,
+        CanvasCursorKind::Grabbing => Cursor::Grabbing,
+        CanvasCursorKind::Crosshair => Cursor::Crosshair,
+        CanvasCursorKind::ResizeEw => Cursor::ResizeEw,
+        CanvasCursorKind::ResizeNs => Cursor::ResizeNs,
+        CanvasCursorKind::ResizeNwse => Cursor::ResizeNwse,
+        CanvasCursorKind::ResizeNesw => Cursor::ResizeNesw,
+        CanvasCursorKind::NotAllowed => Cursor::NotAllowed,
+        CanvasCursorKind::Wait => Cursor::Wait,
+        CanvasCursorKind::Copy => Cursor::Copy,
+        CanvasCursorKind::Alias => Cursor::Alias,
+        CanvasCursorKind::Hidden => Cursor::Hidden,
+    }
+}
+
+/// Compact button label for the active client-side [`KeyboardProfile`].
+#[must_use]
+const fn keyboard_profile_label(profile: KeyboardProfile) -> &'static str {
+    match profile {
+        KeyboardProfile::MacToLinux => "Keys: Mac → Linux",
+        KeyboardProfile::MacToLinuxTerminalCopy => "Keys: Terminal ⌘C",
+        KeyboardProfile::Physical => "Keys: 1:1 Gaming",
+    }
+}
+
+fn viewer_input_toolbar_controls(state: &ViewerState, p: Paint) -> Option<El> {
+    if state.tab != ShellTab::Viewer
+        || state.status == ConnectionStatus::Waiting
+        || state.shows_disconnect_card()
+    {
+        return None;
+    }
+    let profile_label = keyboard_profile_label(state.keyboard_profile());
+    let interactive = state.input_gate_open();
+    Some(
+        row()
+            .key("viewer-input-controls")
+            .items_center()
+            .gap(METRICS.gap_xs)
+            .flex_wrap()
+            .child(
+                Button::new(profile_label)
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(|s: &mut ViewerState| {
+                        s.cycle_keyboard_profile();
+                    })
+                    .build(p.k)
+                    .key("viewer-keyboard-profile")
+                    .help("Cycle keyboard shortcut translation profile (Mac → Linux, Terminal ⌘C, 1:1 Gaming)"),
+            )
+            .child(
+                Button::new("Activities (Super)")
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(!interactive)
+                    .on_press(|s: &mut ViewerState| {
+                        s.send_super_tap();
+                    })
+                    .build(p.k)
+                    .key("viewer-send-super")
+                    .help("Send a Super (Activities) key tap to the remote desktop"),
+            ),
+    )
+}
+
 fn top_bar(state: &ViewerState, p: Paint) -> El {
     let t = &state.telemetry;
     let focus_remote = state.focus_is_remote();
@@ -259,6 +334,7 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
         .items_center()
         .gap(METRICS.gap_sm)
         .flex_wrap()
+        .children(viewer_input_toolbar_controls(state, p))
         .children({
             #[cfg(target_os = "macos")]
             {
@@ -720,39 +796,136 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
         )
 }
 
-/// Hardware cursor glyph over the video. The view draws only its shape; its position is
-/// `ViewerState::cursor_offset`, a `Live` value bound with `El::live_offset`, so `PICR` moves
-/// redraw it without re-running the view.
+/// Hardware cursor glyph over the video (mounted only in `ViewOnly`, paused, or physical host
+/// mouse takeover — never alongside a visible local OS cursor inside `fit_rect`).
+///
+/// The view draws only its shape; its position is `ViewerState::cursor_offset`, a `Live` value
+/// bound with `El::live_offset`, so `PICR` moves redraw it without re-running the view.
 fn hardware_cursor_overlay(state: &ViewerState, p: Paint) -> Option<El> {
-    if !state.cursor.visible
-        || !state.cursor.owner.picr_renders_overlay()
-        || state.cursor.shape == CursorShape::Hidden
-        || state.status == ConnectionStatus::Waiting
-        || state.status.blocks_input()
-    {
+    if !state.viewer_cursor_decision().mount_remote_overlay {
         return None;
     }
-    let (w, h, radius, accent) = match state.cursor.shape {
-        CursorShape::IBeam => (4.0, 18.0, 2.0, p.info().fg),
-        CursorShape::ResizeLeftRight => (18.0, 6.0, 3.0, p.info().fg),
-        CursorShape::ResizeUpDown => (6.0, 18.0, 3.0, p.info().fg),
-        CursorShape::Crosshair => (16.0, 16.0, 3.0, p.success().fg),
-        CursorShape::NotAllowed => (14.0, 14.0, 7.0, p.danger().fg),
-        CursorShape::Wait => (14.0, 14.0, 7.0, p.warning().fg),
-        CursorShape::PointingHand | CursorShape::OpenHand | CursorShape::ClosedHand => {
-            (14.0, 14.0, 5.0, p.info().fg)
-        }
-        _ => (14.0, 14.0, 7.0, p.success().fg),
+    let halo = rune::Color::BLACK;
+    let crisp_fg = rune::Color::WHITE;
+    let inner = match state.cursor.shape {
+        CursorShape::IBeam => col()
+            .size(10.0, 20.0)
+            .items_center()
+            .justify_between()
+            .child(
+                el().size(10.0, 3.0)
+                    .radius(1.0)
+                    .fill(crisp_fg)
+                    .border(1.0, halo),
+            )
+            .child(
+                el().size(3.0, 14.0)
+                    .radius(1.0)
+                    .fill(p.info().fg)
+                    .border(1.0, halo),
+            )
+            .child(
+                el().size(10.0, 3.0)
+                    .radius(1.0)
+                    .fill(crisp_fg)
+                    .border(1.0, halo),
+            ),
+        CursorShape::Crosshair => el()
+            .size(18.0, 18.0)
+            .child(
+                el().absolute(0.0, 7.5)
+                    .size(18.0, 3.0)
+                    .radius(1.0)
+                    .fill(crisp_fg)
+                    .border(1.0, halo),
+            )
+            .child(
+                el().absolute(7.5, 0.0)
+                    .size(3.0, 18.0)
+                    .radius(1.0)
+                    .fill(crisp_fg)
+                    .border(1.0, halo),
+            )
+            .child(
+                el().absolute(6.0, 6.0)
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(p.success().fg)
+                    .border(1.0, halo),
+            ),
+        CursorShape::ResizeLeftRight => el()
+            .size(20.0, 8.0)
+            .radius(4.0)
+            .fill(p.info().fg)
+            .border(1.5, halo)
+            .child(
+                el().absolute(3.0, 2.0)
+                    .size(14.0, 2.0)
+                    .radius(1.0)
+                    .fill(crisp_fg),
+            ),
+        CursorShape::ResizeUpDown => el()
+            .size(8.0, 20.0)
+            .radius(4.0)
+            .fill(p.info().fg)
+            .border(1.5, halo)
+            .child(
+                el().absolute(2.0, 3.0)
+                    .size(2.0, 14.0)
+                    .radius(1.0)
+                    .fill(crisp_fg),
+            ),
+        CursorShape::PointingHand | CursorShape::OpenHand | CursorShape::ClosedHand => el()
+            .size(16.0, 16.0)
+            .radius(5.0)
+            .fill(crisp_fg)
+            .border(2.0, halo)
+            .child(
+                el().absolute(3.0, 3.0)
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(p.info().fg),
+            ),
+        CursorShape::NotAllowed => el()
+            .size(16.0, 16.0)
+            .radius(8.0)
+            .fill(p.danger().fg)
+            .border(2.0, halo)
+            .child(
+                el().absolute(3.0, 5.0)
+                    .size(6.0, 2.0)
+                    .radius(1.0)
+                    .fill(crisp_fg),
+            ),
+        CursorShape::Wait => el()
+            .size(16.0, 16.0)
+            .radius(8.0)
+            .fill(p.warning().fg)
+            .border(2.0, halo)
+            .child(
+                el().absolute(4.0, 4.0)
+                    .size(4.0, 4.0)
+                    .radius(2.0)
+                    .fill(crisp_fg),
+            ),
+        _ => el()
+            .size(15.0, 15.0)
+            .radius(4.0)
+            .fill(crisp_fg)
+            .border(2.0, halo)
+            .child(
+                el().absolute(2.0, 2.0)
+                    .size(7.0, 7.0)
+                    .radius(2.0)
+                    .fill(p.success().fg),
+            ),
     };
     Some(
-        el().key("hardware-cursor-overlay")
+        inner
+            .key("hardware-cursor-overlay")
             .inert()
             .absolute(0.0, 0.0)
-            .live_offset(&state.cursor_offset)
-            .size(w, h)
-            .radius(radius)
-            .fill(accent)
-            .border(2.0, p.bg_panel()),
+            .live_offset(&state.cursor_offset),
     )
 }
 
@@ -853,9 +1026,9 @@ fn handle_viewer_physical_input(state: &mut ViewerState, ev: &PhysicalInput, tx:
                 return true;
             }
             if let Some(hid_code) = keycode_to_hid(*key) {
-                // `forward_key` drops a release the host has no press for, such as one a
-                // `ReleaseAll` already released.
-                state.forward_key(u16::from(hid_code), *pressed);
+                // Route every physical HID edge through `KeyTranslator` before `forward_key` so
+                // `ViewerKeyTracker` and `PIKS` remain authoritative in translated HID space.
+                state.forward_physical_key(hid_code, *pressed);
                 tx.live_only();
                 return true;
             }
@@ -1181,14 +1354,20 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
             );
     }
 
-    let mut surface_box = el().key("viewer-capture").w_full().grow(1.0);
+    let cursor_decision = state.viewer_cursor_decision();
+    let mut surface_box = el()
+        .key("viewer-capture")
+        .w_full()
+        .grow(1.0)
+        .cursor(canvas_cursor_to_rune(cursor_decision.canvas_cursor));
     surface_box = if immersive {
-        surface_box.fill(rune::Color::BLACK)
+        surface_box.fill(rune::Color::BLACK).clip_rounded(0.0)
     } else {
         surface_box
             .fill(p.bg_subtle())
             .border(1.0, p.border())
             .radius(METRICS.radius)
+            .clip_rounded(METRICS.radius)
     };
     surface_box = surface_box
         .focusable(true)
@@ -1204,7 +1383,7 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
                 tx.live_only();
                 return;
             }
-            let glyph_before = s.cursor.glyph();
+            let render_before = s.viewer_cursor_render_key();
             if let Some((nx, ny, ax, ay)) = local_to_stream_norm(
                 pe.x,
                 pe.y,
@@ -1213,17 +1392,31 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
                 s.telemetry.width,
                 s.telemetry.height,
             ) {
+                s.pointer_in_video_rect = true;
                 if s.input_forwarding {
                     // Also arms the reconciliation that hands the cursor back to the remote
-                    // position once the pointer rests.
+                    // position once the pointer rests, and reclaims control from host takeover.
                     s.apply_local_pointer(nx, ny, plugged_in_media::now_monotonic_us());
                 }
                 s.send_input_kind(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
+            } else {
+                s.pointer_in_video_rect = false;
             }
             // `send_input_kind` updates the atomic live counter without mutating the HUD snapshot
             // (synced on the 250 ms `on_stats` tick), so pointer motion stays zero-rebuild even
-            // when `show_hud == true`.
-            if s.cursor.glyph() == glyph_before {
+            // when `show_hud == true` unless the resolved cursor or overlay mount state flips.
+            if s.viewer_cursor_render_key() == render_before {
+                tx.live_only();
+            }
+        })
+        .on_hover_change(|s: &mut ViewerState, hovered: bool, tx: &mut Tx| {
+            if !hovered && s.pointer_in_video_rect {
+                let render_before = s.viewer_cursor_render_key();
+                s.pointer_in_video_rect = false;
+                if s.viewer_cursor_render_key() == render_before {
+                    tx.live_only();
+                }
+            } else {
                 tx.live_only();
             }
         })
@@ -1236,34 +1429,59 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
                 tx.live_only();
                 return true;
             }
-            if w.precise {
-                let phase = match w.phase {
-                    GesturePhase::Began => ScrollPhase::Began as u16,
-                    GesturePhase::Moved => ScrollPhase::Changed as u16,
-                    GesturePhase::Ended => ScrollPhase::Ended as u16,
-                };
-                let momentum = if w.momentum {
-                    ScrollPhase::Changed as u16
-                } else {
-                    ScrollPhase::None as u16
-                };
-                let packed_code = phase | (momentum << 8);
-                let dx = (w.dx * 256.0)
-                    .round()
-                    .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-                let dy = (w.dy * 256.0)
-                    .round()
-                    .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-                s.send_input_kind(InputKind::ScrollContinuous, packed_code, dx, dy);
-            } else {
-                // Discrete notched wheel: protocol v120 units (120 = 1 detent).
-                let dx = (w.dx * 120.0)
-                    .round()
-                    .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-                let dy = (w.dy * 120.0)
-                    .round()
-                    .clamp(i32::MIN as f32, i32::MAX as f32) as i32;
-                s.send_input_kind(InputKind::ScrollDiscrete, 0, dx, dy);
+            let phase = match w.phase {
+                GesturePhase::Began => WheelGesturePhase::Began,
+                GesturePhase::Moved => WheelGesturePhase::Moved,
+                GesturePhase::Ended => WheelGesturePhase::Ended,
+            };
+            let outcome = encode_wheel_event(
+                WheelInput {
+                    x: w.x,
+                    y: w.y,
+                    dx: w.dx,
+                    dy: w.dy,
+                    ticks: w.ticks,
+                    precise: w.precise,
+                    phase,
+                    momentum: w.momentum,
+                    cancelled: w.cancelled,
+                    is_linux_viewer: cfg!(target_os = "linux"),
+                },
+                s.viewport_size[0],
+                s.viewport_size[1],
+                s.telemetry.width,
+                s.telemetry.height,
+                s.last_synced_abs,
+                WheelRouting {
+                    pass_through_letterbox: false,
+                },
+            );
+            if let WheelEncodeOutcome::Handled {
+                actions,
+                count,
+                synced_abs,
+            } = outcome
+            {
+                for action in actions.into_iter().take(count).flatten() {
+                    match action {
+                        WheelWireAction::MouseAbs { ax, ay } => {
+                            s.send_input_kind(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
+                        }
+                        WheelWireAction::ScrollContinuous {
+                            packed_code,
+                            dx,
+                            dy,
+                        } => {
+                            s.send_input_kind(InputKind::ScrollContinuous, packed_code, dx, dy);
+                        }
+                        WheelWireAction::ScrollDiscrete { dx, dy } => {
+                            s.send_input_kind(InputKind::ScrollDiscrete, 0, dx, dy);
+                        }
+                    }
+                }
+                if s.input_gate_open() {
+                    s.last_synced_abs = synced_abs;
+                }
             }
             tx.live_only();
             true
@@ -1275,7 +1493,9 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
                 .native_surface(&state.surface, SurfaceFit::Fit),
         );
 
-    if let Some(cursor_el) = hardware_cursor_overlay(state, p) {
+    if cursor_decision.mount_remote_overlay
+        && let Some(cursor_el) = hardware_cursor_overlay(state, p)
+    {
         surface_box = surface_box.child(cursor_el);
     }
 
@@ -2487,18 +2707,17 @@ mod tests {
     fn remote_cursor_move_redraws_overlay_without_rebuilding_the_view() {
         use plugged_in_session::CursorUpdate;
 
-        let mut rt = Runtime::new(
-            ViewerState::scene_viewer_live(),
-            view,
-            (1280.0, 780.0),
-            Env::new(true, 2.0),
-        );
+        // Remote PICR overlay is mounted in ViewOnly / paused mode (never doubled with the local
+        // OS cursor during active interactive control).
+        let mut s = ViewerState::scene_viewer_live();
+        s.input_forwarding = false;
+        let mut rt = Runtime::new(s, view, (1280.0, 780.0), Env::new(true, 2.0));
         rt.check_live_only(false);
         let _ = rt.frame(0.0);
         let _ = rt.frame(1.0 / 60.0);
         let (x0, y0) = rt
             .find("hardware-cursor-overlay")
-            .expect("viewer-live draws the hardware cursor");
+            .expect("ViewOnly viewer draws the remote hardware cursor overlay");
         let origin0 = rt.state.cursor_overlay_origin();
         let rebuilds = rt.stats.rebuilds;
 
@@ -2713,32 +2932,40 @@ mod tests {
     }
 
     #[test]
-    fn local_pointer_move_rebuilds_when_hidden_cursor_glyph_appears() {
+    fn local_pointer_move_rebuilds_only_when_native_cursor_flips_and_never_doubles_overlay() {
         let mut s = ViewerState::scene_viewer_live();
-        s.cursor.visible = false;
+        s.cursor.shape = CursorShape::IBeam;
         let mut rt = Runtime::new(s, view, (1280.0, 780.0), Env::new(true, 2.0));
         rt.check_live_only(false);
         let _ = rt.frame(0.0);
         let _ = rt.frame(1.0 / 60.0);
         assert!(rt.find("hardware-cursor-overlay").is_none());
-        let rebuilds_before_appear = rt.stats.rebuilds;
+        let rebuilds_before_enter = rt.stats.rebuilds;
 
+        // First move into fit_rect flips native cursor from Default -> Text without mounting any
+        // second hardware-cursor-overlay.
         let (cx, cy) = rt.find("viewer-capture").expect("viewer-capture mounted");
         rt.pointer_move(cx + 30.0, cy + 20.0);
         let _ = rt.frame(2.0 / 60.0);
         assert!(
-            rt.stats.rebuilds > rebuilds_before_appear,
-            "first pointer move showing hidden cursor must rebuild to mount hardware-cursor-overlay"
+            rt.stats.rebuilds > rebuilds_before_enter,
+            "entering fit_rect with IBeam host cursor must rebuild once to apply Cursor::Text"
         );
-        assert!(rt.find("hardware-cursor-overlay").is_some());
+        assert_eq!(rt.cursor(), Cursor::Text);
+        assert!(
+            rt.find("hardware-cursor-overlay").is_none(),
+            "interactive hover inside fit_rect must never render two cursors"
+        );
 
-        let rebuilds_after_appear = rt.stats.rebuilds;
+        // Subsequent moves inside fit_rect keep Cursor::Text with zero rebuilds.
+        let rebuilds_after_enter = rt.stats.rebuilds;
         rt.pointer_move(cx + 60.0, cy + 35.0);
         let _ = rt.frame(3.0 / 60.0);
         assert_eq!(
-            rt.stats.rebuilds, rebuilds_after_appear,
-            "subsequent pointer moves with mounted glyph and show_hud == true must not rebuild"
+            rt.stats.rebuilds, rebuilds_after_enter,
+            "subsequent pointer moves inside fit_rect must stay live_only"
         );
+        assert_eq!(rt.cursor(), Cursor::Text);
     }
 
     #[test]
@@ -2751,7 +2978,10 @@ mod tests {
         );
         let _ = rt.frame(0.0);
         assert!(rt.find("hud-bar").is_some());
-        assert!(rt.find("hardware-cursor-overlay").is_some());
+        assert!(
+            rt.find("hardware-cursor-overlay").is_none(),
+            "interactive viewer must not mount remote overlay outside ViewOnly / host takeover"
+        );
 
         let click = |rt: &mut Runtime<ViewerState>, key: &str| {
             let (x, y) = rt.find(key).expect("expected element key");
@@ -3056,7 +3286,10 @@ mod tests {
 
     #[test]
     fn intercepted_hud_shortcut_releases_its_modifier_and_sends_no_unpaired_key_up() {
-        let (mut rt, _, _) = focused_viewer(ViewerState::scene_viewer_live());
+        // Use 1:1 Physical profile so `command_key()` is forwarded immediately on all platforms.
+        let mut s = ViewerState::scene_viewer_live();
+        s.set_keyboard_profile(KeyboardProfile::Physical);
+        let (mut rt, _, _) = focused_viewer(s);
         let command = hid_of(command_key());
         let none = Mods::default();
         let hud_before = rt.state.show_hud;
@@ -3093,7 +3326,9 @@ mod tests {
 
     #[test]
     fn shortcut_key_stays_local_while_it_repeats_after_its_modifier_comes_up() {
-        let (mut rt, _, _) = focused_viewer(ViewerState::scene_viewer_live());
+        let mut s = ViewerState::scene_viewer_live();
+        s.set_keyboard_profile(KeyboardProfile::Physical);
+        let (mut rt, _, _) = focused_viewer(s);
         let command = hid_of(command_key());
         let key_i = hid_of(PhysicalKeyCode::KeyI);
         let none = Mods::default();
@@ -3140,13 +3375,16 @@ mod tests {
 
     #[test]
     fn typed_key_stays_on_the_host_while_it_repeats_after_the_modifier_goes_down() {
-        let (mut rt, _, _) = focused_viewer(ViewerState::scene_viewer_live());
+        let mut s = ViewerState::scene_viewer_live();
+        s.set_keyboard_profile(KeyboardProfile::Physical);
+        let (mut rt, _, _) = focused_viewer(s);
         let command = hid_of(command_key());
         let key_i = hid_of(PhysicalKeyCode::KeyI);
         let none = Mods::default();
         let hud_before = rt.state.show_hud;
 
-        // `I` is typed and repeats on the host.
+        // `I` is typed and repeats on the host (`KeyTranslator` deduplicates repeat KeyDowns
+        // because the remote OS generates auto-repeat natively while held).
         send(&mut rt, physical_key(PhysicalKeyCode::KeyI, true, none));
         send(&mut rt, repeated_key(PhysicalKeyCode::KeyI, none));
         // Command goes down while `I` is still repeating. The repeats now carry Command, but
@@ -3173,9 +3411,7 @@ mod tests {
             rt.state.wire_log,
             [
                 WireInput::key_down(key_i),
-                WireInput::key_down(key_i),
                 WireInput::key_down(command),
-                WireInput::key_down(key_i),
                 WireInput::key_up(key_i),
                 WireInput::key_up(command),
             ]
@@ -3185,15 +3421,17 @@ mod tests {
 
     #[test]
     fn lost_modifier_key_up_is_reconciled_from_the_modifier_snapshot() {
-        let (mut rt, _, _) = focused_viewer(ViewerState::scene_viewer_live());
+        let mut s = ViewerState::scene_viewer_live();
+        s.set_keyboard_profile(KeyboardProfile::Physical);
+        let (mut rt, _, _) = focused_viewer(s);
         let command = hid_of(command_key());
         let shift = hid_of(PhysicalKeyCode::ShiftLeft);
         let key_a = hid_of(PhysicalKeyCode::KeyA);
         let key_c = hid_of(PhysicalKeyCode::KeyC);
         let none = Mods::default();
 
-        // Command is parked by the HUD shortcut and then comes up, but its KeyUp is lost.
-        // Only the snapshot says so.
+        // Command+I is taken locally: ReleaseAll fires and `key_translator` resets cleanly so
+        // the next ordinary key is a bare `C` even if Command's KeyUp was lost.
         modifier_edge(&mut rt, command_key(), true, none, command_mods());
         send(
             &mut rt,
@@ -3203,11 +3441,8 @@ mod tests {
             &mut rt,
             physical_key(PhysicalKeyCode::KeyI, false, command_mods()),
         );
-        assert!(rt.state.remote_held.parked(command));
         send(&mut rt, PhysicalInput::Modifiers(none));
-        assert!(!rt.state.remote_held.parked(command));
 
-        // The next ordinary key is a bare `C`. Command does not go down again.
         send(&mut rt, physical_key(PhysicalKeyCode::KeyC, true, none));
         send(&mut rt, physical_key(PhysicalKeyCode::KeyC, false, none));
         assert_eq!(
@@ -3220,9 +3455,10 @@ mod tests {
             ]
         );
         assert!(!rt.state.remote_held.any());
+        assert!(rt.state.key_translator.virtual_held().is_empty());
 
         // A modifier the host holds: Shift goes down, `A` is typed, and the KeyUp of Shift is
-        // lost. The snapshot releases it on the host.
+        // lost. The snapshot reconciles physical Shift through `KeyTranslator` and releases it.
         rt.state.wire_log.clear();
         modifier_edge(&mut rt, PhysicalKeyCode::ShiftLeft, true, none, SHIFT);
         send(&mut rt, physical_key(PhysicalKeyCode::KeyA, true, SHIFT));
@@ -3238,60 +3474,60 @@ mod tests {
             ]
         );
         assert!(!rt.state.remote_held.any());
+        assert!(rt.state.key_translator.physical_held().is_empty());
+        assert!(rt.state.key_translator.virtual_held().is_empty());
     }
 
     #[test]
     fn command_shift_shortcut_forgets_only_the_modifier_that_came_up() {
-        let (mut rt, _, _) = focused_viewer(ViewerState::scene_viewer_live());
-        let command = hid_of(command_key());
+        let mut s = ViewerState::scene_viewer_live();
+        s.set_keyboard_profile(KeyboardProfile::MacToLinux);
+        let (mut rt, _, _) = focused_viewer(s);
+        let left_ctrl = u16::from(plugged_in_protocol::hid::KEY_LEFT_CTRL);
         let shift = hid_of(PhysicalKeyCode::ShiftLeft);
         let key_c = hid_of(PhysicalKeyCode::KeyC);
         let none = Mods::default();
-        let both = with_shift(command_mods());
-        let hud_before = rt.state.show_hud;
+        let cmd_only = Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        };
+        let both = with_shift(cmd_only);
 
-        // Command+Shift+I: both modifiers are on the host when the shortcut takes `I`.
-        modifier_edge(&mut rt, command_key(), true, none, command_mods());
-        modifier_edge(
-            &mut rt,
-            PhysicalKeyCode::ShiftLeft,
-            true,
-            command_mods(),
-            both,
+        // Hold physical Cmd (`SuperLeft`) + Shift (`ShiftLeft`) in MacToLinux:
+        // Cmd is pending (emits nothing); Shift goes down on the host.
+        modifier_edge(&mut rt, PhysicalKeyCode::SuperLeft, true, none, cmd_only);
+        modifier_edge(&mut rt, PhysicalKeyCode::ShiftLeft, true, cmd_only, both);
+        assert_eq!(rt.state.wire_log, [WireInput::key_down(shift)]);
+
+        // Shift comes up and its KeyUp is lost. Cmd stays down!
+        send(&mut rt, PhysicalInput::Modifiers(cmd_only));
+        assert_eq!(
+            rt.state.wire_log,
+            [WireInput::key_down(shift), WireInput::key_up(shift)]
         );
-        send(&mut rt, physical_key(PhysicalKeyCode::KeyI, true, both));
-        send(&mut rt, physical_key(PhysicalKeyCode::KeyI, false, both));
-        assert_ne!(rt.state.show_hud, hud_before);
-        assert!(rt.state.remote_held.parked(command) && rt.state.remote_held.parked(shift));
 
-        // Shift comes up and its KeyUp is lost. Command stays down.
-        send(&mut rt, PhysicalInput::Modifiers(command_mods()));
-        assert!(rt.state.remote_held.parked(command));
-        assert!(!rt.state.remote_held.parked(shift));
-
-        // `C` follows with Command held: the host sees Command+C, not Command+Shift+C.
+        // `C` follows with Cmd still held: host sees Ctrl+C (NOT Ctrl+Shift+C).
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyC, true, cmd_only));
         send(
             &mut rt,
-            physical_key(PhysicalKeyCode::KeyC, true, command_mods()),
+            physical_key(PhysicalKeyCode::KeyC, false, cmd_only),
         );
-        send(
-            &mut rt,
-            physical_key(PhysicalKeyCode::KeyC, false, command_mods()),
-        );
-        modifier_edge(&mut rt, command_key(), false, command_mods(), none);
+        modifier_edge(&mut rt, PhysicalKeyCode::SuperLeft, false, cmd_only, none);
         assert_eq!(
             rt.state.wire_log,
             [
-                WireInput::key_down(command),
                 WireInput::key_down(shift),
-                WireInput::ReleaseAll,
-                WireInput::key_down(command),
+                WireInput::key_up(shift),
+                WireInput::key_down(left_ctrl),
                 WireInput::key_down(key_c),
                 WireInput::key_up(key_c),
-                WireInput::key_up(command),
+                WireInput::key_up(left_ctrl),
             ]
         );
         assert!(!rt.state.remote_held.any());
+        assert!(rt.state.key_translator.physical_held().is_empty());
+        assert!(rt.state.key_translator.virtual_held().is_empty());
     }
 
     #[test]
@@ -3817,7 +4053,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_cursor_reconcile_moves_the_overlay_without_rebuilding_and_rebuilds_to_hide_it() {
+    fn idle_cursor_reconcile_mounts_takeover_overlay_moves_live_and_rebuilds_to_hide_it() {
         use crate::state::LOCAL_CURSOR_AUTHORITY_US;
         use plugged_in_session::CursorUpdate;
 
@@ -3831,8 +4067,7 @@ mod tests {
         let _ = rt.frame(0.0);
         let _ = rt.frame(1.0 / 60.0);
 
-        // The local pointer predicts the cursor top right. The remote echo, kept during the
-        // 150 ms window, says bottom left.
+        // Local control inside the video: single native cursor, no remote overlay mounted.
         let t0 = 9_000_000;
         rt.update_if(move |s, _| {
             s.apply_local_pointer(0.80, 0.20, t0);
@@ -3848,48 +4083,435 @@ mod tests {
         };
         rt.update_if(move |s, _| s.apply_remote_cursor(echo, t0 + 20_000));
         let _ = rt.frame(2.0 / 60.0);
-        let (x0, y0) = rt
-            .find("hardware-cursor-overlay")
-            .expect("the predicted cursor is drawn");
-        let rebuilds = rt.stats.rebuilds;
+        assert!(rt.find("hardware-cursor-overlay").is_none());
 
-        // The pointer rests and no further `PICR` arrives: the overlay snaps, the view stays.
+        // Once the 150 ms idle window expires, the distant remote cursor at (0.30, 0.70) triggers
+        // physical host mouse takeover and mounts the remote overlay once.
+        let rebuilds_before_takeover = rt.stats.rebuilds;
         rt.update_if(move |s, _| s.reconcile_idle_cursor(t0 + LOCAL_CURSOR_AUTHORITY_US));
         let _ = rt.frame(3.0 / 60.0);
-        assert_eq!(
-            rt.stats.rebuilds, rebuilds,
-            "an idle cursor snap must not re-run view"
-        );
-        let (x1, y1) = rt
+        assert!(rt.stats.rebuilds > rebuilds_before_takeover);
+        assert!(rt.state.host_takeover.is_takeover());
+        let (x0, y0) = rt
             .find("hardware-cursor-overlay")
-            .expect("cursor stays mounted");
-        assert!(
-            x1 < x0 && y1 > y0,
-            "snapped left and down: ({x0},{y0}) -> ({x1},{y1})"
-        );
+            .expect("host takeover mounts the remote cursor overlay");
 
-        // The remote cursor hides during the next local move. When the pointer rests the
-        // glyph goes away, and that does re-run the view.
-        let t1 = t0 + 1_000_000;
-        rt.update_if(move |s, _| {
-            s.apply_local_pointer(0.50, 0.50, t1);
-            false
-        });
-        let hidden = CursorUpdate {
-            visible: false,
+        // Subsequent remote moves while in takeover move the overlay via Live without rebuilding.
+        let rebuilds = rt.stats.rebuilds;
+        let moved = CursorUpdate {
+            visible: true,
+            norm_x: 0.15,
+            norm_y: 0.85,
             seq: 914,
             ..echo
         };
-        rt.update_if(move |s, _| s.apply_remote_cursor(hidden, t1 + 20_000));
+        rt.update_if(move |s, _| s.apply_remote_cursor(moved, t0 + 2 * LOCAL_CURSOR_AUTHORITY_US));
         let _ = rt.frame(4.0 / 60.0);
-        assert!(rt.find("hardware-cursor-overlay").is_some());
-        let rebuilds = rt.stats.rebuilds;
-        rt.update_if(move |s, _| s.reconcile_idle_cursor(t1 + LOCAL_CURSOR_AUTHORITY_US));
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds,
+            "a takeover PICR move must not re-run view"
+        );
+        let (x1, y1) = rt
+            .find("hardware-cursor-overlay")
+            .expect("overlay stays mounted");
+        assert!(
+            x1 < x0 && y1 > y0,
+            "moved left and down: ({x0},{y0}) -> ({x1},{y1})"
+        );
+
+        // When the host hides its cursor, the view rebuilds and unmounts the overlay.
+        let hidden = CursorUpdate {
+            visible: false,
+            seq: 915,
+            ..moved
+        };
+        rt.update_if(move |s, _| s.apply_remote_cursor(hidden, t0 + 3 * LOCAL_CURSOR_AUTHORITY_US));
         let _ = rt.frame(5.0 / 60.0);
         assert!(
             rt.stats.rebuilds > rebuilds,
-            "a glyph that disappears re-runs view"
+            "a hidden host cursor must rebuild to unmount the overlay"
         );
         assert!(rt.find("hardware-cursor-overlay").is_none());
+    }
+
+    #[test]
+    fn discrete_wheel_single_notch_encodes_120_and_syncs_mouse_abs_first() {
+        let (mut rt, cx, cy) = focused_viewer(ViewerState::scene_viewer_live());
+        rt.state.last_synced_abs = None;
+        rt.state.wire_log.clear();
+
+        let line_points = if cfg!(target_os = "linux") {
+            120.0
+        } else {
+            40.0
+        };
+        let mut ev = WheelEvent::default();
+        ev.x = cx;
+        ev.y = cy;
+        ev.dy = line_points;
+        ev.ticks = Some(1.0);
+        ev.precise = false;
+        rt.wheel_event(ev);
+        let _ = rt.frame(2.0 / 60.0);
+
+        assert_eq!(
+            rt.state.wire_log.len(),
+            2,
+            "first discrete wheel with unsynced abs must emit MouseAbs + ScrollDiscrete: {:?}",
+            rt.state.wire_log
+        );
+        assert!(rt.state.wire_log[0].is_pointer_position());
+        assert_eq!(
+            rt.state.wire_log[1],
+            WireInput::Event {
+                kind: InputKind::ScrollDiscrete,
+                code: 0,
+                val_a: 0,
+                val_b: 120,
+            }
+        );
+
+        // Second notch at the exact same position emits only ScrollDiscrete (no redundant MouseAbs).
+        rt.state.wire_log.clear();
+        rt.wheel_event(ev);
+        let _ = rt.frame(3.0 / 60.0);
+        assert_eq!(
+            rt.state.wire_log,
+            [WireInput::Event {
+                kind: InputKind::ScrollDiscrete,
+                code: 0,
+                val_a: 0,
+                val_b: 120,
+            }]
+        );
+    }
+
+    #[test]
+    fn continuous_wheel_packs_finger_momentum_and_cancelled_phases() {
+        let (mut rt, cx, cy) = focused_viewer(ViewerState::scene_viewer_live());
+        // Pre-sync at centre so we inspect only ScrollContinuous packets cleanly.
+        rt.pointer_move(cx, cy);
+        let _ = rt.frame(2.0 / 60.0);
+        rt.state.wire_log.clear();
+
+        let cases = [
+            (GesturePhase::Began, false, false, 0x0002_u16),
+            (GesturePhase::Moved, false, false, 0x0003_u16),
+            (GesturePhase::Ended, false, false, 0x0004_u16),
+            (GesturePhase::Moved, true, false, 0x0300_u16),
+            (GesturePhase::Ended, false, true, 0x0005_u16),
+        ];
+
+        for (phase, momentum, cancelled, expected_code) in cases {
+            rt.state.wire_log.clear();
+            let mut ev = WheelEvent::default();
+            ev.x = cx;
+            ev.y = cy;
+            ev.dx = 1.5;
+            ev.dy = -2.25;
+            ev.precise = true;
+            ev.phase = phase;
+            ev.momentum = momentum;
+            ev.cancelled = cancelled;
+            rt.wheel_event(ev);
+            let _ = rt.frame(3.0 / 60.0);
+            assert_eq!(
+                rt.state.wire_log,
+                [WireInput::Event {
+                    kind: InputKind::ScrollContinuous,
+                    code: expected_code,
+                    val_a: 384,
+                    val_b: -576,
+                }],
+                "phase={phase:?} momentum={momentum} cancelled={cancelled}"
+            );
+        }
+    }
+
+    #[test]
+    fn single_cursor_applies_native_rune_cursor_and_never_mounts_double_cursor() {
+        use plugged_in_session::CursorUpdate;
+
+        let mut rt = Runtime::new(
+            ViewerState::scene_viewer_live(),
+            view,
+            (1280.0, 780.0),
+            Env::new(true, 2.0),
+        );
+        let _ = rt.frame(0.0);
+        let (cx, cy) = rt.find("viewer-capture").expect("viewer-capture mounted");
+
+        // Move inside fit_rect -> single native cursor, no remote overlay.
+        rt.pointer_move(cx, cy);
+        let _ = rt.frame(1.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Default);
+        assert!(rt.find("hardware-cursor-overlay").is_none());
+
+        // Host switches to IBeam -> native Cursor::Text, still no overlay.
+        let t0 = plugged_in_media::now_monotonic_us();
+        rt.update_if(move |s, _| {
+            s.apply_remote_cursor(
+                CursorUpdate {
+                    visible: true,
+                    norm_x: 0.5,
+                    norm_y: 0.5,
+                    shape: CursorShape::IBeam,
+                    shape_id: 2,
+                    seq: 913,
+                    ..CursorUpdate::default()
+                },
+                t0 + 10_000,
+            )
+        });
+        let _ = rt.frame(2.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Text);
+        assert!(rt.find("hardware-cursor-overlay").is_none());
+
+        // Host switches to PointingHand -> native Cursor::Pointer.
+        rt.update_if(move |s, _| {
+            s.apply_remote_cursor(
+                CursorUpdate {
+                    visible: true,
+                    norm_x: 0.5,
+                    norm_y: 0.5,
+                    shape: CursorShape::PointingHand,
+                    shape_id: 3,
+                    seq: 914,
+                    ..CursorUpdate::default()
+                },
+                t0 + 20_000,
+            )
+        });
+        let _ = rt.frame(3.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Pointer);
+        assert!(rt.find("hardware-cursor-overlay").is_none());
+
+        // Leaving canvas onto the top bar restores Cursor::Default.
+        let (tx_bar, ty_bar) = rt.find("shell-top-bar").expect("shell-top-bar");
+        rt.pointer_move(tx_bar, ty_bar);
+        let _ = rt.frame(4.0 / 60.0);
+        assert!(!rt.state.pointer_in_video_rect);
+        assert_eq!(rt.cursor(), Cursor::Default);
+
+        // Re-enter fit_rect -> restores Cursor::Pointer.
+        rt.pointer_move(cx, cy);
+        let _ = rt.frame(5.0 / 60.0);
+        assert!(rt.state.pointer_in_video_rect);
+        assert_eq!(rt.cursor(), Cursor::Pointer);
+
+        // Host hides cursor -> native Cursor::Hidden and no overlay (0 cursors).
+        rt.update_if(move |s, _| {
+            s.apply_remote_cursor(
+                CursorUpdate {
+                    visible: false,
+                    norm_x: 0.5,
+                    norm_y: 0.5,
+                    shape: CursorShape::Hidden,
+                    shape_id: 0,
+                    seq: 915,
+                    ..CursorUpdate::default()
+                },
+                t0 + 30_000,
+            )
+        });
+        let _ = rt.frame(6.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Hidden);
+        assert!(rt.find("hardware-cursor-overlay").is_none());
+
+        // EmbeddedInVideo -> Cursor::Hidden and no overlay.
+        rt.update_if(move |s, _| {
+            s.apply_remote_cursor(CursorUpdate::embedded_in_video(916), t0 + 40_000)
+        });
+        let _ = rt.frame(7.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Hidden);
+        assert!(rt.find("hardware-cursor-overlay").is_none());
+
+        // Back to PicrOverlay + visible, then ViewOnly -> Cursor::Default AND remote overlay mounted.
+        rt.update_if(move |s, _| {
+            s.apply_remote_cursor(
+                CursorUpdate {
+                    visible: true,
+                    norm_x: 0.5,
+                    norm_y: 0.5,
+                    shape: CursorShape::PointingHand,
+                    shape_id: 3,
+                    seq: 917,
+                    ..CursorUpdate::default()
+                },
+                t0 + 50_000,
+            )
+        });
+        rt.update(|s, _| s.set_input_forwarding(false));
+        let _ = rt.frame(8.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Default);
+        assert!(rt.find("hardware-cursor-overlay").is_some());
+
+        // Re-enable interactive control -> overlay unmounts, native Cursor::Pointer returns.
+        rt.update(|s, _| s.set_input_forwarding(true));
+        let _ = rt.frame(9.0 / 60.0);
+        assert_eq!(rt.cursor(), Cursor::Pointer);
+        assert!(rt.find("hardware-cursor-overlay").is_none());
+    }
+
+    #[test]
+    fn mac_to_linux_key_translator_chords_and_modifier_reconciliation() {
+        use plugged_in_protocol::hid;
+
+        let mut s = ViewerState::scene_viewer_live();
+        s.set_keyboard_profile(KeyboardProfile::MacToLinux);
+        let (mut rt, _, _) = focused_viewer(s);
+        let none = Mods::default();
+        let cmd_mods = Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        };
+        let left_ctrl = u16::from(hid::KEY_LEFT_CTRL);
+        let key_c = u16::from(hid::KEY_C);
+        let key_home = u16::from(hid::KEY_HOME);
+
+        // Bare Cmd press + release emits nothing on the wire (no stray GNOME Overview).
+        modifier_edge(&mut rt, PhysicalKeyCode::SuperLeft, true, none, cmd_mods);
+        modifier_edge(&mut rt, PhysicalKeyCode::SuperLeft, false, cmd_mods, none);
+        assert!(rt.state.wire_log.is_empty(), "{:?}", rt.state.wire_log);
+
+        // Cmd+C emits LeftCtrl + C; macOS reporting `mods.ctrl == false` while `mods.logo == true`
+        // must NOT drop virtual LeftCtrl mid-chord!
+        modifier_edge(&mut rt, PhysicalKeyCode::SuperLeft, true, none, cmd_mods);
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyC, true, cmd_mods));
+        // Extra modifier snapshot with ctrl=false, logo=true must keep virtual LeftCtrl held.
+        send(&mut rt, PhysicalInput::Modifiers(cmd_mods));
+        assert!(rt.state.remote_held.key_down(left_ctrl));
+        assert!(rt.state.remote_held.key_down(key_c));
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyC, false, cmd_mods),
+        );
+        // Simulate lost KeyUp on Cmd: Modifiers(none) reconciles physical Cmd through
+        // `KeyTranslator` and releases virtual LeftCtrl cleanly.
+        send(&mut rt, PhysicalInput::Modifiers(none));
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::key_down(left_ctrl),
+                WireInput::key_down(key_c),
+                WireInput::key_up(key_c),
+                WireInput::key_up(left_ctrl),
+            ]
+        );
+        assert!(!rt.state.remote_held.any());
+        assert!(rt.state.key_translator.physical_held().is_empty());
+        assert!(rt.state.key_translator.virtual_held().is_empty());
+
+        // Cmd+Left lifts virtual LeftCtrl and emits Home.
+        rt.state.wire_log.clear();
+        modifier_edge(&mut rt, PhysicalKeyCode::SuperLeft, true, none, cmd_mods);
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::ArrowLeft, true, cmd_mods),
+        );
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::ArrowLeft, false, cmd_mods),
+        );
+        modifier_edge(&mut rt, PhysicalKeyCode::SuperLeft, false, cmd_mods, none);
+        assert_eq!(
+            rt.state.wire_log,
+            [WireInput::key_down(key_home), WireInput::key_up(key_home)]
+        );
+    }
+
+    #[test]
+    fn keyboard_profile_and_activities_super_toolbar_buttons_work_without_sticking_keys() {
+        use plugged_in_protocol::hid;
+
+        let mut s = ViewerState::scene_viewer_live();
+        s.set_keyboard_profile(KeyboardProfile::MacToLinux);
+        let (mut rt, _, _) = focused_viewer(s);
+        let none = Mods::default();
+        let cmd_mods = Mods {
+            cmd: true,
+            logo: true,
+            ..Mods::default()
+        };
+        let left_ctrl = u16::from(hid::KEY_LEFT_CTRL);
+        let left_shift = u16::from(hid::KEY_LEFT_SHIFT);
+        let left_gui = u16::from(hid::KEY_LEFT_GUI);
+        let key_c = u16::from(hid::KEY_C);
+
+        // Hold Cmd+C in MacToLinux so host holds LeftCtrl + C.
+        modifier_edge(&mut rt, PhysicalKeyCode::SuperLeft, true, none, cmd_mods);
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyC, true, cmd_mods));
+        assert_eq!(
+            rt.state.wire_log,
+            [WireInput::key_down(left_ctrl), WireInput::key_down(key_c)]
+        );
+
+        // Switching keyboard profile mid-hold flushes C + LeftCtrl via `KeyUp` so zero keys stick.
+        rt.state.wire_log.clear();
+        rt.update(|s, _| s.set_keyboard_profile(KeyboardProfile::MacToLinuxTerminalCopy));
+        let _ = rt.frame(1.5 / 60.0);
+        assert_eq!(
+            rt.state.keyboard_profile(),
+            KeyboardProfile::MacToLinuxTerminalCopy
+        );
+        assert_eq!(
+            rt.state.wire_log,
+            [WireInput::key_up(key_c), WireInput::key_up(left_ctrl)]
+        );
+        assert!(!rt.state.remote_held.any());
+        assert!(rt.state.key_translator.virtual_held().is_empty());
+
+        // Releasing the previously held physical keys emits nothing.
+        rt.state.wire_log.clear();
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyC, false, cmd_mods),
+        );
+        modifier_edge(&mut rt, PhysicalKeyCode::SuperLeft, false, cmd_mods, none);
+        assert!(rt.state.wire_log.is_empty());
+
+        // Verify TerminalCopy Cmd+C emits Ctrl+Shift+C.
+        rt.state.wire_log.clear();
+        modifier_edge(&mut rt, PhysicalKeyCode::SuperLeft, true, none, cmd_mods);
+        send(&mut rt, physical_key(PhysicalKeyCode::KeyC, true, cmd_mods));
+        send(
+            &mut rt,
+            physical_key(PhysicalKeyCode::KeyC, false, cmd_mods),
+        );
+        modifier_edge(&mut rt, PhysicalKeyCode::SuperLeft, false, cmd_mods, none);
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::key_down(left_ctrl),
+                WireInput::key_down(left_shift),
+                WireInput::key_down(key_c),
+                WireInput::key_up(key_c),
+                WireInput::key_up(left_shift),
+                WireInput::key_up(left_ctrl),
+            ]
+        );
+
+        // Clicking the toolbar button cycles TerminalCopy -> Physical -> MacToLinux -> TerminalCopy.
+        click(&mut rt, "viewer-keyboard-profile");
+        assert_eq!(rt.state.keyboard_profile(), KeyboardProfile::Physical);
+        click(&mut rt, "viewer-keyboard-profile");
+        assert_eq!(rt.state.keyboard_profile(), KeyboardProfile::MacToLinux);
+
+        // Activities (Super) button sends LeftGui down+up when interactive.
+        rt.state.wire_log.clear();
+        click(&mut rt, "viewer-send-super");
+        assert_eq!(
+            rt.state.wire_log,
+            [WireInput::key_down(left_gui), WireInput::key_up(left_gui)]
+        );
+        assert!(!rt.state.remote_held.any());
+
+        // Disabled in ViewOnly mode: clicking sends nothing.
+        rt.update(|s, _| s.set_input_forwarding(false));
+        let _ = rt.frame(3.0 / 60.0);
+        rt.state.wire_log.clear();
+        click(&mut rt, "viewer-send-super");
+        assert!(rt.state.wire_log.is_empty());
     }
 }
