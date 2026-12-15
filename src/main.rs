@@ -40,7 +40,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use plugged_in_protocol::{InputEvent, InputKind, ScrollPhase};
-use plugged_in_session::SessionConfig;
+use plugged_in_session::{ReceiverVideoCapability, SessionConfig};
 use rune::{App, AppHandle, AppSpec, KeyboardDispatch, NativeSurface, PointerDispatch};
 
 use crate::state::{HostSourceMode, SessionCommand, SessionHandle, ViewerState};
@@ -81,10 +81,31 @@ const HARNESS_DEFAULT_LISTEN: SocketAddr =
 
 const USAGE: &str = "Usage: plugged-in-desktop \
 [--listen <ip:port> [--media-listen <ip:port>]] [--host <ip:port> [--host-media <ip:port>]] \
-[--source display|virtual|synthetic] \
+[--source display|virtual|synthetic] [--max-fps <1..=120>] \
 [--trace-out <path.jsonl>] [--flight-out <path.jsonl>] \
 [--bench-duration <secs>] [--drive-input rapid_mouse_sweep|burst_scroll_and_type] \
 [--noop-injector] [--no-hud]";
+
+/// Resolve the desktop receiver's hardware decoder capability, defaulting to 4K120 HEVC
+/// (matching Apple Silicon VideoToolbox / Linux VA-API / Windows D3D11 desktop decoders)
+/// while honoring an explicit `--max-fps` ceiling.
+fn desktop_receiver_video_capability(max_fps: Option<u32>) -> ReceiverVideoCapability {
+    match max_fps {
+        None => ReceiverVideoCapability::hevc_4k120(),
+        Some(fps) => {
+            let clamped = fps.clamp(1, 120);
+            let base = if clamped > 60 {
+                ReceiverVideoCapability::hevc_4k120()
+            } else {
+                ReceiverVideoCapability::hevc_4k60()
+            };
+            ReceiverVideoCapability {
+                max_fps: clamped,
+                ..base
+            }
+        }
+    }
+}
 
 fn is_headless_cli() -> bool {
     std::env::args().skip(1).any(|arg| {
@@ -119,6 +140,7 @@ fn parse_cli_from(args: &[String]) -> Result<CliConfig, String> {
     let mut host_target: Option<SocketAddr> = None;
     let mut host_media: Option<SocketAddr> = None;
     let mut host_source = HostSourceMode::Display;
+    let mut max_fps: Option<u32> = None;
     let mut trace_out: Option<PathBuf> = None;
     let mut flight_out: Option<PathBuf> = None;
     let mut bench_duration: Option<Duration> = None;
@@ -157,6 +179,17 @@ fn parse_cli_from(args: &[String]) -> Result<CliConfig, String> {
                         ));
                     }
                 }
+                i += 2;
+            }
+            "--max-fps" => {
+                let raw = next_flag_value(args, i, "--max-fps")?;
+                let parsed: u32 = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --max-fps {raw:?}: {e}"))?;
+                if parsed == 0 || parsed > 120 {
+                    return Err("--max-fps must be between 1 and 120".into());
+                }
+                max_fps = Some(parsed);
                 i += 2;
             }
             "--trace-out" => {
@@ -213,7 +246,8 @@ fn parse_cli_from(args: &[String]) -> Result<CliConfig, String> {
         || drive_input.is_some()
         || trace_out.is_some();
     let session = harness_requested.then(|| {
-        let mut cfg = SessionConfig::new(listen_addr.unwrap_or(HARNESS_DEFAULT_LISTEN));
+        let mut cfg = SessionConfig::new(listen_addr.unwrap_or(HARNESS_DEFAULT_LISTEN))
+            .with_receiver_video_capability(desktop_receiver_video_capability(max_fps));
         cfg.initial_host_target = host_target;
         cfg.initial_host_source = host_source;
         cfg.use_noop_injector = use_noop_injector;
@@ -666,6 +700,41 @@ mod tests {
         assert_eq!(
             session.listen_addr,
             "127.0.0.1:25000".parse().expect("addr")
+        );
+        assert_eq!(
+            session.receiver_video_capability,
+            Some(ReceiverVideoCapability::hevc_4k120())
+        );
+    }
+
+    #[test]
+    fn parse_cli_max_fps_advertises_ceiling_and_rejects_invalid_values() {
+        assert!(parse_cli_from(&s(&["--max-fps", "0"])).is_err());
+        assert!(parse_cli_from(&s(&["--max-fps", "121"])).is_err());
+        assert!(parse_cli_from(&s(&["--max-fps", "abc"])).is_err());
+
+        // Standalone seat mode: `--max-fps` alone does not open harness listeners.
+        let seat_cli = parse_cli_from(&s(&["--max-fps", "60"])).expect("seat --max-fps");
+        assert!(seat_cli.session.is_none());
+
+        let harness_60 = parse_cli_from(&s(&["--listen", "127.0.0.1:25000", "--max-fps", "60"]))
+            .expect("harness 60");
+        assert_eq!(
+            harness_60
+                .session
+                .expect("session")
+                .receiver_video_capability,
+            Some(ReceiverVideoCapability::hevc_4k60())
+        );
+
+        let harness_120 = parse_cli_from(&s(&["--listen", "127.0.0.1:25000", "--max-fps", "120"]))
+            .expect("harness 120");
+        assert_eq!(
+            harness_120
+                .session
+                .expect("session")
+                .receiver_video_capability,
+            Some(ReceiverVideoCapability::hevc_4k120())
         );
     }
 }
