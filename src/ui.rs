@@ -1666,14 +1666,14 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
                         .build(p.k)
                         .key("host-grant-screen-recording"),
                 )
-                .child(
+                .children(cfg!(target_os = "macos").then(||
                     Button::new("Relaunch app")
                         .variant(ButtonVariant::Neutral)
                         .on_press(|s: &mut ViewerState| {
                             s.relaunch_app();
                         })
                         .build(p.k)
-                        .key("host-relaunch-app"),
+                        .key("host-relaunch-app")),
                 ),
         );
     }
@@ -1907,15 +1907,15 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                         .build(p.k)
                         .key("kvm-grant-accessibility"),
                 )
-                .child(
+                .children(cfg!(target_os = "macos").then(|| {
                     Button::new("Reveal Agent in Finder")
                         .variant(ButtonVariant::Neutral)
                         .on_press(|s: &mut ViewerState| {
                             s.reveal_agent_in_finder();
                         })
                         .build(p.k)
-                        .key("kvm-reveal-finder"),
-                ),
+                        .key("kvm-reveal-finder")
+                })),
         );
     }
 
@@ -1981,7 +1981,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                     ),
             )
             .child(
-                text("Agent hotkeys: Ctrl+Opt+Shift+S sends focus to remote · Ctrl+Opt+Shift+Esc returns it here")
+                text(if cfg!(target_os = "macos") { "Ctrl+Opt+Shift+S to switch computers · Ctrl+Opt+Shift+Esc to return" } else { "Ctrl+Alt+Shift+S to switch computers · Ctrl+Alt+Shift+Esc to return" })
                     .key("seat-hotkeys")
                     .font(p.body())
                     .color(p.text())
@@ -2194,6 +2194,11 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
         .count();
     let summary_line = if missing_count == 0 {
         format!("{} has every permission it needs.", report.responsible_app)
+    } else if !cfg!(target_os = "macos") {
+        format!(
+            "Review the missing permissions below for {}.",
+            report.responsible_app
+        )
     } else {
         format!(
             "{} needs {missing_count} {}. Device Control (Accessibility) works straight away. Screen Recording and Full Disk Access work after a relaunch.",
@@ -2214,6 +2219,8 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
             "Agent connected (PID {}, generation {}) · app: {path}",
             desc.owner_pid, desc.owner_generation
         )
+    } else if !cfg!(target_os = "macos") {
+        "The agent is offline. These checks apply to this app only.".into()
     } else {
         format!(
             "Plugged-In Agent is offline ({}), so this shows a local check. Install Plugged-In Agent.app so one app keeps the mouse and keyboard permissions.",
@@ -2274,24 +2281,24 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
                                 .build(p.k)
                                 .key("onboarding-refresh"),
                         )
-                        .child(
+                        .children(cfg!(target_os = "macos").then(|| {
                             Button::new(reveal_label)
                                 .variant(ButtonVariant::Neutral)
                                 .on_press(|s: &mut ViewerState| {
                                     s.reveal_agent_in_finder();
                                 })
                                 .build(p.k)
-                                .key("onboarding-reveal-finder"),
-                        )
-                        .child(
+                                .key("onboarding-reveal-finder")
+                        }))
+                        .children(cfg!(target_os = "macos").then(|| {
                             Button::new("Relaunch app")
                                 .variant(ButtonVariant::Neutral)
                                 .on_press(|s: &mut ViewerState| {
                                     s.relaunch_app();
                                 })
                                 .build(p.k)
-                                .key("onboarding-relaunch"),
-                        ),
+                                .key("onboarding-relaunch")
+                        })),
                 ),
         );
 
@@ -2861,8 +2868,14 @@ mod tests {
                 kind
             );
         }
-        assert!(rt.find("onboarding-reveal-finder").is_some());
-        assert!(rt.find("onboarding-relaunch").is_some());
+        assert_eq!(
+            rt.find("onboarding-reveal-finder").is_some(),
+            cfg!(target_os = "macos")
+        );
+        assert_eq!(
+            rt.find("onboarding-relaunch").is_some(),
+            cfg!(target_os = "macos")
+        );
         assert!(rt.find("perm-grant-screen-recording").is_some());
 
         // Clicking Grant in fixture mode flips ScreenRecording to Granted.
