@@ -11,6 +11,7 @@
 //! budget, asynchronous DMA-BUF rejections are scoped and expire, and frames from a superseded
 //! surface generation are refused. See [`recovery`].
 
+pub mod audio_summary;
 mod convert;
 pub mod geometry;
 pub mod recovery;

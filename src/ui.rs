@@ -124,7 +124,7 @@ fn timing(ms: f64) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn sound_handle(
+pub(crate) fn sound_handle(
     state: &ViewerState,
 ) -> Option<std::sync::Arc<plugged_in_session::PinnedViewerHandle>> {
     state

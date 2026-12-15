@@ -4072,7 +4072,18 @@ impl ViewerState {
             return crate::link_hud::format_redacted_attempt_summary(&saved);
         }
         let input = self.redacted_attempt_summary_input();
-        crate::link_hud::format_redacted_attempt_summary(&input)
+        let summary = crate::link_hud::format_redacted_attempt_summary(&input);
+        #[cfg(target_os = "macos")]
+        if !self.is_fixture_scene
+            && self.status != ConnectionStatus::Disconnected
+            && let Some(audio) =
+                crate::ui::sound_handle(self).and_then(|handle| handle.audio_telemetry())
+        {
+            let mut summary = summary;
+            plugged_in_desktop_surface::audio_summary::append(&mut summary, &audio);
+            return summary;
+        }
+        summary
     }
 
     #[must_use]
