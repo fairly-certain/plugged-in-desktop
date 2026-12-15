@@ -13,8 +13,10 @@
 
 pub mod audio_summary;
 mod convert;
+pub mod cursor;
 pub mod geometry;
 pub mod recovery;
+pub mod wheel;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
