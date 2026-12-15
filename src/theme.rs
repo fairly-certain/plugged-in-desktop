@@ -28,6 +28,7 @@ pub(crate) const METRICS: Metrics = Metrics {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Paint {
+    dark: bool,
     pub(crate) k: &'static Kit,
 }
 
@@ -36,6 +37,7 @@ impl Paint {
     pub(crate) fn new(dark: bool) -> Self {
         Self {
             k: rune_theme_opencode::kit(dark),
+            dark,
         }
     }
 
@@ -69,19 +71,34 @@ impl Paint {
         self.k.c.text_muted
     }
 
+    // Rune mixes in linear light. Cap the luminance of light-mode status ink
+    // without changing the hue or washing out the background and border.
+    fn status(self, mut colors: StateColors) -> StateColors {
+        let luminance = colors.fg.luminance();
+        if !self.dark && luminance > 0.13 {
+            colors.fg = colors.fg.mix(Color::BLACK, 1.0 - 0.13 / luminance);
+        }
+        colors
+    }
+
     #[must_use]
     pub(crate) fn success(self) -> StateColors {
-        self.k.c.success
+        self.status(self.k.c.success)
     }
 
     #[must_use]
     pub(crate) fn warning(self) -> StateColors {
-        self.k.c.warning
+        self.status(self.k.c.warning)
+    }
+
+    #[must_use]
+    pub(crate) fn danger(self) -> StateColors {
+        self.status(self.k.c.danger)
     }
 
     #[must_use]
     pub(crate) fn info(self) -> StateColors {
-        self.k.c.info
+        self.status(self.k.c.info)
     }
 
     /// Muted badge colours for inactive states (idle carrier, idle stress).
@@ -119,5 +136,29 @@ impl Paint {
     #[must_use]
     pub(crate) fn mono_metric(self) -> TextStyle {
         self.k.ty.small_medium.lh(16.0)
+    }
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn status_text_has_contrast_on_cards_and_tinted_badges() {
+        for dark in [false, true] {
+            let p = Paint::new(dark);
+            for colors in [p.success(), p.warning(), p.danger(), p.info()] {
+                for base in [p.bg_panel(), p.bg_subtle()] {
+                    let bg = base.mix(colors.bg, colors.bg.a).luminance();
+                    let fg = colors.fg.luminance();
+                    let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+                    assert!(
+                        ratio >= 4.5,
+                        "dark={dark}, ink={}, contrast={ratio}",
+                        colors.fg.hex()
+                    );
+                }
+            }
+        }
     }
 }

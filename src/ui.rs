@@ -368,7 +368,7 @@ fn waterfall_lane(
         let fill = if breaches_cap(sample) {
             p.warning().fg
         } else if sample.active_stress_stage != StressStage::Idle {
-            p.k.c.danger.fg
+            p.danger().fg
         } else {
             color
         };
@@ -534,7 +534,9 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
             f64::from(us) / 1000.0
         }
     }
-    let breach_colors = if summary.cap_breaches == 0 {
+    let breach_colors = if summary.samples == 0 || !route.is_capped_recovery() {
+        p.neutral()
+    } else if summary.cap_breaches == 0 {
         p.success()
     } else {
         p.warning()
@@ -542,7 +544,7 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
     let stage_colors = if stress.stage == StressStage::Idle {
         p.neutral()
     } else {
-        p.k.c.danger
+        p.danger()
     };
 
     col()
@@ -559,11 +561,11 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
                 .items_center()
                 .flex_wrap()
                 .child(text("Link diagnostics").font(p.title()).color(p.text()))
-                .child(carrier_badge(route, p))
-                .children(relayed_pill(route, p))
                 .child(badge(
                     if summary.samples == 0 {
                         "Waiting for samples"
+                    } else if !route.is_capped_recovery() {
+                        "No relay limit"
                     } else if summary.cap_breaches == 0 {
                         "Within relay limits"
                     } else {
@@ -703,8 +705,6 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
             p,
         ))
         .child(badge(zc_label, zc_colors.fg, zc_colors.bg, p))
-        .child(carrier_badge(&t.route, p))
-        .children(relayed_pill(&t.route, p))
         .child(
             col()
                 .gap(2.0)
@@ -737,7 +737,7 @@ fn hardware_cursor_overlay(state: &ViewerState, p: Paint) -> Option<El> {
         CursorShape::ResizeLeftRight => (18.0, 6.0, 3.0, p.info().fg),
         CursorShape::ResizeUpDown => (6.0, 18.0, 3.0, p.info().fg),
         CursorShape::Crosshair => (16.0, 16.0, 3.0, p.success().fg),
-        CursorShape::NotAllowed => (14.0, 14.0, 7.0, p.k.c.danger.fg),
+        CursorShape::NotAllowed => (14.0, 14.0, 7.0, p.danger().fg),
         CursorShape::Wait => (14.0, 14.0, 7.0, p.warning().fg),
         CursorShape::PointingHand | CursorShape::OpenHand | CursorShape::ClosedHand => {
             (14.0, 14.0, 5.0, p.info().fg)
@@ -2418,10 +2418,19 @@ mod tests {
             state.show_hud = true;
             let mut rt = Runtime::new(state, view, (width, 800.0), Env::new(true, 1.0));
             rt.frame(0.0);
-            let toolbar = rt.presented("shell-top-bar").unwrap().0;
-            let picture = rt.presented("viewer-capture").unwrap().0;
-            let hud = rt.presented("hud-bar").unwrap().0;
-            let panel = rt.presented("waterfall-hud").unwrap().0;
+            let toolbar = rt
+                .presented("shell-top-bar")
+                .expect("visible shell-top-bar")
+                .0;
+            let picture = rt
+                .presented("viewer-capture")
+                .expect("visible viewer-capture")
+                .0;
+            let hud = rt.presented("hud-bar").expect("visible hud-bar").0;
+            let panel = rt
+                .presented("waterfall-hud")
+                .expect("visible waterfall-hud")
+                .0;
             assert!(hud[1] >= picture[1] && picture[1] >= toolbar[1] + toolbar[3]);
             assert!(panel[1] >= hud[1] + hud[3]);
         }

@@ -3835,7 +3835,7 @@ impl ViewerState {
             input_forwarding: true,
             input_events_sent: 1_240,
             input_events_sent_live: AtomicU64::new(1_240),
-            appearance: ColorScheme::Dark,
+            appearance: ColorScheme::System,
             listen_addr: None,
             is_fixture_scene: true,
             ..Self::default()
@@ -4124,6 +4124,7 @@ impl ViewerState {
     #[must_use]
     pub(crate) fn scene_connect() -> Self {
         Self {
+            appearance: ColorScheme::System,
             is_fixture_scene: true,
             ..Self::default()
         }
