@@ -547,7 +547,7 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
 
     col()
         .key("waterfall-hud")
-        .absolute(20.0, 124.0)
+        .absolute(8.0, if state.show_hud { 64.0 } else { 8.0 })
         .fill(p.bg_panel())
         .border(1.0, p.border())
         .radius(METRICS.radius)
@@ -688,7 +688,7 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
     row()
         .key("hud-bar")
         .inert()
-        .absolute(20.0, 68.0)
+        .absolute(8.0, 8.0)
         .fill(p.bg_panel())
         .border(1.0, p.border())
         .radius(METRICS.radius)
@@ -1129,17 +1129,10 @@ fn disconnected_view(state: &ViewerState, p: Paint) -> El {
         .child(card)
 }
 
-fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>, immersive: bool) -> El {
+fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
     if state.shows_disconnect_card() {
         return disconnected_view(state, p);
     }
-    if !immersive && state.show_hud && state.status != ConnectionStatus::Waiting {
-        overlays.push(floating_hud_overlay(state, p));
-    }
-    if !immersive && state.waterfall.visible && state.status != ConnectionStatus::Waiting {
-        overlays.push(waterfall_overlay(state, p));
-    }
-
     if state.status == ConnectionStatus::Waiting {
         return col()
             .key("viewer-waiting")
@@ -1288,6 +1281,21 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>, immersive:
 
     if immersive {
         return surface_box;
+    }
+
+    // Anchor the panels to the picture, below the wrapping toolbar and any banners.
+    // Keep them siblings of the input target so panel clicks never bubble to the host.
+    let mut surface_box = col()
+        .key("viewer-picture")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(surface_box);
+    if state.show_hud {
+        surface_box = surface_box.child(floating_hud_overlay(state, p));
+    }
+    if state.waterfall.visible {
+        surface_box = surface_box.child(waterfall_overlay(state, p));
     }
 
     // Banners sit above the canvas, in the flow. The canvas keeps its key, so it keeps the
@@ -1504,7 +1512,13 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
                 .radius(METRICS.radius)
                 .padding(METRICS.pad_card)
                 .child(seam_controls)
-                .child(vd_button),
+                .child(vd_button)
+                .children((!topo.virtual_display_supported).then(|| {
+                    text("This connection does not support a virtual display.")
+                        .font(p.body())
+                        .color(p.muted())
+                        .wrap()
+                })),
         )
         .child(
             el().key("topology-canvas")
@@ -2302,7 +2316,7 @@ fn scroll_body(key: &'static str, content: El) -> El {
 
 pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
     let p = Paint::new(is_dark(state, cx));
-    let mut overlays = Vec::new();
+    let overlays = Vec::new();
 
     let immersive = cx.is_full_screen()
         && state.tab == ShellTab::Viewer
@@ -2310,7 +2324,7 @@ pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
         && !state.shows_disconnect_card()
         && state.notice.is_none();
     let body = match state.tab {
-        ShellTab::Viewer => viewer_view(state, p, &mut overlays, immersive),
+        ShellTab::Viewer => viewer_view(state, p, immersive),
         ShellTab::Topology => topology_view(state, p),
         ShellTab::Peers => scroll_body("peers-scroll", peers_view(state, p)),
         ShellTab::Onboarding => scroll_body("onboarding-scroll", onboarding_view(state, p)),
@@ -2388,6 +2402,22 @@ mod tests {
         }
         assert_eq!(timing(0.01), "<0.1 ms");
         assert_eq!(timing(2.34), "2.3 ms");
+    }
+
+    #[test]
+    fn diagnostics_start_inside_the_picture_below_the_toolbar() {
+        for width in [760.0, 1280.0] {
+            let mut state = ViewerState::scene_viewer_relayed();
+            state.show_hud = true;
+            let mut rt = Runtime::new(state, view, (width, 800.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            let toolbar = rt.presented("shell-top-bar").unwrap().0;
+            let picture = rt.presented("viewer-capture").unwrap().0;
+            let hud = rt.presented("hud-bar").unwrap().0;
+            let panel = rt.presented("waterfall-hud").unwrap().0;
+            assert!(hud[1] >= picture[1] && picture[1] >= toolbar[1] + toolbar[3]);
+            assert!(panel[1] >= hud[1] + hud[3]);
+        }
     }
 
     type SceneCase = (&'static str, fn() -> ViewerState, &'static str);

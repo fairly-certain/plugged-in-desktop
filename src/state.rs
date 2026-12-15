@@ -5660,8 +5660,8 @@ mod tests {
         ] {
             assert!(!status.blocks_input() && status.has_stream());
         }
-        assert_eq!(ConnectionStatus::Reconnecting.label(), "RECONNECTING");
-        assert_eq!(ConnectionStatus::Disconnected.label(), "DISCONNECTED");
+        assert_eq!(ConnectionStatus::Reconnecting.label(), "Reconnecting");
+        assert_eq!(ConnectionStatus::Disconnected.label(), "Disconnected");
     }
 
     #[test]
