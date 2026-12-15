@@ -90,12 +90,12 @@ impl ConnectionStatus {
     #[must_use]
     pub(crate) const fn label(self) -> &'static str {
         match self {
-            Self::Waiting => "WAITING FOR PEER",
-            Self::Live => "LIVE HARDWARE STREAM",
-            Self::IdleSkipping => "IDLE 0.00 MBPS",
-            Self::Degraded => "FEC RECOVERY ACTIVE",
-            Self::Reconnecting => "RECONNECTING",
-            Self::Disconnected => "DISCONNECTED",
+            Self::Waiting => "Waiting for peer",
+            Self::Live => "Live",
+            Self::IdleSkipping => "Idle · screen unchanged",
+            Self::Degraded => "Recovering lost packets",
+            Self::Reconnecting => "Reconnecting",
+            Self::Disconnected => "Disconnected",
         }
     }
 

@@ -105,6 +105,12 @@ impl Paint {
         .lh(22.0)
     }
 
+    /// Body text with extra weight, for a banner's headline.
+    #[must_use]
+    pub(crate) fn body_strong(self) -> TextStyle {
+        self.k.ty.body_medium.lh(20.0)
+    }
+
     #[must_use]
     pub(crate) fn body(self) -> TextStyle {
         self.k.ty.body.lh(20.0)

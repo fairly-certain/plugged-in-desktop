@@ -113,6 +113,37 @@ fn badge(label: &str, fg: rune::Color, bg: rune::Color, p: Paint) -> El {
         .child(text(label).font(p.mono_metric()).color(fg))
 }
 
+/// A shortcut as the platform writes it: `⌘1` on macOS, `Ctrl+1` elsewhere. `handle_shortcut`
+/// and `local_shortcut` take Cmd on macOS and Ctrl elsewhere.
+fn shortcut(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
+}
+
+/// A shortcut that also takes Shift: `⇧⌘L` on macOS, `Ctrl+Shift+L` elsewhere.
+fn shift_shortcut(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⇧⌘{key}")
+    } else {
+        format!("Ctrl+Shift+{key}")
+    }
+}
+
+/// One line listing the shell's keyboard shortcuts, so they can be found without the source.
+fn shortcut_summary() -> String {
+    format!(
+        "Shortcuts: {} switch views · {} stream details · {} link diagnostics · {} save flight recorder · {} light or dark",
+        shortcut("1–4"),
+        shortcut("I"),
+        shift_shortcut("L"),
+        shift_shortcut("D"),
+        shortcut("T"),
+    )
+}
+
 fn timing(ms: f64) -> String {
     if !ms.is_finite() || ms <= 0.0 {
         "unavailable".into()
@@ -184,14 +215,14 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
     let t = &state.telemetry;
     let focus_remote = state.focus_is_remote();
     let focus_colors = if focus_remote { p.info() } else { p.success() };
-    let focus_label = if focus_remote {
-        "FOCUS: REMOTE"
+    let (focus_label, focus_a11y) = if focus_remote {
+        ("Focus: remote", "Keyboard and mouse focus: remote computer")
     } else {
-        "FOCUS: LOCAL"
+        ("Focus: local", "Keyboard and mouse focus: this computer")
     };
 
-    let mut tabs = row().gap(METRICS.gap_xs).items_center();
-    for &tab in ShellTab::ALL {
+    let mut tabs = row().gap(METRICS.gap_xs).items_center().flex_wrap();
+    for (index, &tab) in ShellTab::ALL.iter().enumerate() {
         let active = state.tab == tab;
         tabs = tabs.child(
             Button::new(tab.label())
@@ -202,25 +233,32 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
                 })
                 .on_press(move |s: &mut ViewerState| s.set_tab(tab))
                 .build(p.k)
-                .key(tab.key()),
+                .key(tab.key())
+                .help(format!(
+                    "{} ({})",
+                    tab.label(),
+                    shortcut(&(index + 1).to_string())
+                ))
+                .shortcut_hint(shortcut(&(index + 1).to_string())),
         );
     }
 
     #[cfg(target_os = "macos")]
     let (sound_button, sound_hint) = sound_controls(state, p).unwrap_or_default();
-    let bar = row()
-        .key("shell-top-bar")
-        .w_full()
+    // Two groups that wrap as a whole: navigation on the left, link status on the right.
+    // A narrow window moves the status group under the tabs instead of squeezing both.
+    let nav = row()
+        .key("shell-top-bar-nav")
         .items_center()
-        .fill(p.bg_panel())
-        .border(1.0, p.border())
-        .radius(METRICS.radius)
-        .px(METRICS.pad_card)
-        .py(8.0)
         .gap(METRICS.gap_md)
+        .flex_wrap()
         .child(text("Plugged-In").font(p.title()).color(p.text()))
-        .child(tabs)
-        .child(el().grow(1.0))
+        .child(tabs);
+    let status = row()
+        .key("shell-top-bar-status")
+        .items_center()
+        .gap(METRICS.gap_sm)
+        .flex_wrap()
         .children({
             #[cfg(target_os = "macos")]
             {
@@ -249,13 +287,30 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
         })
         .child(carrier_badge(&t.route, p))
         .children(relayed_pill(&t.route, p))
-        .child(badge(
-            &format!("RTT {}", timing(t.rtt_ms)),
-            p.text(),
-            p.bg_subtle(),
-            p,
-        ))
-        .child(badge(focus_label, focus_colors.fg, focus_colors.bg, p));
+        .child(
+            badge(
+                &format!("RTT {}", timing(t.rtt_ms)),
+                p.text(),
+                p.bg_subtle(),
+                p,
+            )
+            .label(format!("Round-trip time {}", timing(t.rtt_ms))),
+        )
+        .child(badge(focus_label, focus_colors.fg, focus_colors.bg, p).label(focus_a11y));
+    let bar = row()
+        .key("shell-top-bar")
+        .w_full()
+        .items_center()
+        .justify_between()
+        .flex_wrap()
+        .fill(p.bg_panel())
+        .border(1.0, p.border())
+        .radius(METRICS.radius)
+        .px(METRICS.pad_card)
+        .py(8.0)
+        .gap(METRICS.gap_sm)
+        .child(nav)
+        .child(status);
     #[cfg(target_os = "macos")]
     if let Some(hint) = sound_hint {
         return col().w_full().gap(METRICS.gap_xs).child(bar).child(hint);
@@ -336,43 +391,55 @@ fn waterfall_lane(
 
 /// Stress preset buttons + stop + flight-recorder bundle export.
 fn stress_controls(stage: StressStage, p: Paint) -> El {
-    let preset_button = |label: &'static str, key: &'static str, preset: StressPreset| {
-        let active = stage.as_str() == preset.as_str();
-        Button::new(label)
-            .variant(if active {
-                ButtonVariant::Contrast
-            } else {
-                ButtonVariant::Neutral
-            })
-            .on_press(move |s: &mut ViewerState| s.start_stress(preset))
-            .build(p.k)
-            .key(key)
-    };
+    let preset_button =
+        |label: &'static str, key: &'static str, hotkey: &'static str, preset: StressPreset| {
+            let active = stage.as_str() == preset.as_str();
+            Button::new(label)
+                .variant(if active {
+                    ButtonVariant::Contrast
+                } else {
+                    ButtonVariant::Neutral
+                })
+                .on_press(move |s: &mut ViewerState| s.start_stress(preset))
+                .build(p.k)
+                .key(key)
+                .help(format!(
+                    "Start the stress test ({})",
+                    shift_shortcut(hotkey)
+                ))
+                .shortcut_hint(shift_shortcut(hotkey))
+        };
     row()
         .key("stress-controls")
         .gap(METRICS.gap_sm)
         .items_center()
+        .flex_wrap()
         .child(preset_button(
             "Path roam",
             "stress-path-roam",
+            "R",
             StressPreset::PathRoam,
         ))
         .child(preset_button(
-            "Netem 2%",
+            "2% packet loss",
             "stress-netem-loss-2pct",
+            "N",
             StressPreset::NetemLoss2Pct,
         ))
         .child(preset_button(
-            "ABR sweep",
+            "Bitrate sweep",
             "stress-abr-keyframe-sweep",
+            "K",
             StressPreset::AbrKeyframeSweep,
         ))
         .child(
-            Button::new("Stop")
+            Button::new("Stop test")
                 .variant(ButtonVariant::Neutral)
                 .on_press(|s: &mut ViewerState| s.stop_stress())
                 .build(p.k)
-                .key("stress-stop"),
+                .key("stress-stop")
+                .help(format!("Stop the stress test ({})", shift_shortcut("X")))
+                .shortcut_hint(shift_shortcut("X")),
         )
         .child(
             Button::new("Export bundle")
@@ -381,7 +448,12 @@ fn stress_controls(stage: StressStage, p: Paint) -> El {
                     let _ = s.export_flight_bundle();
                 })
                 .build(p.k)
-                .key("flight-bundle-export"),
+                .key("flight-bundle-export")
+                .help(format!(
+                    "Export the flight-recorder bundle ({})",
+                    shift_shortcut("E")
+                ))
+                .shortcut_hint(shift_shortcut("E")),
         )
         .child(
             Button::new("Copy summary")
@@ -416,7 +488,7 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
     let t = &state.telemetry;
     let caps_line = if route.is_capped_recovery() {
         format!(
-            "Relay limits  {CAPPED_RECOVERY_MAX_MBPS:.1} Mbps · {CAPPED_RECOVERY_MAX_FPS:.0} fps"
+            "Relay limits: {CAPPED_RECOVERY_MAX_MBPS:.1} Mbps · {CAPPED_RECOVERY_MAX_FPS:.0} fps"
         )
     } else {
         "Relay limits off".into()
@@ -485,16 +557,17 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
             row()
                 .gap(METRICS.gap_sm)
                 .items_center()
-                .child(text("Waterfall & Stress").font(p.title()).color(p.text()))
+                .flex_wrap()
+                .child(text("Link diagnostics").font(p.title()).color(p.text()))
                 .child(carrier_badge(route, p))
                 .children(relayed_pill(route, p))
                 .child(badge(
                     if summary.samples == 0 {
-                        "WAITING"
+                        "Waiting for samples"
                     } else if summary.cap_breaches == 0 {
-                        "NO BREACH"
+                        "Within relay limits"
                     } else {
-                        "CAP BREACH"
+                        "Over relay limits"
                     },
                     breach_colors.fg,
                     breach_colors.bg,
@@ -502,7 +575,7 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
                 ))
                 .child(
                     badge(
-                        &format!("STRESS {}", stress.stage.as_str()),
+                        &format!("Stress test: {}", stress.stage.as_str()),
                         stage_colors.fg,
                         stage_colors.bg,
                         p,
@@ -510,7 +583,14 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
                     .key("stress-stage-badge"),
                 ),
         )
-        .child(text(caps_line).font(p.mono_metric()).color(p.muted()))
+        .child(
+            text(format!(
+                "{caps_line} · {} hides this panel",
+                shift_shortcut("L")
+            ))
+            .font(p.mono_metric())
+            .color(p.muted()),
+        )
         .child(
             row()
                 .gap(METRICS.gap_md)
@@ -577,11 +657,11 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
         ConnectionStatus::Disconnected => p.neutral(),
     };
     let zc_label = if t.frames_rendered == 0 {
-        "AWAITING FRAME"
+        "Waiting for first frame"
     } else if t.zero_copy {
-        "ZERO-COPY GPU"
+        "Zero-copy GPU"
     } else {
-        "GPU UPLOAD"
+        "GPU upload"
     };
     let zc_colors = if t.zero_copy {
         p.success()
@@ -591,7 +671,7 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
 
     let metrics_line = if t.has_stats {
         format!(
-            "{}×{} · {:.0} fps · {:.2} Mbps · Decode {} · GPU {} · FEC recovered {} · Input {}",
+            "{}×{} · {:.0} fps · {:.2} Mbps · Decode {} · GPU {} · FEC recovered {} · Input events {}",
             t.width,
             t.height,
             t.fps,
@@ -836,15 +916,15 @@ fn waiting_detail(state: &ViewerState) -> String {
             "view-only"
         };
         return format!(
-            "Connecting authorized {scope} screen session {} with {} over pinned QUIC (VO control + VI media).",
-            viewer.session_id, viewer.host_label
+            "Connecting to {}'s screen ({scope}, session {}) over a pinned QUIC link.",
+            viewer.host_label, viewer.session_id
         );
     }
     match &state.listen_addr {
         Some(addr) => format!(
-            "CLI harness listening for incoming screen + control on {addr}. Or share THIS machine's screen to another computer running the harness below:"
+            "Test harness: listening on {addr} for a shared screen. To share this computer's screen instead, use the controls below."
         ),
-        None => "Waiting for a screen session authorized by plugged-in-agent (seat.sock). No direct network listener is open.".to_owned(),
+        None => "Waiting for a screen session approved by plugged-in-agent. No network listener is open.".to_owned(),
     }
 }
 
@@ -915,8 +995,11 @@ fn reconnecting_banner(state: &ViewerState, p: Paint) -> Option<El> {
     Some(
         row()
             .key("viewer-reconnecting-banner")
+            .role("status")
+            .live_region(rune::LiveRegion::Polite)
             .w_full()
             .items_center()
+            .flex_wrap()
             .fill(colors.bg)
             .border(1.0, colors.fg)
             .radius(METRICS.radius)
@@ -925,7 +1008,7 @@ fn reconnecting_banner(state: &ViewerState, p: Paint) -> Option<El> {
             .gap(METRICS.gap_sm)
             .child(
                 text(reconnecting_headline(&state.reconnect))
-                    .font(p.mono_metric())
+                    .font(p.body_strong())
                     .color(colors.fg),
             )
             .child(
@@ -933,8 +1016,9 @@ fn reconnecting_banner(state: &ViewerState, p: Paint) -> Option<El> {
                     reconnecting_detail(&state.reconnect)
                         .unwrap_or_else(|| "Input is paused until the session is back.".to_owned()),
                 )
-                .font(p.mono_metric())
+                .font(p.body())
                 .color(p.text())
+                .wrap()
                 .grow(1.0),
             ),
     )
@@ -947,6 +1031,8 @@ fn relay_cap_banner(route: &LinkRoute, p: Paint) -> Option<El> {
     Some(
         row()
             .key("viewer-relay-cap-banner")
+            .role("status")
+            .live_region(rune::LiveRegion::Polite)
             .w_full()
             .items_center()
             .fill(colors.bg)
@@ -954,7 +1040,7 @@ fn relay_cap_banner(route: &LinkRoute, p: Paint) -> Option<El> {
             .radius(METRICS.radius)
             .px(METRICS.pad_card)
             .py(6.0)
-            .child(text(label).font(p.mono_metric()).color(colors.fg).grow(1.0)),
+            .child(text(label).font(p.body()).color(colors.fg).wrap().grow(1.0)),
     )
 }
 
@@ -982,7 +1068,9 @@ fn disconnected_view(state: &ViewerState, p: Paint) -> El {
         .child(
             text(disconnect_card_reason(reconnect))
                 .key("viewer-disconnect-reason")
-                .font(p.mono_metric())
+                .role("status")
+                .live_region(rune::LiveRegion::Polite)
+                .font(p.body())
                 .color(p.muted())
                 .wrap()
                 .w_full(),
@@ -991,9 +1079,10 @@ fn disconnected_view(state: &ViewerState, p: Paint) -> El {
             row()
                 .gap(METRICS.gap_sm)
                 .items_center()
+                .flex_wrap()
                 .child(
                     Button::new(if in_flight {
-                        "Reconnecting..."
+                        "Reconnecting…"
                     } else {
                         "Reconnect"
                     })
@@ -1062,16 +1151,18 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>, immersive:
             .padding(METRICS.pad_outer)
             .gap(METRICS.gap_md)
             .child(
-                text("Ready for remote display stream")
+                text("Waiting for a screen to view")
                     .font(p.title())
                     .color(p.text()),
             )
             .child(
                 text(waiting_detail(state))
-                .font(p.mono_metric())
-                .color(p.muted())
-                .wrap()
-                .w_full(),
+                    .role("status")
+                    .live_region(rune::LiveRegion::Polite)
+                    .font(p.body())
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
             )
             .child(share_host_controls_card(state, p))
             .child(
@@ -1088,7 +1179,8 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>, immersive:
                 ),
             )
             .child(
-                text("Zero-copy IOSurface (macOS) & Vulkan DMA-BUF + Nv12Renderer (Linux) armed. Press Cmd/Ctrl+1..4 to switch views, Cmd/Ctrl+I for HUD, Cmd/Ctrl+Shift+L for the waterfall & stress HUD, Cmd/Ctrl+Shift+D to dump flight recorder.")
+                text(shortcut_summary())
+                    .key("viewer-shortcuts")
                     .font(p.mono_metric())
                     .color(p.muted())
                     .wrap()
@@ -1216,6 +1308,16 @@ fn viewer_view(state: &ViewerState, p: Paint, overlays: &mut Vec<El>, immersive:
         .child(surface_box)
 }
 
+/// The edge's name as a sentence uses it.
+const fn edge_name(edge: Edge) -> &'static str {
+    match edge {
+        Edge::Left => "left",
+        Edge::Right => "right",
+        Edge::Top => "top",
+        Edge::Bottom => "bottom",
+    }
+}
+
 fn topology_view(state: &ViewerState, p: Paint) -> El {
     let topo = &state.topology;
     let (lw, lh) = topo.local_topology.bounding_size();
@@ -1248,12 +1350,16 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
         ),
     };
 
-    let mut seam_controls = row().gap(METRICS.gap_xs).items_center();
+    let mut seam_controls = row().gap(METRICS.gap_xs).items_center().flex_wrap().child(
+        text("Remote display joins on")
+            .font(p.body())
+            .color(p.muted()),
+    );
     for (edge, label, key) in [
-        (Edge::Left, "Left Seam", "seam-left"),
-        (Edge::Right, "Right Seam", "seam-right"),
-        (Edge::Top, "Top Seam", "seam-top"),
-        (Edge::Bottom, "Bottom Seam", "seam-bottom"),
+        (Edge::Left, "Left", "seam-left"),
+        (Edge::Right, "Right", "seam-right"),
+        (Edge::Top, "Top", "seam-top"),
+        (Edge::Bottom, "Bottom", "seam-bottom"),
     ] {
         seam_controls = seam_controls.child(
             Button::new(label)
@@ -1267,15 +1373,19 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
                     s.topology.remote_offset_px = [0.0, 0.0];
                 })
                 .build(p.k)
-                .key(key),
+                .key(key)
+                .help(format!(
+                    "Join the remote display on the {} edge",
+                    edge_name(edge)
+                )),
         );
     }
 
     let vd_active = topo.virtual_display_active;
     let vd_button = Button::new(if vd_active {
-        "Detach Virtual Display (Sidecar)"
+        "Detach virtual display (Sidecar)"
     } else {
-        "Enable Virtual Display (Sidecar)"
+        "Add virtual display (Sidecar)"
     })
     .variant(if vd_active {
         ButtonVariant::Contrast
@@ -1302,7 +1412,11 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
         .radius(METRICS.radius)
         .padding(12.0)
         .gap(4.0)
-        .child(text("LOCAL SEAT").font(p.mono_metric()).color(p.info().fg))
+        .child(
+            text("This computer")
+                .font(p.mono_metric())
+                .color(p.info().fg),
+        )
         .child(
             text(&topo.local_name)
                 .font(p.title())
@@ -1311,7 +1425,7 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
                 .w_full(),
         )
         .child(
-            text(format!("{lw}x{lh} logical"))
+            text(format!("{lw}×{lh} logical"))
                 .font(p.mono_metric())
                 .color(p.muted()),
         );
@@ -1350,9 +1464,9 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
         )
         .child(
             text(if vd_active {
-                "REMOTE + VIRTUAL DISPLAY"
+                "Remote + virtual display"
             } else {
-                "REMOTE DISPLAY (DRAG)"
+                "Remote display · drag to change edge"
             })
             .font(p.mono_metric())
             .color(p.success().fg),
@@ -1365,9 +1479,12 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
                 .w_full(),
         )
         .child(
-            text(format!("{rw}x{rh} · seam {:?}", topo.seam_edge))
-                .font(p.mono_metric())
-                .color(p.muted()),
+            text(format!(
+                "{rw}×{rh} · joined on the {} edge",
+                edge_name(topo.seam_edge)
+            ))
+            .font(p.mono_metric())
+            .color(p.muted()),
         );
 
     col()
@@ -1379,13 +1496,14 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
             row()
                 .w_full()
                 .items_center()
+                .justify_between()
+                .flex_wrap()
                 .gap(METRICS.gap_md)
                 .fill(p.bg_panel())
                 .border(1.0, p.border())
                 .radius(METRICS.radius)
                 .padding(METRICS.pad_card)
                 .child(seam_controls)
-                .child(el().grow(1.0))
                 .child(vd_button),
         )
         .child(
@@ -1401,7 +1519,11 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
 }
 
 fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
-    let mut source_row = row().gap(METRICS.gap_xs).items_center();
+    let mut source_row = row()
+        .gap(METRICS.gap_xs)
+        .items_center()
+        .flex_wrap()
+        .child(text("Source").font(p.body()).color(p.muted()));
     for mode in [
         HostSourceMode::Display,
         HostSourceMode::Virtual,
@@ -1432,10 +1554,11 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
     let connect_row = row()
         .w_full()
         .gap(METRICS.gap_sm)
-        .items_center()
+        .items_end()
+        .flex_wrap()
         .child(
             TextInput::new(&state.peer_addr_input)
-                .label("Peer Viewer Address")
+                .label("Viewer address")
                 .placeholder("e.g. 192.168.0.65:24940")
                 .width(Some(280.0))
                 .on_edit(|s: &mut ViewerState| &mut s.peer_addr_input)
@@ -1444,9 +1567,9 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
         )
         .child(
             Button::new(if state.host_streaming {
-                "Restart Sharing"
+                "Restart sharing"
             } else {
-                "Start Sharing"
+                "Start sharing"
             })
             .variant(ButtonVariant::Contrast)
             .on_press(|s: &mut ViewerState| {
@@ -1456,7 +1579,7 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
             .key("host-start-sharing"),
         )
         .child(
-            Button::new("Stop Sharing")
+            Button::new("Stop sharing")
                 .variant(ButtonVariant::Neutral)
                 .disabled(!state.host_streaming)
                 .on_press(|s: &mut ViewerState| {
@@ -1470,12 +1593,12 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
         status.clone()
     } else if let Some(ref target) = state.host_target {
         if state.host_streaming {
-            format!("Sharing {} -> {target}", state.host_source.label())
+            format!("Sharing {} with {target}", state.host_source.label())
         } else {
-            format!("Host sharing stopped ({target})")
+            format!("Sharing with {target} stopped")
         }
     } else {
-        "Direct sharing is a CLI harness feature: enter the peer's --listen <ip:port> and click Start Sharing (works Mac <-> Linux in either direction).".into()
+        "Direct sharing is for the test harness. Enter the address the viewer passed to --listen (ip:port), then choose Start sharing. Works from Mac to Linux and back.".into()
     };
 
     let mut card = col()
@@ -1487,7 +1610,7 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
         .padding(METRICS.pad_card)
         .gap(METRICS.gap_sm)
         .child(
-            text("Share This Screen & Allow Remote Control")
+            text("Share this screen and allow remote control")
                 .font(p.title())
                 .color(p.text()),
         );
@@ -1504,6 +1627,7 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
                 .key("host-screen-recording-banner")
                 .w_full()
                 .items_center()
+                .flex_wrap()
                 .fill(warn.bg)
                 .border(1.0, p.border())
                 .radius(METRICS.radius)
@@ -1511,7 +1635,7 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
                 .gap(METRICS.gap_sm)
                 .child(
                     text(format!(
-                        "Screen Recording permission needed for {} to share your display. Enable it in System Settings, then relaunch.",
+                        "{} needs Screen Recording permission to share your display. Allow it in System Settings, then relaunch.",
                         state.permissions.responsible_app
                     ))
                     .font(p.mono_metric())
@@ -1529,7 +1653,7 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
                         .key("host-grant-screen-recording"),
                 )
                 .child(
-                    Button::new("Relaunch App")
+                    Button::new("Relaunch app")
                         .variant(ButtonVariant::Neutral)
                         .on_press(|s: &mut ViewerState| {
                             s.relaunch_app();
@@ -1542,7 +1666,10 @@ fn share_host_controls_card(state: &ViewerState, p: Paint) -> El {
 
     card.child(source_row).child(connect_row).child(
         text(status_line)
-            .font(p.mono_metric())
+            .key("host-share-status")
+            .role("status")
+            .live_region(rune::LiveRegion::Polite)
+            .font(p.body())
             .color(p.muted())
             .wrap()
             .w_full(),
@@ -1555,14 +1682,14 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
     let focus_remote = state.focus_is_remote();
 
     let (status_label, status_colors) = if !state.seat_agent_connected {
-        ("AGENT OFFLINE", p.warning())
+        ("Agent offline", p.warning())
     } else if let Some(sess) = active {
         if sess.connected && sess.focus_remote {
-            ("REMOTE FOCUS", p.info())
+            ("Focus on remote", p.info())
         } else if sess.connected {
-            ("KVM LINKED", p.success())
+            ("Linked", p.success())
         } else {
-            ("KVM ARMED", p.warning())
+            ("Waiting for peer", p.warning())
         }
     } else if state
         .seat_descriptor
@@ -1570,9 +1697,9 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
         .is_some_and(|d| d.readiness == SeatReadiness::NeedsConsent)
         || missing_ax
     {
-        ("NEEDS PERMISSION", p.warning())
+        ("Needs permission", p.warning())
     } else {
-        ("AGENT READY", p.success())
+        ("Agent ready", p.success())
     };
 
     let mut card = col()
@@ -1589,7 +1716,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                 .items_center()
                 .gap(METRICS.gap_sm)
                 .child(
-                    text("Mouse & Keyboard Sharing (Single-Owner Plugged-In Agent)")
+                    text("Mouse and keyboard sharing")
                         .font(p.title())
                         .color(p.text())
                         .grow(1.0),
@@ -1614,6 +1741,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                     .key("seat-agent-offline-banner")
                     .w_full()
                     .items_center()
+                    .flex_wrap()
                     .fill(warn.bg)
                     .border(1.0, p.border())
                     .radius(METRICS.radius)
@@ -1622,9 +1750,10 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                     .child(
                         col()
                             .grow(1.0)
+                            .min_w(240.0)
                             .gap(4.0)
                             .child(
-                                text("Plugged-In Agent is not running — Plugged-In.app operates as a pure seat.sock client and will not spawn a competing CGEventTap/uinput controller.")
+                                text("Plugged-In Agent is not running. This app only talks to the agent, so it never takes over the keyboard and mouse itself.")
                                     .font(p.body())
                                     .color(warn.fg)
                                     .wrap()
@@ -1632,7 +1761,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                             )
                             .child(
                                 text(format!(
-                                    "{install_hint} Expected socket: {} ({err_detail})",
+                                    "{install_hint} Expected socket: {} ({err_detail}).",
                                     state.seat_socket_path
                                 ))
                                 .font(p.mono_metric())
@@ -1642,7 +1771,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                             ),
                     )
                     .child(
-                        Button::new("Retry Connection")
+                        Button::new("Retry")
                             .variant(ButtonVariant::Contrast)
                             .on_press(|s: &mut ViewerState| {
                                 s.refresh_seat();
@@ -1658,15 +1787,15 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
         let (tw, th) = desc.topology.bounding_size();
         card = card.child(
             text(format!(
-                "Agent: {} ({}) · PID {} gen {} · Readiness: {} · Responsible App: {} · Display: {}x{}",
+                "Agent on {} ({}) · {} · permissions held by {} · display {}×{} · PID {}, generation {}",
                 desc.host_name,
                 desc.os,
-                desc.owner_pid,
-                desc.owner_generation,
                 desc.readiness.label(),
                 desc.permissions.responsible_app,
                 tw,
                 th,
+                desc.owner_pid,
+                desc.owner_generation,
             ))
             .font(p.mono_metric())
             .color(p.muted())
@@ -1681,7 +1810,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
             };
             let title = if screen.role == "host" {
                 format!(
-                    "Screen being viewed by {} ({} · {}x{} · {} frames · {:.1} Mbps{})",
+                    "{} is viewing this screen ({} · {}×{} · {} frames · {:.1} Mbps{})",
                     screen.peer_label,
                     screen.source_mode,
                     screen.width,
@@ -1702,6 +1831,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                     .key("seat-active-screen-banner")
                     .w_full()
                     .items_center()
+                    .flex_wrap()
                     .fill(accent.bg)
                     .border(1.0, p.border())
                     .radius(METRICS.radius)
@@ -1715,7 +1845,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                             .grow(1.0),
                     )
                     .child(
-                        Button::new("Stop Screen Share")
+                        Button::new("Stop screen share")
                             .variant(ButtonVariant::Contrast)
                             .on_press(|s: &mut ViewerState| {
                                 s.stop_seat_screen_session();
@@ -1741,6 +1871,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                 .key("kvm-accessibility-banner")
                 .w_full()
                 .items_center()
+                .flex_wrap()
                 .fill(warn.bg)
                 .border(1.0, p.border())
                 .radius(METRICS.radius)
@@ -1776,12 +1907,16 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
 
     if let Some(sess) = active {
         let can_toggle_focus = sess.role == "sender" && sess.connected;
-        let peer_addr = sess.peer_addr.as_deref().unwrap_or("handshaking...");
+        let peer_addr = sess.peer_addr.as_deref().unwrap_or("connecting…");
         card = card
             .child(
                 text(format!(
-                    "Active Session {}: role={} | peer={} ({peer_addr}) | edge={:?} | local={}",
-                    sess.session_id, sess.role, sess.peer_label, sess.edge, sess.local_addr,
+                    "Session {} · {} with {} ({peer_addr}) · {} edge · local {}",
+                    sess.session_id,
+                    sess.role,
+                    sess.peer_label,
+                    edge_name(sess.edge),
+                    sess.local_addr,
                 ))
                 .font(p.body())
                 .color(p.text())
@@ -1793,11 +1928,12 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                     .w_full()
                     .gap(METRICS.gap_sm)
                     .items_center()
+                    .flex_wrap()
                     .child(
                         Button::new(if focus_remote {
-                            "Return Focus to Local"
+                            "Return focus to this computer"
                         } else {
-                            "Route Focus to Remote"
+                            "Send focus to remote"
                         })
                         .variant(if focus_remote {
                             ButtonVariant::Contrast
@@ -1812,7 +1948,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                         .key("peers-toggle-focus"),
                     )
                     .child(
-                        Button::new("Stop Session")
+                        Button::new("Stop session")
                             .variant(ButtonVariant::Contrast)
                             .on_press(|s: &mut ViewerState| {
                                 s.stop_seat_session();
@@ -1821,7 +1957,7 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                             .key("seat-stop-session"),
                     )
                     .child(
-                        Button::new("Refresh Seat")
+                        Button::new("Refresh")
                             .variant(ButtonVariant::Neutral)
                             .on_press(|s: &mut ViewerState| {
                                 s.refresh_seat();
@@ -1831,8 +1967,16 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                     ),
             )
             .child(
+                text("Agent hotkeys: Ctrl+Opt+Shift+S sends focus to remote · Ctrl+Opt+Shift+Esc returns it here")
+                    .key("seat-hotkeys")
+                    .font(p.body())
+                    .color(p.text())
+                    .wrap()
+                    .w_full(),
+            )
+            .child(
                 text(format!(
-                    "Metrics: forwarded={} | injected={} | clipboard={} | wakeup+send P50={}µs P99={}µs | return-dead P50={}µs · Hotkeys: Ctrl+Opt+Shift+S (remote) · Ctrl+Opt+Shift+Esc (local)",
+                    "Events forwarded {} · injected {} · clipboard offers {} · wake and send p50 {} µs, p99 {} µs · return dead time p50 {} µs",
                     sess.events_forwarded,
                     sess.events_injected,
                     sess.clipboard_offers,
@@ -1852,14 +1996,14 @@ fn kvm_mouse_sharing_card(state: &ViewerState, p: Paint) -> El {
                 .items_center()
                 .gap(METRICS.gap_sm)
                 .child(
-                    text("No active KVM session on this seat. Initiate 1-click Mouse & Keyboard Sharing from Somewhere (swd) or any local seat.sock controller.")
+                    text("No mouse and keyboard session yet. Start one from Somewhere or another seat.sock controller.")
                         .font(p.mono_metric())
                         .color(p.muted())
                         .wrap()
                         .grow(1.0),
                 )
                 .child(
-                    Button::new("Refresh Seat")
+                    Button::new("Refresh")
                         .variant(ButtonVariant::Neutral)
                         .on_press(|s: &mut ViewerState| {
                             s.refresh_seat();
@@ -1877,7 +2021,7 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
     let t = &state.telemetry;
     let host_abr = if state.host_streaming && t.fec_group_size > 0 {
         format!(
-            " | Host target {} kbps (FEC group {})",
+            " · host target {} kbps, FEC group {}",
             t.abr_target_kbps, t.fec_group_size
         )
     } else {
@@ -1900,13 +2044,13 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                 .padding(METRICS.pad_card)
                 .gap(METRICS.gap_sm)
                 .child(
-                    text("Active Video Link & Input-Over-Video Controls")
+                    text("Video link and remote input")
                         .font(p.title())
                         .color(p.text()),
                 )
                 .child(
                     text(format!(
-                        "Peer: {} | Transport: {} | RTT: {} | Input-over-video sent: {}{host_abr}",
+                        "Peer {} · {} · round trip {} · input events sent {}{host_abr}",
                         t.peer_label,
                         t.transport_label,
                         timing(t.rtt_ms),
@@ -1920,11 +2064,12 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                 .child(
                     row()
                         .gap(METRICS.gap_sm)
+                        .flex_wrap()
                         .child(
                             Button::new(if state.input_forwarding {
-                                "Input-Over-Video: ON"
+                                "Remote input: on"
                             } else {
-                                "Input-Over-Video: OFF"
+                                "Remote input: off"
                             })
                             .variant(ButtonVariant::Neutral)
                             .on_press(|s: &mut ViewerState| {
@@ -1932,10 +2077,13 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                                 s.set_input_forwarding(next);
                             })
                             .build(p.k)
-                            .key("peers-toggle-input"),
+                            .key("peers-toggle-input")
+                            .help(
+                                "Send this computer's keyboard and mouse to the remote screen over the video link",
+                            ),
                         )
                         .child(
-                            Button::new("Force Recovery IDR")
+                            Button::new("Request keyframe")
                                 .variant(ButtonVariant::Neutral)
                                 .on_press(|s: &mut ViewerState| {
                                     if let Some(sess) = &s.session {
@@ -1943,7 +2091,8 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
                                     }
                                 })
                                 .build(p.k)
-                                .key("peers-force-idr"),
+                                .key("peers-force-idr")
+                                .help("Ask the host for a full keyframe to repair a broken picture"),
                         ),
                 ),
         )
@@ -1952,15 +2101,15 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
 fn permission_entry_row(entry: &PermissionEntry, p: Paint) -> El {
     let kind = entry.kind;
     let (pill_label, colors) = match entry.status {
-        PermissionStatus::Granted => ("GRANTED", p.success()),
-        PermissionStatus::Missing => ("ACTION NEEDED", p.warning()),
-        PermissionStatus::NotApplicable => ("N/A", p.info()),
+        PermissionStatus::Granted => ("Allowed", p.success()),
+        PermissionStatus::Missing => ("Needs action", p.warning()),
+        PermissionStatus::NotApplicable => ("Not needed here", p.neutral()),
     };
 
     let mut badges = row().gap(METRICS.gap_xs).items_center();
     if entry.requires_relaunch && entry.status.is_missing() {
         let info = p.info();
-        badges = badges.child(badge("RELAUNCH AFTER GRANT", info.fg, info.bg, p));
+        badges = badges.child(badge("Relaunch after allowing", info.fg, info.bg, p));
     }
     badges = badges.child(badge(pill_label, colors.fg, colors.bg, p));
 
@@ -1999,6 +2148,7 @@ fn permission_entry_row(entry: &PermissionEntry, p: Paint) -> El {
                     row()
                         .w_full()
                         .items_center()
+                        .flex_wrap()
                         .gap(METRICS.gap_sm)
                         .child(text(entry.title()).font(p.title()).color(p.text()))
                         .child(badges),
@@ -2029,14 +2179,16 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
         .filter(|e| e.status.is_missing())
         .count();
     let summary_line = if missing_count == 0 {
-        format!(
-            "All declared OS permissions are ready for {}.",
-            report.responsible_app
-        )
+        format!("{} has every permission it needs.", report.responsible_app)
     } else {
         format!(
-            "Responsible app: {} · {} permission(s) need attention. Device Control / Accessibility takes effect immediately; Screen Recording and Full Disk Access take effect after relaunch.",
-            report.responsible_app, missing_count
+            "{} needs {missing_count} {}. Device Control (Accessibility) works straight away. Screen Recording and Full Disk Access work after a relaunch.",
+            report.responsible_app,
+            if missing_count == 1 {
+                "permission"
+            } else {
+                "permissions"
+            },
         )
     };
     let bundle_line = if let Some(ref desc) = state.seat_descriptor {
@@ -2045,12 +2197,12 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
             .as_deref()
             .unwrap_or("(CLI / user service)");
         format!(
-            "Single-owner agent connected (PID {}, gen {}) · Bundle: {path}",
+            "Agent connected (PID {}, generation {}) · app: {path}",
             desc.owner_pid, desc.owner_generation
         )
     } else {
         format!(
-            "Plugged-In Agent offline ({}) — showing local probe. Install Plugged-In Agent.app so one permanent TCC identity owns mouse & keyboard control.",
+            "Plugged-In Agent is offline ({}), so this shows a local check. Install Plugged-In Agent.app so one app keeps the mouse and keyboard permissions.",
             state.seat_socket_path
         )
     };
@@ -2074,12 +2226,15 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
                 .padding(METRICS.pad_card)
                 .gap(METRICS.gap_sm)
                 .child(
-                    text(format!("Unified OS Permissions · {}", report.os_label))
+                    text(format!("Permissions · {}", report.os_label))
                         .font(p.title())
                         .color(p.text()),
                 )
                 .child(
                     text(summary_line)
+                        .key("onboarding-summary")
+                        .role("status")
+                        .live_region(rune::LiveRegion::Polite)
                         .font(p.body())
                         .color(p.text())
                         .wrap()
@@ -2095,8 +2250,9 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
                 .child(
                     row()
                         .gap(METRICS.gap_sm)
+                        .flex_wrap()
                         .child(
-                            Button::new("Refresh Status")
+                            Button::new("Refresh")
                                 .variant(ButtonVariant::Contrast)
                                 .on_press(|s: &mut ViewerState| {
                                     s.refresh_seat();
@@ -2114,7 +2270,7 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
                                 .key("onboarding-reveal-finder"),
                         )
                         .child(
-                            Button::new("Relaunch App")
+                            Button::new("Relaunch app")
                                 .variant(ButtonVariant::Neutral)
                                 .on_press(|s: &mut ViewerState| {
                                     s.relaunch_app();
@@ -2132,6 +2288,18 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
     view_col
 }
 
+/// A card stack that scrolls when the window is shorter than its content, instead of
+/// pushing the notice bar and the lower cards out of the window.
+fn scroll_body(key: &'static str, content: El) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec::default())
+        .child(content)
+}
+
 pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
     let p = Paint::new(is_dark(state, cx));
     let mut overlays = Vec::new();
@@ -2144,8 +2312,8 @@ pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
     let body = match state.tab {
         ShellTab::Viewer => viewer_view(state, p, &mut overlays, immersive),
         ShellTab::Topology => topology_view(state, p),
-        ShellTab::Peers => peers_view(state, p),
-        ShellTab::Onboarding => onboarding_view(state, p),
+        ShellTab::Peers => scroll_body("peers-scroll", peers_view(state, p)),
+        ShellTab::Onboarding => scroll_body("onboarding-scroll", onboarding_view(state, p)),
     };
 
     if immersive {
@@ -2175,6 +2343,8 @@ pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
         root = root.child(
             row()
                 .key("shell-notice-bar")
+                .role("status")
+                .live_region(rune::LiveRegion::Polite)
                 .w_full()
                 .items_center()
                 .fill(p.bg_panel())
@@ -2185,8 +2355,9 @@ pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
                 .gap(METRICS.gap_sm)
                 .child(
                     text(notice.as_str())
-                        .font(p.mono_metric())
+                        .font(p.body())
                         .color(p.text())
+                        .wrap()
                         .grow(1.0),
                 )
                 .child(
