@@ -21,11 +21,11 @@ MIXED = [
     dict(READY[1], actions=["scroll-into-view"]),
     {
         "role": "status",
-        "name": "View Screen on maybe. Monitor · Consent needed. Approve capture on the peer.",
+        "name": "View Screen on maybe. Monitor · Approve screen sharing on the other computer.",
     },
     {
         "role": "status",
-        "name": "Sidecar Display on maybe. Sidecar · Host reports ready",
+        "name": "Sidecar Display on maybe. Extra display · Host reports ready",
     },
 ]
 LIVE = [

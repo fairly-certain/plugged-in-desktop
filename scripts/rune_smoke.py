@@ -81,9 +81,9 @@ def mixed(tree):
     )
     statuses = {n.get("name") for n in tree.nodes if n.get("role") == "status"}
     require(
-        "View Screen on maybe. Monitor · Consent needed. Approve capture on the peer."
+        "View Screen on maybe. Monitor · Approve screen sharing on the other computer."
         in statuses
-        and "Sidecar Display on maybe. Sidecar · Host reports ready" in statuses,
+        and "Sidecar Display on maybe. Extra display · Host reports ready" in statuses,
         "missing_source_reasons",
     )
     return tree.button(SIDECAR)
