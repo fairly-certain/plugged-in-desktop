@@ -39,7 +39,10 @@ idle you can still grant sound for the next approved share.
 
 This preview needs a direct Quinn connection, the updated Linux agent,
 PipeWire, `pw-record`, `pactl`, `stdbuf`, Zenity and Opus. The Mac
-installer bundles and signs Homebrew Opus when available.
+installer bundles and signs Homebrew Opus when available. On Linux,
+`bash scripts/install-linux.sh` installs missing build dependencies
+(`libpipewire-0.3-dev`, `pkg-config`, Wayland/X11 dev headers) and
+installs `~/.local/bin/plugged-in-desktop`.
 
 ## Desktop fixture smoke test
 
