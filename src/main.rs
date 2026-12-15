@@ -72,6 +72,7 @@ struct CliConfig {
     flight_out: Option<PathBuf>,
     bench_duration: Option<Duration>,
     drive_input: Option<DriveWorkload>,
+    no_hud: bool,
 }
 
 /// Harness default listen address, used only when another harness flag opts in without `--listen`.
@@ -83,7 +84,7 @@ const USAGE: &str = "Usage: plugged-in-desktop \
 [--source display|virtual|synthetic] \
 [--trace-out <path.jsonl>] [--flight-out <path.jsonl>] \
 [--bench-duration <secs>] [--drive-input rapid_mouse_sweep|burst_scroll_and_type] \
-[--noop-injector]";
+[--noop-injector] [--no-hud]";
 
 fn is_headless_cli() -> bool {
     std::env::args().skip(1).any(|arg| {
@@ -123,6 +124,7 @@ fn parse_cli_from(args: &[String]) -> Result<CliConfig, String> {
     let mut bench_duration: Option<Duration> = None;
     let mut drive_input: Option<DriveWorkload> = None;
     let mut use_noop_injector = false;
+    let mut no_hud = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -187,6 +189,10 @@ fn parse_cli_from(args: &[String]) -> Result<CliConfig, String> {
                 use_noop_injector = true;
                 i += 1;
             }
+            "--no-hud" => {
+                no_hud = true;
+                i += 1;
+            }
             other => {
                 return Err(format!("unknown flag {other:?}"));
             }
@@ -228,6 +234,7 @@ fn parse_cli_from(args: &[String]) -> Result<CliConfig, String> {
         flight_out,
         bench_duration,
         drive_input,
+        no_hud,
     })
 }
 
@@ -503,6 +510,7 @@ fn main() {
         handle,
     );
 
+    let show_hud = !cli.no_hud;
     app.init(move || {
         ViewerState::live(
             surface,
@@ -512,6 +520,7 @@ fn main() {
             flight_out,
             session,
         )
+        .with_show_hud(show_hud)
     })
     .run();
 }
@@ -636,5 +645,27 @@ mod tests {
         let cli = parse_cli_from(&s(&["--bench-duration", "1"])).expect("bench");
         let session = cli.session.expect("bench needs the harness session");
         assert_eq!(session.listen_addr, HARNESS_DEFAULT_LISTEN);
+    }
+
+    #[test]
+    fn parse_cli_no_hud_works_in_seat_and_harness_modes() {
+        let default_cli = parse_cli_from(&[]).expect("default CLI");
+        assert!(!default_cli.no_hud);
+        assert!(default_cli.session.is_none());
+
+        // Standalone seat mode: `--no-hud` must not open any listener.
+        let seat_cli = parse_cli_from(&s(&["--no-hud"])).expect("seat --no-hud");
+        assert!(seat_cli.no_hud);
+        assert!(seat_cli.session.is_none());
+
+        // Explicit CLI harness mode: `--no-hud` combines cleanly with `--listen`.
+        let harness_cli =
+            parse_cli_from(&s(&["--listen", "127.0.0.1:25000", "--no-hud"])).expect("harness");
+        assert!(harness_cli.no_hud);
+        let session = harness_cli.session.expect("harness session");
+        assert_eq!(
+            session.listen_addr,
+            "127.0.0.1:25000".parse().expect("addr")
+        );
     }
 }

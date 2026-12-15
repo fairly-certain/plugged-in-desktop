@@ -3075,6 +3075,12 @@ impl ViewerState {
     }
 
     #[must_use]
+    pub(crate) fn with_show_hud(mut self, show_hud: bool) -> Self {
+        self.show_hud = show_hud;
+        self
+    }
+
+    #[must_use]
     pub(crate) fn active_seat_session(&self) -> Option<&ActiveSeatSession> {
         self.seat_descriptor
             .as_ref()
