@@ -10,6 +10,10 @@
 - Preserve zero-copy GPU presentation and `CAFrameRateRange` 120 Hz ProMotion cadence on macOS (`present_call_to_vsync max <= 8.5 ms` on 120 Hz displays).
 - Keep cross-platform compilation warning-free on both Linux and macOS (`cargo clippy --workspace --all-targets -- -D warnings`). Gate macOS-only RT tap helpers cleanly instead of leaving Linux `dead_code` warnings.
 
+## Local Rust Builds (Ohm)
+- Use `cargo +ohm` (or `CARGO="cargo +ohm" make check` / `RUSTUP_TOOLCHAIN=ohm make check`) for local development `check`, `clippy`, `fmt`, and `test` loops (`kache` has been removed globally; `CARGO_BUILD_BUILD_DIR=~/.cache/ohm-build-dir` is shared across checkouts).
+- Use stock `cargo` (`1.100.0`) for release builds (`scripts/install-macos.sh`, `~/.local/bin/plugged-in-desktop`) and CI.
+
 ## Installs & Signing
 - On macOS, install `/Applications/Plugged-In.app` via `scripts/install-macos.sh` with `CODESIGN_IDENTITY="Apple Development: ratmreilly@gmail.com (9769Q2AJ9M)"` (Team `T28GRFP54C`), then verify with `codesign --verify --deep --strict --verbose=2 /Applications/Plugged-In.app` and `../plugged-in/scripts/check-macos-codesign-contract.py --verify-installed`.
 - On Linux, run `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` with `LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu` and `RUST_MIN_STACK=8388608` before installing to `~/.local/bin/plugged-in-desktop`.
