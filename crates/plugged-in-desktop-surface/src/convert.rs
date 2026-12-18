@@ -152,6 +152,113 @@ pub(crate) fn p422_10_to_bgra(planes: Nv12PlanesRef<'_>) -> Result<Vec<u8>, Stri
     Ok(out)
 }
 
+/// Normalised BT.709 luma in `0.0..=1.0` from one 8-bit sample.
+#[inline]
+fn luma8(sample: u8, matrix: ColorMatrix) -> f32 {
+    match matrix {
+        ColorMatrix::Bt709Full => f32::from(sample) / 255.0,
+        ColorMatrix::Bt709Video => (f32::from(sample) - 16.0).clamp(0.0, 219.0) / 219.0,
+    }
+}
+
+/// Normalised BT.709 chroma centred on `0.0` from one 8-bit sample.
+#[inline]
+fn chroma8(sample: u8, matrix: ColorMatrix) -> f32 {
+    match matrix {
+        ColorMatrix::Bt709Full => f32::from(sample) / 255.0 - 0.5,
+        ColorMatrix::Bt709Video => (f32::from(sample) - 128.0) / 224.0,
+    }
+}
+
+/// Convert 8-bit 4:4:4 biplanar `P444_8` (`'444f'`) planes to tightly packed BGRA8
+/// (`width * height * 4` bytes, alpha 255) using the BT.709 matrix in `planes.matrix`.
+pub(crate) fn p444_8_to_bgra(planes: Nv12PlanesRef<'_>) -> Result<Vec<u8>, String> {
+    if planes.pixel_format != PixelFormat::P444_8 {
+        return Err(format!(
+            "P444_8 CPU conversion got {:?} planes",
+            planes.pixel_format
+        ));
+    }
+    let width = usize::try_from(planes.width)
+        .map_err(|_| format!("P444_8 width {} exceeds usize", planes.width))?;
+    let height = usize::try_from(planes.height)
+        .map_err(|_| format!("P444_8 height {} exceeds usize", planes.height))?;
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "P444_8 CPU conversion requires positive dimensions, got {}x{}",
+            planes.width, planes.height
+        ));
+    }
+    let y_row_bytes = width;
+    let uv_row_bytes = width.checked_mul(2).ok_or_else(|| {
+        format!(
+            "P444_8 chroma row size overflows for {}x{}",
+            planes.width, planes.height
+        )
+    })?;
+    if planes.y_stride < y_row_bytes || planes.uv_stride < uv_row_bytes {
+        return Err(format!(
+            "P444_8 strides (Y {}, CbCr {}) are shorter than ({y_row_bytes}, {uv_row_bytes})",
+            planes.y_stride, planes.uv_stride
+        ));
+    }
+    let y_needed = required_plane_len(height, planes.y_stride, y_row_bytes);
+    let uv_needed = required_plane_len(height, planes.uv_stride, uv_row_bytes);
+    let (Some(y_needed), Some(uv_needed)) = (y_needed, uv_needed) else {
+        return Err(format!(
+            "P444_8 plane size overflows for {}x{}",
+            planes.width, planes.height
+        ));
+    };
+    if planes.y_plane.len() < y_needed || planes.uv_plane.len() < uv_needed {
+        return Err(format!(
+            "P444_8 planes are truncated for {}x{}: Y {} of {y_needed} bytes, CbCr {} of {uv_needed} bytes",
+            planes.width,
+            planes.height,
+            planes.y_plane.len(),
+            planes.uv_plane.len()
+        ));
+    }
+    let out_row_bytes = width.checked_mul(BGRA_BYTES);
+    let out_len = out_row_bytes.and_then(|row| row.checked_mul(height));
+    let (Some(out_row_bytes), Some(out_len)) = (out_row_bytes, out_len) else {
+        return Err(format!(
+            "P444_8 BGRA output size overflows for {}x{}",
+            planes.width, planes.height
+        ));
+    };
+
+    let matrix = planes.matrix;
+    let mut out = vec![0u8; out_len];
+    let rows = planes
+        .y_plane
+        .chunks(planes.y_stride)
+        .zip(planes.uv_plane.chunks(planes.uv_stride))
+        .zip(out.chunks_exact_mut(out_row_bytes));
+    for ((y_row, uv_row), out_row) in rows {
+        let (Some(y_row), Some(uv_row)) = (y_row.get(..y_row_bytes), uv_row.get(..uv_row_bytes))
+        else {
+            return Err("P444_8 plane row is shorter than validated".to_owned());
+        };
+        let pixels = y_row
+            .iter()
+            .zip(uv_row.as_chunks::<2>().0.iter())
+            .zip(out_row.as_chunks_mut::<BGRA_BYTES>().0.iter_mut());
+        for ((&y_sample, &[u_sample, v_sample]), pixel) in pixels {
+            let y = luma8(y_sample, matrix);
+            let u = chroma8(u_sample, matrix);
+            let v = chroma8(v_sample, matrix);
+            *pixel = [
+                unit_to_u8(y + 1.8556 * u),
+                unit_to_u8(y - 0.1873 * u - 0.4681 * v),
+                unit_to_u8(y + 1.5748 * v),
+                255,
+            ];
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,5 +545,36 @@ mod tests {
             },
             "NV12-sized planes labelled P422_10",
         );
+    }
+
+    #[test]
+    fn p444_8_matches_media_reference_and_rejects_bad_planes() {
+        let (card, _ref_rgba) = generate_test_card_with_format(320, 240, 5, PixelFormat::P444_8);
+        let bgra = p444_8_to_bgra(card.planes()).expect("P444_8 CPU conversion");
+        let media_rgba = nv12_to_rgba_bt709(card.planes());
+        assert_eq!(bgra.len(), media_rgba.len());
+        let mut max_diff = 0u8;
+        for (b, r) in bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(media_rgba.as_chunks::<4>().0.iter())
+        {
+            max_diff = max_diff
+                .max(b[0].abs_diff(r[2]))
+                .max(b[1].abs_diff(r[1]))
+                .max(b[2].abs_diff(r[0]))
+                .max(b[3].abs_diff(r[3]));
+        }
+        assert!(max_diff <= 1, "P444_8 BGRA max channel diff {max_diff} > 1");
+
+        // NV12 planes mislabelled as P444_8 must fail cleanly instead of reading out of bounds.
+        let nv12 = Nv12Buffer::new(8, 4, ColorMatrix::Bt709Full);
+        let err = p444_8_to_bgra(Nv12PlanesRef {
+            pixel_format: PixelFormat::P444_8,
+            ..nv12.planes()
+        })
+        .expect_err("NV12 planes mislabelled as P444_8 must fail");
+        assert!(!err.is_empty());
     }
 }

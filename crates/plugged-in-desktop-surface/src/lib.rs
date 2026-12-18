@@ -254,7 +254,7 @@ const BT709_TRANSFER: ColorInfo = ColorInfo {
 #[inline]
 const fn color_info_for_frame(frame: &VideoFrame) -> ColorInfo {
     match frame.pixel_format {
-        PixelFormat::P422_10 => BT709_TRANSFER,
+        PixelFormat::P422_10 | PixelFormat::P444_8 => BT709_TRANSFER,
         _ => BT709_SRGB,
     }
 }
@@ -609,8 +609,8 @@ impl RuneVideoBridge {
             .with_nv12_planes(|p| {
                 if p.width != frame.width || p.height != frame.height {
                     return Err(format!(
-                        "P422_10 backing is {}x{} but the frame is {}x{}",
-                        p.width, p.height, frame.width, frame.height
+                        "{:?} backing is {}x{} but the frame is {}x{}",
+                        frame.pixel_format, p.width, p.height, frame.width, frame.height
                     ));
                 }
                 // `plugged-in-media` builds these plane slices, so it owns the check that the
@@ -624,12 +624,19 @@ impl RuneVideoBridge {
                 //   validates the CoreVideo pixel format, plane count and plane heights before
                 //   it builds the slices, from the `plugged-in` pin that replaces `69584d4a`.
                 //   That pin must be promoted here before this path is relied on.
-                convert::p422_10_to_bgra(Nv12PlanesRef {
-                    matrix: frame.matrix,
-                    ..p
-                })
+                match frame.pixel_format {
+                    PixelFormat::P422_10 => convert::p422_10_to_bgra(Nv12PlanesRef {
+                        matrix: frame.matrix,
+                        ..p
+                    }),
+                    PixelFormat::P444_8 => convert::p444_8_to_bgra(Nv12PlanesRef {
+                        matrix: frame.matrix,
+                        ..p
+                    }),
+                    other => Err(format!("CPU BGRA conversion does not support {other:?}")),
+                }
             })
-            .map_err(|e| format!("extract P422_10 planes: {e}"))??;
+            .map_err(|e| format!("extract {:?} planes: {e}", frame.pixel_format))??;
         let bf = ByteFrame {
             width: frame.width,
             height: frame.height,
@@ -725,9 +732,13 @@ impl RuneVideoBridge {
             };
         }
 
-        // 2. 10-bit P422_10: GPU shader path via `plugged-in-wgpu::Nv12Renderer` when a renderer
-        //    was supplied or requested (even while it heals), otherwise CPU conversion to BGRA8.
-        if frame.pixel_format == PixelFormat::P422_10 {
+        // 2. 10-bit P422_10 and 8-bit P444_8: GPU shader path via `plugged-in-wgpu::Nv12Renderer`
+        //    when a renderer was supplied or requested (even while it heals), otherwise CPU
+        //    conversion to BGRA8 so 4:2:2 / 4:4:4 planes never fall into the 4:2:0 NV12 uploader.
+        if matches!(
+            frame.pixel_format,
+            PixelFormat::P422_10 | PixelFormat::P444_8
+        ) {
             if self.wgpu.is_configured() {
                 return self.render_with_recovery(surface, frame, &clock);
             }
