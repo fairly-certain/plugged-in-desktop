@@ -1,0 +1,8 @@
+# Pin the Rust toolchain for every build in this checkout so fresh Linux/Mac
+# machines and Boat sandboxes match CI (.github/workflows/check.yml) and avoid
+# older default toolchains hitting E0658. `cargo +ohm` overrides this for local
+# dev loops.
+[toolchain]
+channel = "1.100.0"
+profile = "minimal"
+components = ["clippy", "rustfmt"]
