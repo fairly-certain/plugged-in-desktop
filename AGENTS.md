@@ -16,4 +16,11 @@
 
 ## Installs & Signing
 - On macOS, install `/Applications/Plugged-In.app` via `scripts/install-macos.sh` with `CODESIGN_IDENTITY="Apple Development: ratmreilly@gmail.com (9769Q2AJ9M)"` (Team `T28GRFP54C`), then verify with `codesign --verify --deep --strict --verbose=2 /Applications/Plugged-In.app` and `../plugged-in/scripts/check-macos-codesign-contract.py --verify-installed`.
-- On Linux, run `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` with `LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu` and `RUST_MIN_STACK=8388608` before installing to `~/.local/bin/plugged-in-desktop`.
+- On Linux, run `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` with `LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu` and `RUST_MIN_STACK=8388608` before installing to `~/.local/bin/plugged-in-desktop` (via `./scripts/install-linux.sh --no-deps`).
+
+## Remote Desktop UI QA (Any `sw` Provider)
+- After non-trivial UI, layout, narrow-window, modal, or harness changes, verify visually in an isolated Linux sandbox (Xvfb + openbox + lavapipe + MIT `cua-driver`) without touching the host display:
+  - One-shot smoke check (provisions, syncs local edits, runs `scripts/boat-qa-smoke.py`, pulls screenshots + `report.json` even on failure, and destroys the sandbox automatically):
+    `make qa-remote` (override provider or output dir with `QA_INSTANCE=<provider> QA_OUT=/tmp/pi-qa make qa-remote`; check `sw provider list` for available Debian/Ubuntu providers such as `boat`, `daytona`, `modal`, or `local`).
+  - Always inspect the pulled screenshots in `QA_OUT` alongside `report.json` (especially `viewer-relayed` at `800x600` and `1024x700`) to catch visual clipping or contrast regressions.
+  - Keep physical hardware for 120 Hz ProMotion cadence, zero-copy GPU presentation, Wayland portals, and macOS `Plugged-In.app` checks.
