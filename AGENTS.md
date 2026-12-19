@@ -16,7 +16,8 @@
 
 ## Installs & Signing
 - On macOS, install `/Applications/Plugged-In.app` via `scripts/install-macos.sh` with `CODESIGN_IDENTITY="Apple Development: ratmreilly@gmail.com (9769Q2AJ9M)"` (Team `T28GRFP54C`), then verify with `codesign --verify --deep --strict --verbose=2 /Applications/Plugged-In.app` and `../plugged-in/scripts/check-macos-codesign-contract.py --verify-installed`.
-- On Linux, run `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` with `LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu` and `RUST_MIN_STACK=8388608` before installing to `~/.local/bin/plugged-in-desktop` (via `./scripts/install-linux.sh --no-deps`).
+- On Linux, `make check` (as well as `make clippy` and `make test`) automatically exports `LD_LIBRARY_PATH` (adding `/usr/lib/x86_64-linux-gnu` while preserving existing entries) and `RUST_MIN_STACK=8388608`. Run `make check` before installing to `~/.local/bin/plugged-in-desktop` (via `./scripts/install-linux.sh --no-deps`).
+- Run `make hooks` to activate `.githooks` (`core.hooksPath=.githooks`) for fast pre-commit checks on pins, codesign, and `rustfmt` when `.rs` files are staged.
 
 ## Remote Desktop UI QA (Any `sw` Provider)
 - After non-trivial UI, layout, narrow-window, modal, or harness changes, verify visually in an isolated Linux sandbox (Xvfb + openbox + lavapipe + MIT `cua-driver`) without touching the host display:
