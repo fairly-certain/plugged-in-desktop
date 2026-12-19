@@ -45,6 +45,12 @@ def element_labels(state: dict[str, Any]) -> list[str]:
     return [str(e.get("label") or "") for e in (state.get("elements") or [])]
 
 
+def has_label(labels: list[str], needle: str, *, exact: bool = False) -> bool:
+    if exact:
+        return any(lbl == needle for lbl in labels)
+    return any(needle in lbl for lbl in labels)
+
+
 def run_scene(scene: str, theme: str, size: str, filename: str) -> dict[str, Any]:
     out_png = OUT / "scenes" / filename
     out_png.parent.mkdir(parents=True, exist_ok=True)
@@ -188,9 +194,14 @@ def run_prod_checks(
                     "labels_after": after_labels,
                 }
             )
+            topology_loaded = has_label(before_labels, "Left", exact=True) and has_label(
+                before_labels, "Right", exact=True
+            )
             flipped_before = any("Detach virtual display" in lbl for lbl in before_labels)
             flipped_after = any("Detach virtual display" in lbl for lbl in after_labels)
-            checks["prod_topology_vdisp_guarded"] = (not flipped_before) and (not flipped_after)
+            checks["prod_topology_vdisp_guarded"] = (
+                topology_loaded and (not flipped_before) and (not flipped_after)
+            )
 
             # Peers & Link tab
             xdo("windowactivate", "--sync", win_id, "key", "--clearmodifiers", "ctrl+3", settle=0.6)
@@ -317,6 +328,7 @@ def main() -> int:
     }
     geometry_warnings: list[dict[str, Any]] = []
     report: dict[str, Any] = {
+        "run_id": os.environ.get("QA_RUN_ID"),
         "scenes": [],
         "prod": [],
         "harness": [],

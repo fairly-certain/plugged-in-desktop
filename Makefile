@@ -2,13 +2,20 @@
 
 .PHONY: run build check pins fmt codesign clippy test hooks qa-remote install install-dev open clean
 
+UNAME_S := $(shell uname -s)
 CARGO ?= cargo
-ifeq ($(shell uname -s),Linux)
+ifeq ($(RUSTUP_TOOLCHAIN),ohm)
+export CARGO_BUILD_BUILD_DIR ?= $(HOME)/.cache/ohm-build-dir
+endif
+ifeq ($(UNAME_S),Linux)
+ifneq ($(wildcard /usr/lib/x86_64-linux-gnu),)
 export LD_LIBRARY_PATH := $(if $(LD_LIBRARY_PATH),$(if $(filter /usr/lib/x86_64-linux-gnu,$(subst :, ,$(LD_LIBRARY_PATH))),$(LD_LIBRARY_PATH),$(LD_LIBRARY_PATH):/usr/lib/x86_64-linux-gnu),/usr/lib/x86_64-linux-gnu)
+endif
 export RUST_MIN_STACK ?= 8388608
 endif
 QA_INSTANCE ?= boat
-QA_OUT ?= /tmp/plugged-in-desktop-qa
+QA_OUT ?=
+SOMEWHERE_DIR ?= ../somewhere
 INSTALL_DIR ?= /Applications
 
 run:
@@ -36,17 +43,34 @@ codesign:
 check: pins fmt codesign clippy test
 
 hooks:
+	@current="$$(git config --get core.hooksPath || true)"; \
+	if [ -n "$$current" ] && [ "$$current" != ".githooks" ] && [ "$${FORCE:-0}" != "1" ]; then \
+		echo "error: core.hooksPath is already set to '$$current' (re-run with FORCE=1 to override)" >&2; \
+		exit 1; \
+	fi; \
 	git config core.hooksPath .githooks
 
 qa-remote:
-	uv run --no-project --python 3.14 ../somewhere/tools/scripts/boat-desktop-qa.py smoke \
-		--app plugged-in-desktop --instance "$(QA_INSTANCE)" --local-src . --out "$(QA_OUT)"
+	@if [ ! -f "$(SOMEWHERE_DIR)/tools/scripts/boat-desktop-qa.py" ]; then \
+		echo "error: $(SOMEWHERE_DIR)/tools/scripts/boat-desktop-qa.py not found (set SOMEWHERE_DIR=/path/to/somewhere)" >&2; \
+		exit 1; \
+	fi
+	uv run --no-project --python 3.14 "$(SOMEWHERE_DIR)/tools/scripts/boat-desktop-qa.py" smoke \
+		--app plugged-in-desktop --instance "$(QA_INSTANCE)" --local-src .$(if $(strip $(QA_OUT)), --out "$(QA_OUT)")
 
 install:
+ifeq ($(UNAME_S),Linux)
+	bash scripts/install-linux.sh --no-deps
+else
 	bash scripts/install-macos.sh --profile release --dir "$(INSTALL_DIR)"
+endif
 
 install-dev:
+ifeq ($(UNAME_S),Linux)
+	bash scripts/install-linux.sh --no-deps
+else
 	bash scripts/install-macos.sh --profile dev --dir "$(INSTALL_DIR)"
+endif
 
 open:
 	open -a "$(INSTALL_DIR)/Plugged-In.app"
