@@ -2968,6 +2968,8 @@ pub(crate) const FILE_DROP_BLOCK_VIEW_ONLY: &str = "View-only session — file d
 pub(crate) const FILE_DROP_BLOCK_POINTER_LOCKED: &str = "Release pointer lock to drop files";
 pub(crate) const FILE_DROP_BLOCK_RELAYED: &str = "Paused on relayed connection";
 pub(crate) const FILE_DROP_BLOCK_OUTSIDE_VIDEO: &str = "Move onto the remote screen to drop";
+pub(crate) const FILE_DROP_BLOCK_NO_SINK: &str =
+    "No active pinned viewer session is attached for file transfer";
 
 /// Result of evaluating all fail-closed OS file drag-and-drop gates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3072,18 +3074,20 @@ impl FileDropStatus {
                 total_bytes,
                 ..
             } => format!(
-                "Mounted {} ({}) lazily on {peer}",
+                "Sharing {} ({}) on demand with {peer}",
                 format_entry_count(*total_entries),
                 format_byte_count(*total_bytes)
             ),
             Self::LazyMountClosed { closure, .. } => match closure {
-                LazyOfferClosure::HostClosed => format!("Lazy mount closed by {peer}"),
-                LazyOfferClosure::Revoked => "Lazy mount revoked".to_owned(),
+                LazyOfferClosure::HostClosed => {
+                    format!("Stopped sharing on demand with {peer}")
+                }
+                LazyOfferClosure::Revoked => "On-demand share revoked".to_owned(),
                 LazyOfferClosure::Cancelled(reason) => {
-                    format!("Lazy mount cancelled: {}", clean_error_text(reason))
+                    format!("On-demand share cancelled: {}", clean_error_text(reason))
                 }
                 LazyOfferClosure::Failed(err) => {
-                    format!("Lazy mount failed: {}", clean_error_text(err))
+                    format!("On-demand share failed: {}", clean_error_text(err))
                 }
             },
             Self::Rejected { reason } => format!("File drop rejected: {reason}"),
@@ -3302,6 +3306,12 @@ impl FileDropState {
     #[must_use]
     pub(crate) fn has_sink(&self) -> bool {
         self.sink.is_some()
+    }
+
+    /// Whether a session drop sink is currently installed for `current_generation`.
+    #[must_use]
+    pub(crate) fn has_sink_for_generation(&self, current_generation: u64) -> bool {
+        self.sink.is_some() && self.sink_generation == Some(current_generation)
     }
 
     /// Dispatch a drop only if both the payload and installed sink match `current_generation`.
@@ -4317,6 +4327,12 @@ impl ViewerState {
         if self.telemetry.route.is_capped_recovery() {
             return Some(FILE_DROP_BLOCK_RELAYED);
         }
+        if !self
+            .file_drop
+            .has_sink_for_generation(self.viewer_generation)
+        {
+            return Some(FILE_DROP_BLOCK_NO_SINK);
+        }
         None
     }
 
@@ -4448,19 +4464,36 @@ impl ViewerState {
         self.file_drop.dispatch(pending, self.viewer_generation)
     }
 
-    /// Re-evaluate every fail-closed gate at drop time (never trusting stale hover state), queue
-    /// or forward the payload through the active sink when allowed, and surface a status notice.
+    /// Re-evaluate every fail-closed gate at drop time (never trusting stale hover state),
+    /// forward the payload through the active sink when allowed, and fail closed with an explicit
+    /// status notice when no live sink is attached (never queueing into an undrained buffer).
     pub(crate) fn submit_file_drop(
         &mut self,
         paths: &[PathBuf],
         local_point: Option<(f32, f32)>,
     ) -> FileDropDecision {
         self.file_drop.clear_hover();
+        if self.file_drop.has_sink()
+            && !self
+                .file_drop
+                .has_sink_for_generation(self.viewer_generation)
+        {
+            self.file_drop.clear_sink();
+        }
         let decision = self.evaluate_file_drop(paths, local_point);
         self.file_drop.last_decision = Some(decision);
         match decision {
             FileDropDecision::Blocked(reason) => {
-                self.notice = Some(reason.to_owned());
+                if reason == FILE_DROP_BLOCK_NO_SINK {
+                    let status = FileDropStatus::Unsupported {
+                        message: reason.to_owned(),
+                    };
+                    let peer = self.file_drop_peer_label().to_owned();
+                    self.notice = Some(status.format_notice(&peer));
+                    self.file_drop.last_status = Some(status);
+                } else {
+                    self.notice = Some(reason.to_owned());
+                }
             }
             FileDropDecision::Allowed { x_norm, y_norm } => {
                 let pending = PendingFileDrop {
@@ -4469,37 +4502,33 @@ impl ViewerState {
                     x_norm,
                     y_norm,
                 };
-                let count_label = if paths.len() == 1 {
-                    "1 file".to_owned()
-                } else {
-                    format!("{} files", paths.len())
-                };
                 let peer = self.file_drop_peer_label().to_owned();
-                if self.file_drop.has_sink() {
-                    match self.dispatch_pending_file_drop(&pending) {
-                        Some(Ok(())) => {
-                            let status = FileDropStatus::Sending {
-                                count: paths.len(),
-                                peer: peer.clone(),
-                            };
-                            self.notice = Some(status.format_notice(&peer));
-                            self.file_drop.last_status = Some(status);
-                        }
-                        Some(Err(err)) => {
-                            let clean = clean_error_text(&err);
-                            let status = FileDropStatus::Failed { error: clean };
-                            self.notice = Some(status.format_notice(&peer));
-                            self.file_drop.last_status = Some(status);
-                        }
-                        None => {
-                            self.file_drop.clear_sink();
-                        }
+                match self.dispatch_pending_file_drop(&pending) {
+                    Some(Ok(())) => {
+                        let status = FileDropStatus::Sending {
+                            count: paths.len(),
+                            peer: peer.clone(),
+                        };
+                        self.notice = Some(status.format_notice(&peer));
+                        self.file_drop.last_status = Some(status);
                     }
-                } else {
-                    self.file_drop.queue.push(pending);
-                    self.notice = Some(format!(
-                        "Queued {count_label} for {peer} (file transfer pending)"
-                    ));
+                    Some(Err(err)) => {
+                        let clean = clean_error_text(&err);
+                        let status = FileDropStatus::Failed { error: clean };
+                        self.notice = Some(status.format_notice(&peer));
+                        self.file_drop.last_status = Some(status);
+                    }
+                    None => {
+                        self.file_drop.clear_sink();
+                        let status = FileDropStatus::Unsupported {
+                            message: FILE_DROP_BLOCK_NO_SINK.to_owned(),
+                        };
+                        self.notice = Some(status.format_notice(&peer));
+                        self.file_drop.last_status = Some(status);
+                        let blocked = FileDropDecision::Blocked(FILE_DROP_BLOCK_NO_SINK);
+                        self.file_drop.last_decision = Some(blocked);
+                        return blocked;
+                    }
                 }
             }
         }
@@ -7349,19 +7378,21 @@ mod tests {
         for (label, action) in transitions {
             let mut s = ViewerState::scene_viewer_live();
             let before_gen = s.viewer_generation;
+            s.set_file_drop_sink(Arc::new(|_| Ok(())));
             let file = PathBuf::from("/tmp/pending.txt");
             let pt = Some((s.viewport_size[0] * 0.5, s.viewport_size[1] * 0.5));
-            let decision = s.submit_file_drop(&[file], pt);
+            let decision = s.submit_file_drop(std::slice::from_ref(&file), pt);
             assert!(
                 matches!(decision, FileDropDecision::Allowed { .. }),
                 "{label}: expected Allowed decision"
             );
-            assert_eq!(s.file_drop.queued().len(), 1, "{label}");
-            assert_eq!(
-                s.file_drop.queued()[0].viewer_generation,
-                before_gen,
-                "{label}"
-            );
+            assert!(s.file_drop.queued().is_empty(), "{label}");
+            s.file_drop.queue.push(PendingFileDrop {
+                viewer_generation: before_gen,
+                paths: vec![file],
+                x_norm: 32768,
+                y_norm: 32768,
+            });
             s.file_drop.hover = Some(FileDropHover {
                 decision,
                 file_count: 1,
@@ -7391,13 +7422,13 @@ mod tests {
     fn stale_pending_file_drop_is_never_drained_or_dispatched_to_newer_session() {
         let mut s = ViewerState::scene_viewer_live();
         let gen0 = s.viewer_generation;
-        let pt = Some((s.viewport_size[0] * 0.5, s.viewport_size[1] * 0.5));
         let stale_files = vec![PathBuf::from("/tmp/old-session.pdf")];
-        assert!(matches!(
-            s.submit_file_drop(&stale_files, pt),
-            FileDropDecision::Allowed { .. }
-        ));
-        let stale_drop = s.file_drop.queued()[0].clone();
+        let stale_drop = PendingFileDrop {
+            viewer_generation: gen0,
+            paths: stale_files,
+            x_norm: 32768,
+            y_norm: 32768,
+        };
         assert_eq!(stale_drop.viewer_generation, gen0);
 
         s.note_viewer_started();
@@ -7447,10 +7478,60 @@ mod tests {
         s.viewer_generation = s.viewer_generation.wrapping_add(1);
         let pt = Some((s.viewport_size[0] * 0.5, s.viewport_size[1] * 0.5));
         let decision = s.submit_file_drop(&[PathBuf::from("/tmp/fresh.txt")], pt);
-        assert!(matches!(decision, FileDropDecision::Allowed { .. }));
+        assert_eq!(decision, FileDropDecision::Blocked(FILE_DROP_BLOCK_NO_SINK));
         assert!(!called.load(Ordering::Acquire));
         assert!(!s.file_drop.has_sink());
         assert!(s.file_drop.queued().is_empty());
+        assert!(matches!(
+            s.file_drop.last_status,
+            Some(FileDropStatus::Unsupported { ref message })
+                if message == FILE_DROP_BLOCK_NO_SINK
+        ));
+        assert!(
+            s.notice
+                .as_deref()
+                .is_some_and(|n| n.contains(FILE_DROP_BLOCK_NO_SINK) && !n.contains("Queued"))
+        );
+    }
+
+    #[test]
+    fn file_drop_without_sink_fails_closed_without_queueing() {
+        let mut s = ViewerState::scene_viewer_live();
+        assert!(!s.file_drop.has_sink());
+        let files = vec![PathBuf::from("/tmp/orphan.txt")];
+        let pt = Some((s.viewport_size[0] * 0.5, s.viewport_size[1] * 0.5));
+
+        assert_eq!(
+            s.evaluate_file_drop(&files, pt),
+            FileDropDecision::Blocked(FILE_DROP_BLOCK_NO_SINK)
+        );
+        assert!(s.update_file_drop_hover(&files, pt));
+        assert_eq!(
+            s.file_drop.hover.map(|h| h.decision),
+            Some(FileDropDecision::Blocked(FILE_DROP_BLOCK_NO_SINK))
+        );
+
+        let decision = s.submit_file_drop(&files, pt);
+        assert_eq!(decision, FileDropDecision::Blocked(FILE_DROP_BLOCK_NO_SINK));
+        assert!(s.file_drop.hover.is_none());
+        assert!(s.file_drop.queued().is_empty());
+        assert_eq!(
+            s.file_drop.last_decision,
+            Some(FileDropDecision::Blocked(FILE_DROP_BLOCK_NO_SINK))
+        );
+        assert_eq!(
+            s.file_drop.last_status,
+            Some(FileDropStatus::Unsupported {
+                message: FILE_DROP_BLOCK_NO_SINK.to_owned(),
+            })
+        );
+        assert!(
+            s.notice
+                .as_deref()
+                .is_some_and(|n| n.contains(FILE_DROP_BLOCK_NO_SINK) && !n.contains("Queued")),
+            "unexpected notice: {:?}",
+            s.notice
+        );
     }
 
     #[test]
@@ -7483,7 +7564,7 @@ mod tests {
         ));
         assert_eq!(
             s.notice.as_deref(),
-            Some(format!("Mounted 3 files (512 B) lazily on {peer}").as_str())
+            Some(format!("Sharing 3 files (512 B) on demand with {peer}").as_str())
         );
         assert_eq!(s.file_drop.active_lazy_mounts, 1);
 
@@ -7496,11 +7577,16 @@ mod tests {
         ));
         assert_eq!(
             s.notice.as_deref(),
-            Some(format!("Lazy mount closed by {peer}").as_str())
+            Some(format!("Stopped sharing on demand with {peer}").as_str())
         );
         assert!(
-            !s.notice.as_deref().unwrap_or_default().starts_with("Sent "),
-            "lazy mount closure must not be reported as transfer success"
+            !s.notice.as_deref().unwrap_or_default().starts_with("Sent ")
+                && !s
+                    .notice
+                    .as_deref()
+                    .unwrap_or_default()
+                    .contains("Transferred"),
+            "on-demand share closure must not be reported as transfer success"
         );
         assert_eq!(s.file_drop.active_lazy_mounts, 0);
 

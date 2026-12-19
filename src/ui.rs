@@ -1067,17 +1067,13 @@ fn capture_hud_pill(state: &ViewerState, p: Paint) -> Option<El> {
     )
 }
 
-/// Non-intrusive top-right status pill shown while Rung 2 lazy `PIFS` mounts are active.
+/// Non-intrusive top-right status pill shown while Rung 2 on-demand `PIFS` shares are active.
 fn file_drop_lazy_mount_pill(state: &ViewerState, p: Paint) -> Option<El> {
     let count = state.file_drop.active_lazy_mounts;
     if count == 0 {
         return None;
     }
-    let label = if count == 1 {
-        "1 lazy mount active".to_owned()
-    } else {
-        format!("{count} lazy mounts active")
-    };
+    let label = format!("Sharing {count} on demand");
     let accent = p.info();
     Some(
         row()
@@ -5897,8 +5893,17 @@ mod tests {
     }
 
     #[test]
-    fn file_drop_inside_fitted_video_queues_exact_normalized_coords() {
-        let s = ViewerState::scene_viewer_live();
+    fn file_drop_inside_fitted_video_dispatches_exact_normalized_coords() {
+        let mut s = ViewerState::scene_viewer_live();
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_log = std::sync::Arc::clone(&received);
+        s.set_file_drop_sink(std::sync::Arc::new(move |drop| {
+            sink_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(drop.clone());
+            Ok(())
+        }));
         let mut rt = Runtime::new(s, view, (1280.0, 900.0), Env::new(true, 1.0));
         rt.check_live_only(false);
         let _ = rt.frame(0.0);
@@ -5952,22 +5957,62 @@ mod tests {
                 .update_file_drop_hover(&files, Some((fit.x + fit.w * 0.6, fit.y + fit.h * 0.6)))
         );
 
-        // Drop at original point queues PendingFileDrop with exact normalized coordinates.
+        // Drop at original point dispatches PendingFileDrop with exact normalized coordinates.
         rt.drop_files(files.clone(), Some(win_pt));
         let _ = rt.frame(4.0 / 60.0);
         assert!(rt.state.file_drop.hover.is_none());
         assert!(rt.find("viewer-file-drop-overlay").is_none());
-        let queued = rt.state.file_drop.queued();
-        assert_eq!(queued.len(), 1);
-        assert_eq!(queued[0].viewer_generation, rt.state.viewer_generation);
-        assert_eq!(queued[0].paths, files);
-        assert_eq!(queued[0].x_norm, expected_x);
-        assert_eq!(queued[0].y_norm, expected_y);
+        assert!(rt.state.file_drop.queued().is_empty());
+        let sent = received.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].viewer_generation, rt.state.viewer_generation);
+        assert_eq!(sent[0].paths, files);
+        assert_eq!(sent[0].x_norm, expected_x);
+        assert_eq!(sent[0].y_norm, expected_y);
         assert!(
             rt.state
                 .notice
                 .as_deref()
-                .is_some_and(|n| n.contains("Queued 2 files")),
+                .is_some_and(|n| n.starts_with("Sending 2 files to ")),
+            "unexpected notice: {:?}",
+            rt.state.notice
+        );
+    }
+
+    #[test]
+    fn file_drop_without_sink_shows_unavailable_feedback_and_queues_nothing() {
+        let s = ViewerState::scene_viewer_live();
+        assert!(!s.file_drop.has_sink());
+        let mut rt = Runtime::new(s, view, (1280.0, 900.0), Env::new(true, 1.0));
+        let _ = rt.frame(0.0);
+        let rect = rt.presented("viewer-capture").expect("viewer-capture").0;
+        let centre = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        let files = vec![PathBuf::from("/tmp/no-sink.txt")];
+
+        rt.drag_files(files.clone(), Some(centre));
+        let _ = rt.frame(1.0 / 60.0);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::none()));
+        assert_eq!(
+            rt.state.file_drop.hover.map(|h| h.decision),
+            Some(FileDropDecision::Blocked(
+                crate::state::FILE_DROP_BLOCK_NO_SINK
+            ))
+        );
+        assert!(rt.find("viewer-file-drop-pill").is_some());
+
+        rt.drop_files(files, Some(centre));
+        let _ = rt.frame(2.0 / 60.0);
+        assert!(rt.state.file_drop.hover.is_none());
+        assert!(rt.state.file_drop.queued().is_empty());
+        assert!(matches!(
+            rt.state.file_drop.last_status,
+            Some(crate::state::FileDropStatus::Unsupported { ref message })
+                if message == crate::state::FILE_DROP_BLOCK_NO_SINK
+        ));
+        assert!(
+            rt.state.notice.as_deref().is_some_and(|n| {
+                n.contains(crate::state::FILE_DROP_BLOCK_NO_SINK) && !n.contains("Queued")
+            }),
             "unexpected notice: {:?}",
             rt.state.notice
         );
@@ -5976,7 +6021,8 @@ mod tests {
     #[test]
     fn file_drop_on_letterbox_margin_is_rejected_without_clamping() {
         // Tall viewport guarantees generous top/bottom letterbox bars for 16:9 video.
-        let s = ViewerState::scene_viewer_live();
+        let mut s = ViewerState::scene_viewer_live();
+        s.set_file_drop_sink(std::sync::Arc::new(|_| Ok(())));
         let mut rt = Runtime::new(s, view, (640.0, 900.0), Env::new(true, 1.0));
         let _ = rt.frame(0.0);
         let rect = rt.presented("viewer-capture").expect("viewer-capture").0;
@@ -6154,6 +6200,7 @@ mod tests {
     #[test]
     fn file_drop_rechecks_gates_at_drop_time_rejects_empty_and_missing_point_and_invokes_sink() {
         let mut s = ViewerState::scene_viewer_live();
+        s.set_file_drop_sink(std::sync::Arc::new(|_| Ok(())));
         assert_eq!(
             s.submit_file_drop(&[], Some((640.0, 360.0))),
             FileDropDecision::Blocked(crate::state::FILE_DROP_BLOCK_EMPTY)
@@ -6166,12 +6213,9 @@ mod tests {
         assert!(s.file_drop.queued().is_empty());
 
         // Mid-drag transition from interactive to ViewOnly must reject at drop time.
-        let mut rt = Runtime::new(
-            ViewerState::scene_viewer_live(),
-            view,
-            (1280.0, 800.0),
-            Env::new(true, 1.0),
-        );
+        let mut rt_state = ViewerState::scene_viewer_live();
+        rt_state.set_file_drop_sink(std::sync::Arc::new(|_| Ok(())));
+        let mut rt = Runtime::new(rt_state, view, (1280.0, 800.0), Env::new(true, 1.0));
         let _ = rt.frame(0.0);
         let rect = rt.presented("viewer-capture").expect("viewer-capture").0;
         let centre = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
@@ -6251,7 +6295,7 @@ mod tests {
             rt.state
                 .notice
                 .as_deref()
-                .is_some_and(|n| n.starts_with("Mounted 1 file (128 B) lazily on "))
+                .is_some_and(|n| n.starts_with("Sharing 1 file (128 B) on demand with "))
         );
 
         rt.update(|s, _| {
@@ -6270,7 +6314,7 @@ mod tests {
             rt.state
                 .notice
                 .as_deref()
-                .is_some_and(|n| n.starts_with("Lazy mount closed by "))
+                .is_some_and(|n| n.starts_with("Stopped sharing on demand with "))
         );
 
         // Also ensure resetting the viewer clears any active lazy mount pill.
