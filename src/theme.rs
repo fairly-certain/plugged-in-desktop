@@ -75,8 +75,9 @@ impl Paint {
     // without changing the hue or washing out the background and border.
     fn status(self, mut colors: StateColors) -> StateColors {
         let luminance = colors.fg.luminance();
-        if !self.dark && luminance > 0.13 {
-            colors.fg = colors.fg.mix(Color::BLACK, 1.0 - 0.13 / luminance);
+        let max_lum = 0.09;
+        if !self.dark && luminance > max_lum {
+            colors.fg = colors.fg.mix(Color::BLACK, 1.0 - max_lum / luminance);
         }
         colors
     }
