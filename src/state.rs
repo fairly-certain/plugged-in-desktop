@@ -249,6 +249,12 @@ impl ReconnectUiState {
         self.dismissed
     }
 
+    /// Whether `notice` duplicates the disconnect notice already represented by the card.
+    #[must_use]
+    pub(crate) fn is_disconnect_notice(&self, notice: &str) -> bool {
+        self.disconnect_notice.as_deref() == Some(notice) || self.reason.as_deref() == Some(notice)
+    }
+
     /// Forget everything shown. `request_seq` moves on, so the result of a request that is
     /// still in flight changes nothing when it comes back.
     fn clear(&mut self) {
@@ -577,6 +583,87 @@ impl Default for TopologyState {
     }
 }
 
+impl TopologyState {
+    /// Live initial topology before `plugged-in-agent` or a peer reports display geometry.
+    #[must_use]
+    pub(crate) fn live() -> Self {
+        Self {
+            local_name: "Local seat".into(),
+            remote_name: "No remote peer".into(),
+            local_topology: DisplayTopology {
+                generation: 0,
+                displays: Vec::new(),
+            },
+            remote_topology: DisplayTopology {
+                generation: 0,
+                displays: Vec::new(),
+            },
+            seam_edge: Edge::Right,
+            virtual_display_active: false,
+            virtual_display_supported: cfg!(any(target_os = "macos", target_os = "linux")),
+            remote_offset_px: [0.0, 0.0],
+        }
+    }
+}
+
+/// Probe local OS permissions and refine Linux X11/headless Accessibility reporting so
+/// environments without `/dev/uinput` write access or a Wayland session never falsely
+/// report Accessibility as `Allowed`.
+#[must_use]
+pub(crate) fn probe_local_permissions() -> PermissionReport {
+    let report = plugged_in_platform::probe_permissions();
+    #[cfg(target_os = "linux")]
+    {
+        let has_uinput = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/uinput")
+            .is_ok();
+        let has_wayland = std::env::var("XDG_SESSION_TYPE")
+            .is_ok_and(|v| v.eq_ignore_ascii_case("wayland"))
+            && std::env::var("WAYLAND_DISPLAY").is_ok_and(|v| !v.trim().is_empty());
+        refine_linux_accessibility_status(report, has_uinput, has_wayland)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        report
+    }
+}
+
+#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+#[must_use]
+pub(crate) fn refine_linux_accessibility_status(
+    mut report: PermissionReport,
+    has_uinput_access: bool,
+    has_wayland_session: bool,
+) -> PermissionReport {
+    if !has_uinput_access && !has_wayland_session {
+        for entry in &mut report.entries {
+            if entry.kind == PermissionKind::Accessibility
+                && entry.status == PermissionStatus::Granted
+            {
+                entry.status = PermissionStatus::Missing;
+                entry.detail = "No /dev/uinput write access or active Wayland RemoteDesktop portal session detected on this X11/headless session.".into();
+            }
+        }
+    }
+    report
+}
+
+/// Strip raw Rust OS error suffixes like ` (os error 2)` from user-facing messages.
+#[must_use]
+pub(crate) fn clean_error_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(idx) = trimmed.rfind(" (os error ")
+        && trimmed.ends_with(')')
+        && trimmed[idx + 11..trimmed.len() - 1]
+            .chars()
+            .all(|c| c.is_ascii_digit())
+    {
+        return trimmed[..idx].trim().to_owned();
+    }
+    trimmed.to_owned()
+}
+
 /// Deterministic fixture [`PermissionReport`] for headless scenes & tests (no OS probes).
 #[must_use]
 pub(crate) fn fixture_permission_report(
@@ -584,6 +671,16 @@ pub(crate) fn fixture_permission_report(
     screen_recording: PermissionStatus,
     full_disk: PermissionStatus,
 ) -> PermissionReport {
+    let screen_missing_detail = if cfg!(target_os = "macos") {
+        "Enable Plugged-In Agent.app in Privacy & Security -> Screen & System Audio Recording, then click Relaunch app."
+    } else {
+        "Enable screen capture permission for Plugged-In Agent in your desktop environment settings."
+    };
+    let fda_missing_detail = if cfg!(target_os = "macos") {
+        "Optional now — prepared for VM disk images & backups. Click Reveal Agent in Finder and drag Plugged-In Agent.app into Privacy & Security -> Full Disk Access."
+    } else {
+        "Optional now — prepared for VM disk images & backups."
+    };
     PermissionReport {
         os_label: "macOS 27.0.1 (Privacy & Security)".into(),
         app_bundle_path: Some("/Applications/Plugged-In Agent.app".into()),
@@ -605,7 +702,7 @@ pub(crate) fn fixture_permission_report(
                 if screen_recording.is_granted() {
                     "Granted via Privacy & Security -> Screen & System Audio Recording (ScreenCaptureKit ready)."
                 } else {
-                    "Enable Plugged-In Agent.app in Privacy & Security -> Screen & System Audio Recording, then click Relaunch App."
+                    screen_missing_detail
                 },
             ),
             PermissionEntry::new(
@@ -614,7 +711,7 @@ pub(crate) fn fixture_permission_report(
                 if full_disk.is_granted() {
                     "Granted via Privacy & Security -> Full Disk Access."
                 } else {
-                    "Optional now — prepared for VM disk images & backups. Click Reveal Agent in Finder and drag Plugged-In Agent.app into Privacy & Security -> Full Disk Access."
+                    fda_missing_detail
                 },
             ),
         ],
@@ -3150,8 +3247,7 @@ impl ViewerState {
     /// overlay should be mounted) for the viewer canvas.
     #[must_use]
     pub(crate) fn viewer_cursor_decision(&self) -> ViewerCursorDecision {
-        let stream_active =
-            self.status != ConnectionStatus::Waiting && !self.status.blocks_input();
+        let stream_active = self.status != ConnectionStatus::Waiting && !self.status.blocks_input();
         let can_send_input = stream_active && self.input_forwarding;
         let effective_visible = if self.cursor.local_override_until_us != 0 && self.cursor.seq != 0
         {
@@ -3277,7 +3373,8 @@ impl ViewerState {
             seat_agent_connected: false,
             seat_agent_error: Some("Connecting to plugged-in-agent via seat.sock...".into()),
             seat_descriptor: None,
-            permissions: plugged_in_platform::probe_permissions(),
+            topology: TopologyState::live(),
+            permissions: probe_local_permissions(),
             flight_out_path,
             shared_input_seq,
             rt_bridge,
@@ -3314,17 +3411,61 @@ impl ViewerState {
         self.active_seat_session().is_some_and(|s| s.focus_remote)
     }
 
+    /// `true` when running live in production seat mode (no explicit `--listen` / `--host` harness).
+    #[must_use]
+    pub(crate) fn is_production_seat_mode(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(|sess| !sess.has_harness_session())
+    }
+
+    /// `true` when `target` points at this viewer's own `--listen` socket (self-loopback).
+    #[must_use]
+    fn is_self_loopback_target(&self, target: SocketAddr) -> bool {
+        let Some(listen_raw) = self.listen_addr.as_deref() else {
+            return false;
+        };
+        let Ok(listen) = listen_raw.trim().parse::<SocketAddr>() else {
+            return false;
+        };
+        if target.port() != listen.port() {
+            return false;
+        }
+        target.ip() == listen.ip()
+            || (target.ip().is_loopback()
+                && (listen.ip().is_loopback() || listen.ip().is_unspecified()))
+    }
+
+    /// Toggle the Sidecar virtual display. Never flips attached state optimistically when the
+    /// live session rejects the request or has not yet confirmed the change.
+    pub(crate) fn toggle_virtual_display(&mut self) {
+        let next = !self.topology.virtual_display_active;
+        if let Some(sess) = &self.session {
+            if !sess.has_harness_session() {
+                self.notice =
+                    Some("Virtual displays are not available in production seat mode yet.".into());
+                return;
+            }
+            sess.send(SessionCommand::SetVirtualDisplay(next));
+            self.notice = Some(if next {
+                "Requested virtual display attachment via CLI harness; state updates once confirmed."
+                    .into()
+            } else {
+                "Requested virtual display detach via CLI harness; state updates once confirmed."
+                    .into()
+            });
+            return;
+        }
+        self.topology.virtual_display_active = next;
+    }
+
     /// Validate `peer_addr_input` (`<ip:port>`, non-zero port) and start live outgoing sharing
     /// through the explicit CLI harness session.
     pub(crate) fn start_sharing_from_input(&mut self) {
         let raw = self.peer_addr_input.text.trim().to_owned();
         match raw.parse::<SocketAddr>() {
             Ok(addr) if addr.port() != 0 => {
-                if self
-                    .session
-                    .as_ref()
-                    .is_some_and(|sess| !sess.has_harness_session())
-                {
+                if self.is_production_seat_mode() {
                     self.host_streaming = false;
                     self.notice = Some(
                         "Direct host sharing needs the explicit CLI harness (--listen / --host). Production seat mode shares screens only through plugged-in-agent."
@@ -3332,14 +3473,23 @@ impl ViewerState {
                     );
                     return;
                 }
-                let local_perms = plugged_in_platform::probe_permissions();
+                if self.is_self_loopback_target(addr) {
+                    self.host_streaming = false;
+                    let msg = format!(
+                        "Cannot share to this viewer's own listen address ({addr}). Enter a different peer address."
+                    );
+                    self.host_status = Some(msg.clone());
+                    self.notice = Some(msg);
+                    return;
+                }
+                let local_perms = probe_local_permissions();
                 if cfg!(target_os = "macos")
                     && self.session.is_some()
                     && self.host_source != HostSourceMode::Synthetic
                     && local_perms.is_missing(PermissionKind::ScreenRecording)
                 {
                     let msg = format!(
-                        "Screen Recording permission required for {} — opening System Settings; enable it and click Relaunch App.",
+                        "Screen Recording permission required for {} — opening System Settings; enable it and click Relaunch app.",
                         local_perms.responsible_app
                     );
                     self.host_streaming = false;
@@ -3644,6 +3794,12 @@ impl ViewerState {
     pub(crate) fn request_permission(&mut self, kind: PermissionKind) {
         let perm_name = self.permissions.display_title(kind).to_owned();
         if let Some(sess) = &self.session {
+            if !cfg!(target_os = "macos") && !self.seat_agent_connected {
+                self.notice = Some(format!(
+                    "Configure {perm_name} in your desktop environment settings (System Settings deep-links are macOS-only)."
+                ));
+                return;
+            }
             self.notice = Some(format!(
                 "Opening {perm_name} settings for {}...",
                 self.permissions.responsible_app
@@ -3768,7 +3924,8 @@ impl ViewerState {
     pub(crate) fn sync_capture_backends(&mut self, tx: Option<&mut Tx>) {
         let can_forward = self.can_forward_input();
         self.rt_bridge.set_input_allowed(can_forward);
-        self.rt_bridge.set_sensitivity(self.pointer_lock_sensitivity);
+        self.rt_bridge
+            .set_sensitivity(self.pointer_lock_sensitivity);
         #[cfg(target_os = "macos")]
         {
             self.mac_tap.sync(
@@ -6457,5 +6614,95 @@ mod tests {
 
         window.close();
         let _ = session.teardown();
+    }
+
+    #[test]
+    fn self_loopback_share_target_is_rejected_up_front() {
+        let mut s = ViewerState {
+            listen_addr: Some("127.0.0.1:24940".into()),
+            peer_addr_input: TextEdit::new("127.0.0.1:24940"),
+            ..ViewerState::default()
+        };
+        s.start_sharing_from_input();
+        assert!(!s.host_streaming);
+        assert!(
+            s.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("own listen address"))
+        );
+
+        // Wildcard listener port also blocks loopback share to the same port.
+        s.listen_addr = Some("0.0.0.0:24940".into());
+        s.notice = None;
+        s.start_sharing_from_input();
+        assert!(!s.host_streaming);
+        assert!(s.notice.is_some());
+
+        // A different port is permitted.
+        s.peer_addr_input = TextEdit::new("127.0.0.1:24941");
+        s.start_sharing_from_input();
+        assert!(s.host_streaming);
+    }
+
+    #[test]
+    fn virtual_display_toggle_never_flips_state_in_live_production_seat_mode() {
+        let session = test_session("vd-prod-seat-mode");
+        let mut s = ViewerState {
+            session: Some(session.clone()),
+            ..ViewerState::default()
+        };
+        s.topology.virtual_display_active = false;
+        s.toggle_virtual_display();
+        assert!(!s.topology.virtual_display_active);
+        assert!(
+            s.notice
+                .as_deref()
+                .is_some_and(|n| n.contains("production seat mode"))
+        );
+        let _ = session.teardown();
+    }
+
+    #[test]
+    fn linux_permission_probe_refines_headless_x11_accessibility_honestly() {
+        let report = fixture_permission_report(
+            PermissionStatus::Granted,
+            PermissionStatus::Granted,
+            PermissionStatus::NotApplicable,
+        );
+        let headless = refine_linux_accessibility_status(report.clone(), false, false);
+        assert!(headless.is_missing(PermissionKind::Accessibility));
+        assert!(
+            !refine_linux_accessibility_status(report.clone(), true, false)
+                .is_missing(PermissionKind::Accessibility)
+        );
+        assert!(
+            !refine_linux_accessibility_status(report, false, true)
+                .is_missing(PermissionKind::Accessibility)
+        );
+    }
+
+    #[test]
+    fn live_topology_starts_empty_without_fixture_dimensions() {
+        let live = TopologyState::live();
+        assert!(live.local_topology.displays.is_empty());
+        assert!(live.remote_topology.displays.is_empty());
+        assert_eq!(live.local_name, "Local seat");
+        assert_eq!(live.remote_name, "No remote peer");
+    }
+
+    #[test]
+    fn clean_error_text_strips_os_error_suffix_only() {
+        assert_eq!(
+            clean_error_text("No such file or directory (os error 2)"),
+            "No such file or directory"
+        );
+        assert_eq!(
+            clean_error_text("Connection refused (os error 111)"),
+            "Connection refused"
+        );
+        assert_eq!(
+            clean_error_text("Plain error message"),
+            "Plain error message"
+        );
     }
 }
