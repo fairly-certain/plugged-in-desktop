@@ -808,7 +808,7 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
     let body = col()
         .w_full()
         .min_h(0.0)
-        .max_h(220.0)
+        .max_h(210.0)
         .scroll(rune::ScrollSpec::default())
         .gap(METRICS.gap_sm)
         .child(
@@ -889,8 +889,7 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
                 .color(p.muted())
                 .wrap()
                 .w_full(),
-        )
-        .child(stress_controls(stress.stage, p));
+        );
 
     col()
         .key("waterfall-hud")
@@ -952,6 +951,7 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
                 ),
         )
         .child(body)
+        .child(stress_controls(stress.stage, p))
 }
 
 fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
