@@ -49,12 +49,13 @@ jobs:
             libxkbcommon-dev libwayland-dev libx11-dev \
             libpipewire-0.3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libopus-dev libasound2-dev
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       - name: Clippy (all targets, -D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: mbx clippy --workspace --all-targets -- -D warnings
       - name: Unit & integration tests
         env:
           RUST_MIN_STACK: "8388608"
-        run: cargo test --workspace
+        run: mbx test --workspace
 
   macos-check:
     needs: guards
@@ -69,9 +70,10 @@ jobs:
           components: clippy, rustfmt
       - name: Install macOS build dependencies
         run: brew install opus pkg-config
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       - name: Clippy (all targets, -D warnings)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: mbx clippy --workspace --all-targets -- -D warnings
       - name: Unit & integration tests
         env:
           RUST_MIN_STACK: "8388608"
-        run: cargo test --workspace
+        run: mbx test --workspace
