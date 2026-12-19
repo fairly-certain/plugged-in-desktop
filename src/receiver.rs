@@ -578,6 +578,18 @@ pub(crate) fn manual_screen_stop_update(
     }
 }
 
+/// Turn internal disconnect strings into plain, user-readable messages.
+#[must_use]
+pub(crate) fn humanize_disconnect_reason(reason: &str) -> String {
+    let cleaned = crate::state::clean_error_text(reason);
+    if cleaned.eq_ignore_ascii_case("host encoder thread exited")
+        || cleaned.contains("Host encoder thread exited")
+    {
+        return "The remote screen share stopped unexpectedly.".to_owned();
+    }
+    cleaned
+}
+
 /// Format an explicit, user-visible disconnect notice preserving any captured session/error reason.
 #[must_use]
 pub(crate) fn format_disconnect_notice(
@@ -585,7 +597,9 @@ pub(crate) fn format_disconnect_notice(
     listen_addr: SocketAddr,
     reason: Option<&str>,
 ) -> String {
-    let reason = reason.map(str::trim).filter(|r| !r.is_empty());
+    let reason = reason
+        .map(humanize_disconnect_reason)
+        .filter(|r| !r.is_empty());
     let peer = peer_label.map(str::trim).filter(|p| !p.is_empty());
     match (peer, reason) {
         (Some(peer), Some(reason)) => {
@@ -646,11 +660,22 @@ pub(crate) fn disconnect_update_with_confirmations(
         }
         let dismissed = st.reconnect.is_dismissed();
         let prev_peer = st.seat_viewer.as_ref().map(|v| v.host_label.clone());
-        let peer_label = prev_peer.clone().or_else(|| {
+        let raw_peer_label = prev_peer.clone().or_else(|| {
             st.video_peer_connected
                 .then(|| st.telemetry.peer_label.clone())
         });
+        // Avoid leaking ephemeral client UDP source ports (e.g. `127.0.0.1:37006`) next to the
+        // listener port (`127.0.0.1:24940`) when there is no human peer label.
+        let is_raw_ephemeral = prev_peer.is_none()
+            && raw_peer_label
+                .as_deref()
+                .is_some_and(|l| l.parse::<SocketAddr>().is_ok());
         let peer_addr = st.video_peer_addr;
+        let peer_label = if is_raw_ephemeral {
+            Some(listen_addr.to_string())
+        } else {
+            raw_peer_label
+        };
         // A recovery that gave up already said why. A disconnect with no reason of its own
         // keeps that one.
         let earlier_reason = (st.status == ConnectionStatus::Disconnected)
@@ -676,7 +701,7 @@ pub(crate) fn disconnect_update_with_confirmations(
             return;
         }
         let reason = reason
-            .map(|r| r.trim().to_owned())
+            .map(|r| humanize_disconnect_reason(&r))
             .filter(|r| !r.is_empty())
             .or(earlier_reason);
         st.show_disconnect_notice(format_disconnect_notice(
@@ -1131,6 +1156,7 @@ impl ScreenShareHost for RuneScreenShareHost {
         status: String,
     ) {
         self.handle.update(move |st, _tx| {
+            let status = humanize_disconnect_reason(&status);
             st.host_streaming = streaming;
             if let Some(addr) = target {
                 st.host_target = Some(addr.to_string());
@@ -1624,7 +1650,7 @@ fn spawn_seat_poller(
                                 last_connected = Some(false);
                                 last_desc = None;
                                 last_err = Some(msg.clone());
-                                let local_perms = plugged_in_platform::probe_permissions();
+                                let local_perms = crate::state::probe_local_permissions();
                                 handle.update(move |st, _tx| {
                                     st.seat_agent_connected = false;
                                     st.seat_agent_error = Some(msg);
@@ -1640,7 +1666,7 @@ fn spawn_seat_poller(
                                 .to_owned();
                         if last_connected != Some(false) {
                             last_connected = Some(false);
-                            let local_perms = plugged_in_platform::probe_permissions();
+                            let local_perms = crate::state::probe_local_permissions();
                             handle.update(move |st, _tx| {
                                 st.seat_agent_connected = false;
                                 st.seat_agent_error = Some(msg);
@@ -2124,19 +2150,20 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                     }
                     Some(Err(err)) => {
                         let msg = err.to_string();
-                        let fresh = plugged_in_platform::probe_permissions();
+                        let fresh = crate::state::probe_local_permissions();
                         h.update(move |st, _tx| {
                             st.seat_agent_connected = false;
                             st.seat_agent_error = Some(msg.clone());
                             st.seat_descriptor = None;
                             st.permissions = fresh;
                             st.notice = Some(format!(
-                                "plugged-in-agent not reachable ({msg}); showing local probe."
+                                "plugged-in-agent not reachable ({}); showing local probe.",
+                                crate::state::clean_error_text(&msg)
                             ));
                         });
                     }
                     None => {
-                        let fresh = plugged_in_platform::probe_permissions();
+                        let fresh = crate::state::probe_local_permissions();
                         h.update(move |st, _tx| {
                             st.permissions = fresh;
                             st.notice = Some("Refreshed local OS permission statuses.".into());
@@ -2232,7 +2259,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
 
                     // Fallback when plugged-in-agent is not yet running.
                     let req_err = plugged_in_platform::request_and_open_settings(kind).err();
-                    let fresh = plugged_in_platform::probe_permissions();
+                    let fresh = crate::state::probe_local_permissions();
                     let err_msg = req_err.map(|e| format!("{}: {e}", kind.title()));
                     h.update(move |st, _tx| {
                         st.permissions = fresh;
@@ -5518,6 +5545,44 @@ mod tests {
                 ));
                 let _ = session.teardown().expect("first teardown");
             });
+        }
+
+        #[test]
+        fn disconnect_humanizes_encoder_exit_and_hides_ephemeral_client_port() {
+            assert_eq!(
+                humanize_disconnect_reason("Host encoder thread exited"),
+                "The remote screen share stopped unexpectedly."
+            );
+            assert_eq!(
+                humanize_disconnect_reason("Socket failed (os error 104)"),
+                "Socket failed"
+            );
+
+            let listen: SocketAddr = "127.0.0.1:24940".parse().expect("listen");
+            let ephemeral: SocketAddr = "127.0.0.1:37006".parse().expect("ephemeral");
+            let mut st = ViewerState::scene_viewer_live();
+            st.video_peer_connected = true;
+            st.video_peer_addr = Some(ephemeral);
+            st.telemetry.peer_label = ephemeral.to_string();
+            st.seat_viewer = None;
+            st.listen_addr = Some(listen.to_string());
+
+            disconnect_update(
+                ViewerScope::shared(),
+                listen,
+                Some("Host encoder thread exited".into()),
+                None,
+            )(&mut st);
+
+            assert_eq!(
+                st.reconnect.last_peer_label.as_deref(),
+                Some("127.0.0.1:24940")
+            );
+            assert_eq!(st.reconnect.last_peer_addr, Some(ephemeral));
+            assert_eq!(
+                st.reconnect.reason.as_deref(),
+                Some("The remote screen share stopped unexpectedly.")
+            );
         }
     }
 }
