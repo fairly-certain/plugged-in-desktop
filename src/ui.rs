@@ -9,11 +9,12 @@
 //! - Progressive macOS TCC (`Plugged-In Agent.app` + macOS 27 `Device Control and Data Access`)
 //!   & Linux Wayland Portal Permissions Onboarding.
 
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use plugged_in_desktop_surface::capture::{CaptureTier, is_release_chord};
 use plugged_in_desktop_surface::cursor::CanvasCursorKind;
-use plugged_in_desktop_surface::geometry::local_to_stream_norm;
+use plugged_in_desktop_surface::geometry::{fit_rect, local_to_stream_norm};
 use plugged_in_desktop_surface::wheel::{
     WheelEncodeOutcome, WheelGesturePhase, WheelInput, WheelRouting, WheelWireAction,
     encode_wheel_event,
@@ -23,8 +24,8 @@ use plugged_in_protocol::{
     PermissionStatus, SeatReadiness, StressPreset,
 };
 use rune::{
-    ColorScheme, Cursor, Cx, Drag, El, GesturePhase, Key, KeyEvent, Mods, Phase, PhysicalInput,
-    PhysicalKeyCode, PointerEvent, SurfaceFit, Tx, WheelEvent, col, el, row, text,
+    ColorScheme, Cursor, Cx, Drag, DropFeedback, El, GesturePhase, Key, KeyEvent, Mods, Phase,
+    PhysicalInput, PhysicalKeyCode, PointerEvent, SurfaceFit, Tx, WheelEvent, col, el, row, text,
 };
 use rune_kit::{Button, ButtonVariant, TextInput};
 
@@ -34,7 +35,8 @@ use plugged_in_session::{StressStage, WaterfallSnapshot};
 
 use crate::link_hud::{CAPPED_RECOVERY_MAX_FPS, CAPPED_RECOVERY_MAX_MBPS, LinkRoute, breaches_cap};
 use crate::state::{
-    ConnectionStatus, HostSourceMode, ReconnectUiState, SessionCommand, ShellTab, ViewerState,
+    ConnectionStatus, FileDropDecision, HostSourceMode, ReconnectUiState, SessionCommand, ShellTab,
+    ViewerState,
 };
 use crate::theme::{METRICS, Paint};
 
@@ -1065,6 +1067,96 @@ fn capture_hud_pill(state: &ViewerState, p: Paint) -> Option<El> {
     )
 }
 
+/// Non-intrusive top-right status pill shown while Rung 2 lazy `PIFS` mounts are active.
+fn file_drop_lazy_mount_pill(state: &ViewerState, p: Paint) -> Option<El> {
+    let count = state.file_drop.active_lazy_mounts;
+    if count == 0 {
+        return None;
+    }
+    let label = if count == 1 {
+        "1 lazy mount active".to_owned()
+    } else {
+        format!("{count} lazy mounts active")
+    };
+    let accent = p.info();
+    Some(
+        row()
+            .inert()
+            .absolute(0.0, 14.0)
+            .w_full()
+            .justify_end()
+            .px(14.0)
+            .child(
+                el().key("viewer-lazy-mount-pill")
+                    .inert()
+                    .fill(p.bg_panel())
+                    .border(1.0, accent.fg)
+                    .radius(999.0)
+                    .px(12.0)
+                    .py(5.0)
+                    .child(
+                        text(label)
+                            .role("status")
+                            .font(p.mono_metric())
+                            .color(p.text()),
+                    ),
+            ),
+    )
+}
+
+/// Fitted-video drop zone overlay shown while an OS file drag hovers `"viewer-capture"`.
+fn file_drop_overlay(state: &ViewerState, p: Paint) -> Option<El> {
+    let hover = state.file_drop.hover?;
+    let (accepted, pill_text) = match hover.decision {
+        FileDropDecision::Allowed { .. } => {
+            let peer = state.file_drop_peer_label();
+            let msg = if hover.file_count <= 1 {
+                format!("Drop to send to {peer}")
+            } else {
+                format!("Drop {} files to send to {peer}", hover.file_count)
+            };
+            (true, msg)
+        }
+        FileDropDecision::Blocked(reason) => (false, reason.to_owned()),
+    };
+    let accent = if accepted { p.info() } else { p.warning() };
+    let [vw, vh] = state.viewport_size;
+    let r = fit_rect(vw, vh, state.telemetry.width, state.telemetry.height);
+    let (rx, ry, rw, rh) = if r.w > 1.0 && r.h > 1.0 {
+        (r.x, r.y, r.w, r.h)
+    } else {
+        (0.0, 0.0, vw, vh)
+    };
+    let mut ring = col()
+        .key("viewer-file-drop-overlay")
+        .inert()
+        .absolute(rx, ry)
+        .border(2.0, accent.border)
+        .fill(accent.bg.alpha(0.14))
+        .radius(if accepted { 6.0 } else { 4.0 })
+        .items_center()
+        .justify_center()
+        .child(
+            el().key("viewer-file-drop-pill")
+                .inert()
+                .fill(p.bg_panel())
+                .border(1.0, accent.fg)
+                .radius(999.0)
+                .px(14.0)
+                .py(6.0)
+                .child(
+                    text(pill_text)
+                        .role("status")
+                        .font(p.mono_metric())
+                        .color(p.text()),
+                ),
+        );
+    if rw > 0.0 && rh > 0.0 {
+        ring = ring.size(rw, rh);
+    }
+    Some(ring)
+}
+
 /// Hardware cursor glyph over the video (mounted only in `ViewOnly`, paused, or physical host
 /// mouse takeover — never alongside a visible local OS cursor inside `fit_rect`).
 ///
@@ -1805,6 +1897,51 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
             handle_viewer_drag(s, d);
             tx.live_only();
         })
+        .accepts_drag(|s: &ViewerState, paths| {
+            !paths.is_empty() && s.evaluate_file_drop_gate().is_none()
+        })
+        .drop_feedback(|s: &ViewerState, info| {
+            match s.evaluate_file_drop(info.paths(), info.point().map(|p| (p.x, p.y))) {
+                FileDropDecision::Allowed { .. } => DropFeedback::copy(),
+                FileDropDecision::Blocked(_) => DropFeedback::none(),
+            }
+        })
+        .on_drop_hover(|s: &mut ViewerState, over: bool, tx: &mut Tx| {
+            let changed = if over {
+                let paths = tx.drag_paths().unwrap_or(&[]);
+                let pt = tx.drop_point().map(|p| (p.x, p.y));
+                s.update_file_drop_hover(paths, pt)
+            } else {
+                s.clear_file_drop_hover()
+            };
+            if !changed {
+                tx.live_only();
+            }
+        })
+        .on_drop_move(|s: &mut ViewerState, pe: PointerEvent, tx: &mut Tx| {
+            let paths = tx.drag_paths().unwrap_or(&[]);
+            if !s.update_file_drop_hover(paths, Some((pe.x, pe.y))) {
+                tx.live_only();
+            }
+        })
+        .on_drop_rejected_hover(|s: &mut ViewerState, over: bool, tx: &mut Tx| {
+            let changed = if over {
+                let paths = tx.drag_paths().unwrap_or(&[]);
+                let pt = tx.drop_point().map(|p| (p.x, p.y));
+                s.update_file_drop_hover(paths, pt)
+            } else {
+                s.clear_file_drop_hover()
+            };
+            if !changed {
+                tx.live_only();
+            }
+        })
+        .on_drop_files(|s: &mut ViewerState, paths: &[PathBuf], tx: &mut Tx| {
+            let _ = s.submit_file_drop(paths, tx.drop_point().map(|p| (p.x, p.y)));
+        })
+        .on_drop_rejected(|s: &mut ViewerState, paths: &[PathBuf], tx: &mut Tx| {
+            let _ = s.submit_file_drop(paths, tx.drop_point().map(|p| (p.x, p.y)));
+        })
         .on_wheel(|s: &mut ViewerState, w: WheelEvent, tx: &mut Tx| {
             if s.status.blocks_input()
                 || (s.capture.is_pointer_locked() && s.is_rt_tap_streaming_pointer())
@@ -1889,8 +2026,16 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
         surface_box = surface_box.child(cursor_el);
     }
 
+    if let Some(drop_el) = file_drop_overlay(state, p) {
+        surface_box = surface_box.child(drop_el);
+    }
+
     if let Some(pill) = capture_hud_pill(state, p) {
         surface_box = surface_box.child(pill);
+    }
+
+    if let Some(lazy_pill) = file_drop_lazy_mount_pill(state, p) {
+        surface_box = surface_box.child(lazy_pill);
     }
 
     if immersive {
@@ -5749,5 +5894,401 @@ mod tests {
         click(&mut rt, "tab-peers");
         assert!(rt.find("host-share-card").is_none());
         assert!(rt.find("peers-sharing-on-viewer-note").is_some());
+    }
+
+    #[test]
+    fn file_drop_inside_fitted_video_queues_exact_normalized_coords() {
+        let s = ViewerState::scene_viewer_live();
+        let mut rt = Runtime::new(s, view, (1280.0, 900.0), Env::new(true, 1.0));
+        rt.check_live_only(false);
+        let _ = rt.frame(0.0);
+        let _ = rt.frame(1.0 / 60.0);
+        let rect = rt.presented("viewer-capture").expect("viewer-capture").0;
+        let fit = fit_rect(
+            rect[2],
+            rect[3],
+            rt.state.telemetry.width,
+            rt.state.telemetry.height,
+        );
+        let local_x = fit.x + fit.w * 0.25;
+        let local_y = fit.y + fit.h * 0.75;
+        let win_pt = (rect[0] + local_x, rect[1] + local_y);
+        let (_, _, expected_x, expected_y) = local_to_stream_norm(
+            local_x,
+            local_y,
+            rect[2],
+            rect[3],
+            rt.state.telemetry.width,
+            rt.state.telemetry.height,
+        )
+        .expect("point is inside fitted video");
+        let files = vec![
+            PathBuf::from("/tmp/report.pdf"),
+            PathBuf::from("/tmp/notes.txt"),
+        ];
+
+        // Hover enters inside video rect: Copy-only feedback + overlay shown.
+        rt.drag_files(files.clone(), Some(win_pt));
+        let _ = rt.frame(2.0 / 60.0);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::copy()));
+        assert!(rt.find("viewer-file-drop-overlay").is_some());
+        assert!(rt.find("viewer-file-drop-pill").is_some());
+        assert_eq!(
+            rt.state.file_drop.hover.map(|h| h.file_count),
+            Some(files.len())
+        );
+
+        // Moving inside the video rect keeps the same render key and DropFeedback::copy().
+        // Note: Rune `1f01326` always commits `Action::Files` (see `live_only_handler`), so we
+        // verify our own render-key stability directly rather than `rt.stats.rebuilds`.
+        let key_before = rt.state.file_drop_render_key();
+        let moved_pt = (rect[0] + fit.x + fit.w * 0.5, rect[1] + fit.y + fit.h * 0.5);
+        assert!(rt.drag_files_to(Some(moved_pt)));
+        let _ = rt.frame(3.0 / 60.0);
+        assert_eq!(rt.state.file_drop_render_key(), key_before);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::copy()));
+        assert!(
+            !rt.state
+                .update_file_drop_hover(&files, Some((fit.x + fit.w * 0.6, fit.y + fit.h * 0.6)))
+        );
+
+        // Drop at original point queues PendingFileDrop with exact normalized coordinates.
+        rt.drop_files(files.clone(), Some(win_pt));
+        let _ = rt.frame(4.0 / 60.0);
+        assert!(rt.state.file_drop.hover.is_none());
+        assert!(rt.find("viewer-file-drop-overlay").is_none());
+        let queued = rt.state.file_drop.queued();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].viewer_generation, rt.state.viewer_generation);
+        assert_eq!(queued[0].paths, files);
+        assert_eq!(queued[0].x_norm, expected_x);
+        assert_eq!(queued[0].y_norm, expected_y);
+        assert!(
+            rt.state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("Queued 2 files")),
+            "unexpected notice: {:?}",
+            rt.state.notice
+        );
+    }
+
+    #[test]
+    fn file_drop_on_letterbox_margin_is_rejected_without_clamping() {
+        // Tall viewport guarantees generous top/bottom letterbox bars for 16:9 video.
+        let s = ViewerState::scene_viewer_live();
+        let mut rt = Runtime::new(s, view, (640.0, 900.0), Env::new(true, 1.0));
+        let _ = rt.frame(0.0);
+        let rect = rt.presented("viewer-capture").expect("viewer-capture").0;
+        let fit = fit_rect(
+            rect[2],
+            rect[3],
+            rt.state.telemetry.width,
+            rt.state.telemetry.height,
+        );
+        assert!(fit.y > 20.0, "expected top letterbox bar, got fit={fit:?}");
+        let letterbox_pt = (rect[0] + rect[2] * 0.5, rect[1] + fit.y * 0.5);
+        let files = vec![PathBuf::from("/tmp/slide.png")];
+
+        rt.drag_files(files.clone(), Some(letterbox_pt));
+        let _ = rt.frame(1.0 / 60.0);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::none()));
+        assert_eq!(
+            rt.state.file_drop.hover.map(|h| h.decision),
+            Some(FileDropDecision::Blocked(
+                crate::state::FILE_DROP_BLOCK_OUTSIDE_VIDEO
+            ))
+        );
+        assert!(rt.find("viewer-file-drop-pill").is_some());
+
+        rt.drop_files(files, Some(letterbox_pt));
+        let _ = rt.frame(2.0 / 60.0);
+        assert!(rt.state.file_drop.queued().is_empty());
+        assert!(rt.state.file_drop.hover.is_none());
+    }
+
+    #[test]
+    fn file_drop_rejects_view_only_reconnecting_and_paused_sessions() {
+        for (label, setup, expected_reason) in [
+            (
+                "view_only",
+                Box::new(|s: &mut ViewerState| s.set_input_forwarding(false))
+                    as Box<dyn Fn(&mut ViewerState)>,
+                crate::state::FILE_DROP_BLOCK_VIEW_ONLY,
+            ),
+            (
+                "reconnecting",
+                Box::new(|s: &mut ViewerState| s.status = ConnectionStatus::Reconnecting),
+                crate::state::FILE_DROP_BLOCK_NOT_LIVE,
+            ),
+            (
+                "disconnected_flag",
+                Box::new(|s: &mut ViewerState| {
+                    s.status = ConnectionStatus::Disconnected;
+                    s.reconnect.in_flight = false;
+                }),
+                crate::state::FILE_DROP_BLOCK_NOT_LIVE,
+            ),
+        ] {
+            let mut s = ViewerState::scene_viewer_live();
+            setup(&mut s);
+            let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
+            let _ = rt.frame(0.0);
+            let files = vec![PathBuf::from("/tmp/doc.txt")];
+            let Some((rect, _)) = rt.presented("viewer-capture") else {
+                // Disconnected state mounts the disconnect card instead of the viewer canvas.
+                rt.drop_files(files, Some((640.0, 400.0)));
+                let _ = rt.frame(1.0 / 60.0);
+                assert!(rt.state.file_drop.queued().is_empty(), "{label}");
+                continue;
+            };
+            let centre = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+            rt.drag_files(files.clone(), Some(centre));
+            let _ = rt.frame(1.0 / 60.0);
+            assert_eq!(
+                rt.drop_feedback(),
+                Some(&DropFeedback::none()),
+                "{label} hover feedback"
+            );
+            assert_eq!(
+                rt.state.file_drop.hover.map(|h| h.decision),
+                Some(FileDropDecision::Blocked(expected_reason)),
+                "{label} hover reason"
+            );
+
+            rt.drop_files(files, Some(centre));
+            let _ = rt.frame(2.0 / 60.0);
+            assert!(rt.state.file_drop.queued().is_empty(), "{label} queued");
+            assert_eq!(
+                rt.state.notice.as_deref(),
+                Some(expected_reason),
+                "{label} notice"
+            );
+            assert!(rt.state.file_drop.hover.is_none(), "{label} hover cleared");
+        }
+    }
+
+    #[test]
+    fn file_drop_rejects_while_pointer_locked() {
+        let s = ViewerState::scene_viewer_live();
+        let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
+        let _ = rt.frame(0.0);
+        rt.update(|s, tx| {
+            assert!(s.toggle_pointer_lock(tx, 1_000));
+        });
+        let _ = rt.frame(1.0 / 60.0);
+        assert!(rt.state.capture.is_pointer_locked());
+        let rect = rt.presented("viewer-capture").expect("viewer-capture").0;
+        let centre = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        let files = vec![PathBuf::from("/tmp/map.pak")];
+
+        rt.drag_files(files.clone(), Some(centre));
+        let _ = rt.frame(2.0 / 60.0);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::none()));
+        assert_eq!(
+            rt.state.file_drop.hover.map(|h| h.decision),
+            Some(FileDropDecision::Blocked(
+                crate::state::FILE_DROP_BLOCK_POINTER_LOCKED
+            ))
+        );
+
+        rt.drop_files(files, Some(centre));
+        let _ = rt.frame(3.0 / 60.0);
+        assert!(rt.state.file_drop.queued().is_empty());
+        assert_eq!(
+            rt.state.notice.as_deref(),
+            Some(crate::state::FILE_DROP_BLOCK_POINTER_LOCKED)
+        );
+    }
+
+    #[test]
+    fn file_drop_rejects_on_capped_recovery_relay_routes() {
+        use plugged_in_protocol::NetworkPath;
+
+        for route in [
+            LinkRoute::live(
+                CarrierTier::IrohRelay {
+                    capped_recovery: false,
+                },
+                NetworkPath::Unavailable,
+            ),
+            LinkRoute::live(
+                CarrierTier::TailscaleRelay,
+                NetworkPath::TailscaleDerp {
+                    region: "dub".into(),
+                },
+            ),
+            LinkRoute::live(CarrierTier::TailscaleRelay, NetworkPath::TailscalePeerRelay),
+        ] {
+            let mut s = ViewerState::scene_viewer_live();
+            s.telemetry.route = route.clone();
+            assert!(s.telemetry.route.is_capped_recovery(), "{route:?}");
+            let mut rt = Runtime::new(s, view, (1280.0, 800.0), Env::new(true, 1.0));
+            let _ = rt.frame(0.0);
+            let rect = rt.presented("viewer-capture").expect("viewer-capture").0;
+            let centre = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+            let files = vec![PathBuf::from("/tmp/archive.tar.zst")];
+
+            rt.drag_files(files.clone(), Some(centre));
+            let _ = rt.frame(1.0 / 60.0);
+            assert_eq!(rt.drop_feedback(), Some(&DropFeedback::none()), "{route:?}");
+            assert_eq!(
+                rt.state.file_drop.hover.map(|h| h.decision),
+                Some(FileDropDecision::Blocked(
+                    crate::state::FILE_DROP_BLOCK_RELAYED
+                )),
+                "{route:?}"
+            );
+
+            rt.drop_files(files, Some(centre));
+            let _ = rt.frame(2.0 / 60.0);
+            assert!(rt.state.file_drop.queued().is_empty(), "{route:?}");
+            assert_eq!(
+                rt.state.notice.as_deref(),
+                Some(crate::state::FILE_DROP_BLOCK_RELAYED),
+                "{route:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_drop_rechecks_gates_at_drop_time_rejects_empty_and_missing_point_and_invokes_sink() {
+        let mut s = ViewerState::scene_viewer_live();
+        assert_eq!(
+            s.submit_file_drop(&[], Some((640.0, 360.0))),
+            FileDropDecision::Blocked(crate::state::FILE_DROP_BLOCK_EMPTY)
+        );
+        assert!(s.file_drop.queued().is_empty());
+        assert_eq!(
+            s.submit_file_drop(&[PathBuf::from("/tmp/a.txt")], None),
+            FileDropDecision::Blocked(crate::state::FILE_DROP_BLOCK_OUTSIDE_VIDEO)
+        );
+        assert!(s.file_drop.queued().is_empty());
+
+        // Mid-drag transition from interactive to ViewOnly must reject at drop time.
+        let mut rt = Runtime::new(
+            ViewerState::scene_viewer_live(),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        let _ = rt.frame(0.0);
+        let rect = rt.presented("viewer-capture").expect("viewer-capture").0;
+        let centre = (rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5);
+        let files = vec![PathBuf::from("/tmp/secret.bin")];
+        rt.drag_files(files.clone(), Some(centre));
+        let _ = rt.frame(1.0 / 60.0);
+        assert_eq!(rt.drop_feedback(), Some(&DropFeedback::copy()));
+
+        rt.update(|s, _| s.set_input_forwarding(false));
+        let _ = rt.frame(2.0 / 60.0);
+        rt.drop_files(files.clone(), Some(centre));
+        let _ = rt.frame(3.0 / 60.0);
+        assert!(rt.state.file_drop.queued().is_empty());
+        assert_eq!(
+            rt.state.notice.as_deref(),
+            Some(crate::state::FILE_DROP_BLOCK_VIEW_ONLY)
+        );
+
+        // Pluggable sink receives validated PendingFileDrop when interactive again.
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_log = std::sync::Arc::clone(&received);
+        rt.update(|s, _| {
+            s.set_input_forwarding(true);
+            s.set_file_drop_sink(std::sync::Arc::new(move |drop| {
+                sink_log
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(drop.clone());
+                Ok(())
+            }));
+        });
+        let _ = rt.frame(4.0 / 60.0);
+        rt.drop_files(files.clone(), Some(centre));
+        let _ = rt.frame(5.0 / 60.0);
+        assert!(rt.state.file_drop.queued().is_empty());
+        let sent = received.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].viewer_generation, rt.state.viewer_generation);
+        assert_eq!(sent[0].paths, files);
+        assert!(
+            rt.state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Sending 1 file to ")),
+            "unexpected sink notice: {:?}",
+            rt.state.notice
+        );
+    }
+
+    #[test]
+    fn lazy_mount_pill_tracks_active_lazy_mounts_and_hides_on_close_or_reset() {
+        use crate::state::FileDropStatus;
+
+        let mut rt = Runtime::new(
+            ViewerState::scene_viewer_live(),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        let _ = rt.frame(0.0);
+        assert!(rt.find("viewer-lazy-mount-pill").is_none());
+
+        rt.update(|s, _| {
+            let drop_gen = s.viewer_generation;
+            assert!(s.apply_file_drop_status(
+                drop_gen,
+                FileDropStatus::LazyMountActive {
+                    transfer_id: 7,
+                    total_entries: 1,
+                    total_bytes: 128,
+                },
+            ));
+        });
+        let _ = rt.frame(1.0 / 60.0);
+        assert!(rt.find("viewer-lazy-mount-pill").is_some());
+        assert!(
+            rt.state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Mounted 1 file (128 B) lazily on "))
+        );
+
+        rt.update(|s, _| {
+            let drop_gen = s.viewer_generation;
+            assert!(s.apply_file_drop_status(
+                drop_gen,
+                FileDropStatus::LazyMountClosed {
+                    transfer_id: 7,
+                    closure: plugged_in_session::LazyOfferClosure::HostClosed,
+                },
+            ));
+        });
+        let _ = rt.frame(2.0 / 60.0);
+        assert!(rt.find("viewer-lazy-mount-pill").is_none());
+        assert!(
+            rt.state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Lazy mount closed by "))
+        );
+
+        // Also ensure resetting the viewer clears any active lazy mount pill.
+        rt.update(|s, _| {
+            let drop_gen = s.viewer_generation;
+            assert!(s.apply_file_drop_status(
+                drop_gen,
+                FileDropStatus::LazyMountActive {
+                    transfer_id: 8,
+                    total_entries: 2,
+                    total_bytes: 256,
+                },
+            ));
+        });
+        let _ = rt.frame(3.0 / 60.0);
+        assert!(rt.find("viewer-lazy-mount-pill").is_some());
+        rt.update(|s, _| s.reset_viewer());
+        let _ = rt.frame(4.0 / 60.0);
+        assert!(rt.find("viewer-lazy-mount-pill").is_none());
     }
 }

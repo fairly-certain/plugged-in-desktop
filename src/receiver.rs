@@ -1456,12 +1456,19 @@ pub(crate) fn commit_and_attach_seat_screen_viewer<C: SeatClient>(
 ) -> Result<(ViewerSessionGrant, PinnedViewerHandle), String> {
     let PreparedSeatScreenViewer {
         session_id,
+        offer,
         transport,
-        ..
     } = prepared;
+    let pifs_caps = plugged_in_protocol::negotiate_pifs_capabilities(
+        answer.pifs_capabilities,
+        offer.pifs_capabilities,
+    );
     let grant = commit_seat_screen_viewer_grant(client, &session_id, answer)?;
     match spawn_seat_pinned_viewer(&grant, transport, host, telemetry) {
-        Ok(handle) => Ok((grant, handle)),
+        Ok(handle) => {
+            handle.set_pifs_capabilities(pifs_caps);
+            Ok((grant, handle))
+        }
         Err(err) => {
             let _ = client.stop_screen_session(Some(session_id));
             Err(format!("viewer grant rejected: {err}"))
@@ -4552,6 +4559,61 @@ mod tests {
         #[test]
         fn seat_viewer_handoff_host_dials_viewer_view_only() {
             run_seat_viewer_handoff(ScreenDialDirection::HostDialsViewer, false);
+        }
+
+        #[test]
+        fn commit_and_attach_negotiates_pifs_capabilities() {
+            use plugged_in_protocol::PifsCapabilities;
+            for (offer_caps, answer_caps, expected) in [
+                (
+                    Some(PifsCapabilities::eager_and_lazy()),
+                    Some(PifsCapabilities::eager_and_lazy()),
+                    PifsCapabilities::eager_and_lazy(),
+                ),
+                (
+                    Some(PifsCapabilities::eager_and_lazy()),
+                    Some(PifsCapabilities {
+                        eager: true,
+                        lazy_mount: false,
+                    }),
+                    PifsCapabilities {
+                        eager: true,
+                        lazy_mount: false,
+                    },
+                ),
+                (None, None, PifsCapabilities::none()),
+            ] {
+                let fake = fake_client();
+                let sid = "pifs-cap-test".to_owned();
+                let mut prepared = prepare_seat_screen_viewer(
+                    &fake,
+                    sid,
+                    "maybe".into(),
+                    "display".into(),
+                    true,
+                    ScreenDialDirection::ViewerDialsHost,
+                    LOOPBACK,
+                    true,
+                )
+                .expect("prepare");
+                prepared.offer.pifs_capabilities = offer_caps;
+                let mut answer = fake
+                    .accept_screen_offer(prepared.offer.clone())
+                    .expect("host answer");
+                answer.pifs_capabilities = answer_caps;
+                let sink = Arc::new(CountingSink::default());
+                let (_grant, handle) = commit_and_attach_seat_screen_viewer(
+                    &fake,
+                    prepared,
+                    answer,
+                    Arc::clone(&sink) as Arc<dyn ScreenShareHost>,
+                    Some(Arc::new(TelemetryHub::in_memory())),
+                )
+                .expect("commit and attach");
+                assert_eq!(handle.pifs_capabilities(), Some(expected));
+                handle.shutdown();
+                drop(handle);
+            }
         }
 
         /// Run `test` on a production-shaped session: no harness, and no `seat.sock` client

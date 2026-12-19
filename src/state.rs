@@ -24,18 +24,19 @@ use plugged_in_desktop_surface::cursor::{
     HostTakeoverDetector, ViewerCursorDecision, ViewerCursorInputs, resolve_viewer_cursor,
 };
 use plugged_in_protocol::{
-    ActiveSeatSession, CursorOwner, CursorShape, DisplayRect, DisplayTopology, Edge, FormFactor,
-    InputEvent, InputKind, KeyTranslator, KeyboardProfile, PermissionEntry, PermissionKind,
-    PermissionReport, PermissionStatus, SEAT_PROTOCOL_VERSION, ScreenDialDirection,
-    ScreenPermission, ScreenShareAnswer, SeatDescriptor, SeatReadiness, SeatRole,
-    ViewerSessionGrant, cursor_overlay_top_left_px, hid,
+    ActiveSeatSession, CursorOwner, CursorShape, DisplayRect, DisplayTopology, DropOrigin,
+    DropTargetHint, Edge, FormFactor, InputEvent, InputKind, KeyTranslator, KeyboardProfile,
+    PermissionEntry, PermissionKind, PermissionReport, PermissionStatus, SEAT_PROTOCOL_VERSION,
+    ScreenDialDirection, ScreenPermission, ScreenShareAnswer, SeatDescriptor, SeatReadiness,
+    SeatRole, ViewerSessionGrant, cursor_overlay_top_left_px, hid,
 };
 use plugged_in_protocol::{CarrierTier, NetworkPath, StressDirective, StressPreset};
 use plugged_in_seat_client::{SeatClient, UnixSeatClient, default_seat_socket_path};
 pub(crate) use plugged_in_session::HostSourceMode;
 use plugged_in_session::{
-    CursorUpdate, PinnedViewerHandle, PinnedViewerTransport, ScreenShareHandle, ScreenShareHost,
-    TelemetryHub, WaterfallSnapshot,
+    CursorUpdate, LazyOfferClosure, PIFS_DEFAULT_MAX_QUOTA_BYTES, PinnedViewerHandle,
+    PinnedViewerTransport, ScreenShareHandle, ScreenShareHost, TelemetryHub, ViewerFileDropOutcome,
+    WaterfallSnapshot,
 };
 use rune::{
     AppHandle, ColorScheme, Live, Mods, NativeSurface, PhysicalKeyCode, PointerButtonEvent,
@@ -53,7 +54,7 @@ use crate::receiver::{
     EXIT_TEARDOWN_BUDGET, ExitStep, ExitTeardown, PreparedSeatScreenViewer, RuneScreenShareHost,
     ViewerExit, ViewerScope, run_exit_teardown,
 };
-use plugged_in_desktop_surface::geometry::fit_rect;
+use plugged_in_desktop_surface::geometry::{fit_rect, local_to_stream_norm};
 
 /// Top-level workspace tab in `plugged-in-desktop`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2708,6 +2709,8 @@ impl SessionHandle {
         }
         let generation = host.generation;
         let current = self.viewer_generation.clone();
+        let pifs_handle_weak = Arc::downgrade(&active.handle);
+        let pifs_app = self.app.clone();
         let interactive = grant.permissions == ScreenPermission::Interactive;
         let summary = SeatViewerSummary {
             session_id: grant.session_id.clone(),
@@ -2738,6 +2741,11 @@ impl SessionHandle {
                 )
             });
             st.seat_viewer = Some(summary);
+            st.set_file_drop_sink(make_pinned_viewer_file_drop_sink(
+                pifs_handle_weak,
+                pifs_app,
+                Some((Arc::clone(&current), generation)),
+            ));
         });
         Ok(())
     }
@@ -2952,6 +2960,388 @@ impl SessionHandle {
     }
 }
 
+/// Refusal reasons surfaced on both hover pills and drop toasts when OS file drag-and-drop is
+/// blocked by fail-closed viewer gates.
+pub(crate) const FILE_DROP_BLOCK_EMPTY: &str = "No files selected to drop";
+pub(crate) const FILE_DROP_BLOCK_NOT_LIVE: &str = "Connect to the remote screen to drop files";
+pub(crate) const FILE_DROP_BLOCK_VIEW_ONLY: &str = "View-only session — file drop disabled";
+pub(crate) const FILE_DROP_BLOCK_POINTER_LOCKED: &str = "Release pointer lock to drop files";
+pub(crate) const FILE_DROP_BLOCK_RELAYED: &str = "Paused on relayed connection";
+pub(crate) const FILE_DROP_BLOCK_OUTSIDE_VIDEO: &str = "Move onto the remote screen to drop";
+
+/// Result of evaluating all fail-closed OS file drag-and-drop gates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FileDropDecision {
+    /// Drop allowed at normalized stream coordinates (`0..=65535`).
+    Allowed { x_norm: u16, y_norm: u16 },
+    /// Drop rejected with a concise user-facing reason.
+    Blocked(&'static str),
+}
+
+/// Validated OS file drop payload ready for the `PIFS` `offer_files` transport hook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingFileDrop {
+    pub(crate) viewer_generation: u64,
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) x_norm: u16,
+    pub(crate) y_norm: u16,
+}
+
+/// Active OS file drag hover snapshot shown over the fitted video rect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileDropHover {
+    pub(crate) decision: FileDropDecision,
+    pub(crate) file_count: usize,
+}
+
+/// Summary of the most recent `PIFS` file-drop lifecycle event for UI feedback and tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FileDropStatus {
+    Sending {
+        count: usize,
+        peer: String,
+    },
+    EagerCompleted {
+        transfer_id: u64,
+        total_entries: usize,
+        total_bytes: u64,
+    },
+    LazyMountActive {
+        transfer_id: u64,
+        total_entries: usize,
+        total_bytes: u64,
+    },
+    LazyMountClosed {
+        transfer_id: u64,
+        closure: LazyOfferClosure,
+    },
+    Rejected {
+        reason: String,
+    },
+    Unsupported {
+        message: String,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+fn format_entry_count(count: usize) -> String {
+    if count == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("{count} files")
+    }
+}
+
+fn format_byte_count(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MIB {
+        format!("{:.1} KB", b / KIB)
+    } else if b < GIB {
+        format!("{:.1} MB", b / MIB)
+    } else {
+        format!("{:.1} GB", b / GIB)
+    }
+}
+
+impl FileDropStatus {
+    /// Human-readable status text shown in the viewer notice bar.
+    #[must_use]
+    pub(crate) fn format_notice(&self, peer: &str) -> String {
+        match self {
+            Self::Sending { count, peer } => {
+                format!("Sending {} to {peer}", format_entry_count(*count))
+            }
+            Self::EagerCompleted {
+                total_entries,
+                total_bytes,
+                ..
+            } => format!(
+                "Sent {} ({}) to {peer}",
+                format_entry_count(*total_entries),
+                format_byte_count(*total_bytes)
+            ),
+            Self::LazyMountActive {
+                total_entries,
+                total_bytes,
+                ..
+            } => format!(
+                "Mounted {} ({}) lazily on {peer}",
+                format_entry_count(*total_entries),
+                format_byte_count(*total_bytes)
+            ),
+            Self::LazyMountClosed { closure, .. } => match closure {
+                LazyOfferClosure::HostClosed => format!("Lazy mount closed by {peer}"),
+                LazyOfferClosure::Revoked => "Lazy mount revoked".to_owned(),
+                LazyOfferClosure::Cancelled(reason) => {
+                    format!("Lazy mount cancelled: {}", clean_error_text(reason))
+                }
+                LazyOfferClosure::Failed(err) => {
+                    format!("Lazy mount failed: {}", clean_error_text(err))
+                }
+            },
+            Self::Rejected { reason } => format!("File drop rejected: {reason}"),
+            Self::Unsupported { message } => {
+                format!("File drop unsupported: {}", clean_error_text(message))
+            }
+            Self::Failed { error } => format!("File drop failed: {}", clean_error_text(error)),
+        }
+    }
+}
+
+/// Optional live session hook that forwards validated drops to `PIFS` `offer_files`.
+pub(crate) type FileDropSink = Arc<dyn Fn(&PendingFileDrop) -> Result<(), String> + Send + Sync>;
+
+/// Callback receiving asynchronous `PIFS` outcome updates tagged with `viewer_generation`.
+pub(crate) type FileDropStatusCallback = Arc<dyn Fn(u64, FileDropStatus) + Send + Sync>;
+
+/// Build a [`FileDropSink`] wired to a live [`PinnedViewerHandle`], forwarding async `PIFS`
+/// outcomes (and Rung 2 lazy mount closure reasons) through `on_status`.
+///
+/// The sink holds only a [`Weak`] reference to `handle` and drops any temporary strong clone
+/// before spawning the outcome monitor thread so the monitor can never retain the final
+/// `Arc<PinnedViewerHandle>` across teardown.
+pub(crate) fn make_pinned_viewer_file_drop_sink_with_callback(
+    handle: Weak<PinnedViewerHandle>,
+    on_status: FileDropStatusCallback,
+) -> FileDropSink {
+    Arc::new(move |pending| {
+        let Some(viewer) = handle.upgrade() else {
+            return Err("Viewer session closed".into());
+        };
+        let lazy_supported = viewer.pifs_capabilities().is_none_or(|c| c.lazy_mount);
+        let rx = viewer.send_file_drop(
+            pending.paths.clone(),
+            DropOrigin::CanvasDrop,
+            Some(DropTargetHint {
+                x_norm: pending.x_norm,
+                y_norm: pending.y_norm,
+            }),
+            PIFS_DEFAULT_MAX_QUOTA_BYTES,
+            lazy_supported,
+        );
+        // Never keep a strong `Arc<PinnedViewerHandle>` alive inside the monitor thread.
+        drop(viewer);
+        let drop_generation = pending.viewer_generation;
+        let on_status = Arc::clone(&on_status);
+        let spawned = std::thread::Builder::new()
+            .name("plugged-in-pifs-outcome".into())
+            .spawn(move || {
+                let outcome = match rx.blocking_recv() {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        on_status(
+                            drop_generation,
+                            FileDropStatus::Failed {
+                                error: "transfer channel closed before completion".into(),
+                            },
+                        );
+                        return;
+                    }
+                };
+                match outcome {
+                    ViewerFileDropOutcome::EagerCompleted {
+                        transfer_id,
+                        total_entries,
+                        total_bytes,
+                    } => {
+                        on_status(
+                            drop_generation,
+                            FileDropStatus::EagerCompleted {
+                                transfer_id,
+                                total_entries,
+                                total_bytes,
+                            },
+                        );
+                    }
+                    ViewerFileDropOutcome::LazyMountActive {
+                        transfer_id,
+                        total_entries,
+                        total_bytes,
+                        handle,
+                    } => {
+                        on_status(
+                            drop_generation,
+                            FileDropStatus::LazyMountActive {
+                                transfer_id,
+                                total_entries,
+                                total_bytes,
+                            },
+                        );
+                        let closure = match tokio::runtime::Builder::new_current_thread().build() {
+                            Ok(rt) => rt.block_on(handle.wait_closed()),
+                            Err(err) => LazyOfferClosure::Failed(format!(
+                                "cannot monitor lazy mount: {err}"
+                            )),
+                        };
+                        on_status(
+                            drop_generation,
+                            FileDropStatus::LazyMountClosed {
+                                transfer_id,
+                                closure,
+                            },
+                        );
+                    }
+                    ViewerFileDropOutcome::Rejected(reason) => {
+                        on_status(
+                            drop_generation,
+                            FileDropStatus::Rejected {
+                                reason: reason.to_string(),
+                            },
+                        );
+                    }
+                    ViewerFileDropOutcome::Unsupported(message) => {
+                        on_status(drop_generation, FileDropStatus::Unsupported { message });
+                    }
+                    ViewerFileDropOutcome::Failed(err) => {
+                        on_status(
+                            drop_generation,
+                            FileDropStatus::Failed {
+                                error: err.to_string(),
+                            },
+                        );
+                    }
+                }
+            });
+        if let Err(err) = spawned {
+            return Err(format!("could not start file drop monitor: {err}"));
+        }
+        Ok(())
+    })
+}
+
+/// Build a production [`FileDropSink`] wired to `handle` that delivers async `PIFS` status
+/// updates back into `ViewerState` via `app.update_if`, guarded by both `viewer_generation` and
+/// the optional `SessionHandle` generation fence.
+pub(crate) fn make_pinned_viewer_file_drop_sink(
+    handle: Weak<PinnedViewerHandle>,
+    app: AppHandle<ViewerState>,
+    session_fence: Option<(Arc<AtomicU64>, u64)>,
+) -> FileDropSink {
+    let on_status: FileDropStatusCallback = Arc::new(move |drop_generation, status| {
+        if let Some((current, expected)) = &session_fence
+            && current.load(Ordering::Acquire) != *expected
+        {
+            return;
+        }
+        let fence = session_fence.clone();
+        app.update_if(move |st, _tx| {
+            if let Some((current, expected)) = &fence
+                && current.load(Ordering::Acquire) != *expected
+            {
+                return false;
+            }
+            st.apply_file_drop_status(drop_generation, status)
+        });
+    });
+    make_pinned_viewer_file_drop_sink_with_callback(handle, on_status)
+}
+
+/// Viewer-side OS file drag-and-drop state, fail-closed hover overlay, and deterministic queue.
+#[derive(Default)]
+pub(crate) struct FileDropState {
+    pub(crate) hover: Option<FileDropHover>,
+    pub(crate) queue: Vec<PendingFileDrop>,
+    pub(crate) last_decision: Option<FileDropDecision>,
+    pub(crate) last_status: Option<FileDropStatus>,
+    pub(crate) active_lazy_mounts: usize,
+    sink: Option<FileDropSink>,
+    sink_generation: Option<u64>,
+}
+
+impl fmt::Debug for FileDropState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileDropState")
+            .field("hover", &self.hover)
+            .field("queue", &self.queue)
+            .field("last_decision", &self.last_decision)
+            .field("last_status", &self.last_status)
+            .field("active_lazy_mounts", &self.active_lazy_mounts)
+            .field("has_sink", &self.sink.is_some())
+            .field("sink_generation", &self.sink_generation)
+            .finish()
+    }
+}
+
+impl FileDropState {
+    /// Clear active drag hover state. Returns `true` if hover was active.
+    pub(crate) fn clear_hover(&mut self) -> bool {
+        self.hover.take().is_some()
+    }
+
+    /// Clear all hover, queue, decision, status, and sink state when a viewer resets, stops, or retires.
+    pub(crate) fn reset(&mut self) {
+        self.hover = None;
+        self.queue.clear();
+        self.last_decision = None;
+        self.last_status = None;
+        self.active_lazy_mounts = 0;
+        self.sink = None;
+        self.sink_generation = None;
+    }
+
+    /// Install a live session sink (e.g., `PIFS` `offer_files`) pinned to `generation`.
+    pub(crate) fn set_sink(&mut self, generation: u64, sink: FileDropSink) {
+        self.sink = Some(sink);
+        self.sink_generation = Some(generation);
+    }
+
+    /// Remove any active session drop sink on disconnect, reset, or exit.
+    pub(crate) fn clear_sink(&mut self) {
+        self.sink = None;
+        self.sink_generation = None;
+    }
+
+    /// Whether a session drop sink is currently installed.
+    #[must_use]
+    pub(crate) fn has_sink(&self) -> bool {
+        self.sink.is_some()
+    }
+
+    /// Dispatch a drop only if both the payload and installed sink match `current_generation`.
+    pub(crate) fn dispatch(
+        &self,
+        pending: &PendingFileDrop,
+        current_generation: u64,
+    ) -> Option<Result<(), String>> {
+        if pending.viewer_generation != current_generation
+            || self.sink_generation != Some(current_generation)
+        {
+            return None;
+        }
+        let sink = self.sink.clone()?;
+        Some(sink(pending))
+    }
+
+    /// Drain queued drops, discarding any stamped with a prior `viewer_generation`.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "called by the live session hook once plugged-in git pin is bumped"
+        )
+    )]
+    pub(crate) fn drain_queued(&mut self, current_generation: u64) -> Vec<PendingFileDrop> {
+        std::mem::take(&mut self.queue)
+            .into_iter()
+            .filter(|drop| drop.viewer_generation == current_generation)
+            .collect()
+    }
+
+    /// Inspect queued drops in tests.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn queued(&self) -> &[PendingFileDrop] {
+        &self.queue
+    }
+}
+
 /// Active agent-authorized seat viewer, as shown in the UI.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SeatViewerSummary {
@@ -2979,6 +3369,11 @@ pub(crate) struct ViewerState {
     pub(crate) cursor: CursorOverlayState,
     /// `true` while the local viewer pointer is inside the fitted video rectangle (`fit_rect`).
     pub(crate) pointer_in_video_rect: bool,
+    /// Monotonic counter incremented whenever a viewer session starts, resets, disconnects,
+    /// stops, or tears down, fencing pending OS file drops to their originating session.
+    pub(crate) viewer_generation: u64,
+    /// OS file drag-and-drop hover state, pluggable sink, and deterministic pending drop queue.
+    pub(crate) file_drop: FileDropState,
     /// Tracks whether a physical host mouse moved while the local viewer pointer was idle.
     pub(crate) host_takeover: HostTakeoverDetector,
     /// Last absolute pointer coordinates (`0..=65535`) forwarded to the host (used for pre-scroll
@@ -3103,6 +3498,8 @@ impl Default for ViewerState {
             viewer_telemetry: None,
             cursor: CursorOverlayState::default(),
             pointer_in_video_rect: false,
+            viewer_generation: 0,
+            file_drop: FileDropState::default(),
             host_takeover: HostTakeoverDetector::new(),
             last_synced_abs: None,
             key_translator: KeyTranslator::new(default_keyboard_profile()),
@@ -3166,6 +3563,11 @@ impl Default for ViewerState {
 }
 
 impl ViewerState {
+    fn reset_file_drop_session(&mut self) {
+        self.viewer_generation = self.viewer_generation.wrapping_add(1);
+        self.file_drop.reset();
+    }
+
     pub(crate) fn reset_viewer(&mut self) {
         self.status = ConnectionStatus::Waiting;
         self.video_peer_connected = false;
@@ -3178,6 +3580,7 @@ impl ViewerState {
         self.exit_capture_without_release(CaptureExitReason::Disconnect);
         self.last_synced_abs = None;
         self.pointer_in_video_rect = false;
+        self.reset_file_drop_session();
         self.has_remote_cursor_sample = false;
         self.host_takeover.reset();
         self.cursor.clear_on_disconnect();
@@ -3574,6 +3977,7 @@ impl ViewerState {
             self.exit_capture_without_release(CaptureExitReason::Disconnect);
             self.release_all_remote();
         }
+        self.reset_file_drop_session();
         // A stop the user asked for is not a failure: no disconnect card follows it.
         self.clear_reconnect();
         let session_id = self
@@ -3603,6 +4007,7 @@ impl ViewerState {
         self.video_peer_connected = false;
         self.last_synced_abs = None;
         self.pointer_in_video_rect = false;
+        self.reset_file_drop_session();
         self.has_remote_cursor_sample = false;
         self.host_takeover.reset();
         self.exit_capture_without_release(CaptureExitReason::Disconnect);
@@ -3886,6 +4291,219 @@ impl ViewerState {
             && self.status != ConnectionStatus::Waiting
             && !self.shows_disconnect_card()
             && self.input_gate_open()
+    }
+
+    /// Evaluate all non-spatial fail-closed OS file drag-and-drop gates.
+    ///
+    /// Returns `Some(reason)` when dropping must be refused regardless of cursor position.
+    #[must_use]
+    pub(crate) fn evaluate_file_drop_gate(&self) -> Option<&'static str> {
+        if self.tab != ShellTab::Viewer
+            || self.status == ConnectionStatus::Waiting
+            || self.shows_disconnect_card()
+            || self.status.blocks_input()
+        {
+            return Some(FILE_DROP_BLOCK_NOT_LIVE);
+        }
+        if !self.input_forwarding {
+            return Some(FILE_DROP_BLOCK_VIEW_ONLY);
+        }
+        if !self.can_forward_input() {
+            return Some(FILE_DROP_BLOCK_NOT_LIVE);
+        }
+        if self.capture.is_pointer_locked() {
+            return Some(FILE_DROP_BLOCK_POINTER_LOCKED);
+        }
+        if self.telemetry.route.is_capped_recovery() {
+            return Some(FILE_DROP_BLOCK_RELAYED);
+        }
+        None
+    }
+
+    /// Evaluate all fail-closed gates for an OS file drag/drop, including spatial mapping
+    /// through [`local_to_stream_norm`] against the fitted video rectangle (letterbox/pillarbox
+    /// drops are rejected, never clamped).
+    #[must_use]
+    pub(crate) fn evaluate_file_drop(
+        &self,
+        paths: &[PathBuf],
+        local_point: Option<(f32, f32)>,
+    ) -> FileDropDecision {
+        if let Some(reason) = self.evaluate_file_drop_gate() {
+            return FileDropDecision::Blocked(reason);
+        }
+        if paths.is_empty() {
+            return FileDropDecision::Blocked(FILE_DROP_BLOCK_EMPTY);
+        }
+        let Some((x, y)) = local_point else {
+            return FileDropDecision::Blocked(FILE_DROP_BLOCK_OUTSIDE_VIDEO);
+        };
+        let Some((_, _, x_norm, y_norm)) = local_to_stream_norm(
+            x,
+            y,
+            self.viewport_size[0],
+            self.viewport_size[1],
+            self.telemetry.width,
+            self.telemetry.height,
+        ) else {
+            return FileDropDecision::Blocked(FILE_DROP_BLOCK_OUTSIDE_VIDEO);
+        };
+        FileDropDecision::Allowed { x_norm, y_norm }
+    }
+
+    /// Coarse view-rebuild key for the file-drop overlay so dragging across the fitted video
+    /// rectangle stays `Tx::live_only()` unless acceptance, refusal reason, or file count flips.
+    #[must_use]
+    pub(crate) fn file_drop_render_key(&self) -> Option<(bool, Option<&'static str>, usize)> {
+        self.file_drop.hover.map(|h| match h.decision {
+            FileDropDecision::Allowed { .. } => (true, None, h.file_count),
+            FileDropDecision::Blocked(reason) => (false, Some(reason), h.file_count),
+        })
+    }
+
+    /// Concise peer label for file-drop hover pills and status toasts.
+    #[must_use]
+    pub(crate) fn file_drop_peer_label(&self) -> &str {
+        let raw = self
+            .seat_viewer
+            .as_ref()
+            .map_or(self.telemetry.peer_label.as_str(), |v| {
+                v.host_label.as_str()
+            })
+            .trim();
+        if raw.is_empty() { "remote peer" } else { raw }
+    }
+
+    /// Update active file-drop hover state from current drag paths and element-local position.
+    /// Returns `true` only when the rendered overlay key changed.
+    pub(crate) fn update_file_drop_hover(
+        &mut self,
+        paths: &[PathBuf],
+        local_point: Option<(f32, f32)>,
+    ) -> bool {
+        let before = self.file_drop_render_key();
+        let decision = self.evaluate_file_drop(paths, local_point);
+        self.file_drop.hover = Some(FileDropHover {
+            decision,
+            file_count: paths.len(),
+        });
+        self.file_drop_render_key() != before
+    }
+
+    /// Clear active file-drop hover state. Returns `true` if hover was active.
+    pub(crate) fn clear_file_drop_hover(&mut self) -> bool {
+        self.file_drop.clear_hover()
+    }
+
+    /// Install a live session drop sink pinned to the current [`Self::viewer_generation`].
+    pub(crate) fn set_file_drop_sink(&mut self, sink: FileDropSink) {
+        self.file_drop.set_sink(self.viewer_generation, sink);
+    }
+
+    /// Apply an asynchronous `PIFS` file-drop status update only when `drop_generation` matches
+    /// the current [`Self::viewer_generation`]. Returns `true` if state changed.
+    pub(crate) fn apply_file_drop_status(
+        &mut self,
+        drop_generation: u64,
+        status: FileDropStatus,
+    ) -> bool {
+        if self.viewer_generation != drop_generation {
+            return false;
+        }
+        match &status {
+            FileDropStatus::LazyMountActive { .. } => {
+                self.file_drop.active_lazy_mounts =
+                    self.file_drop.active_lazy_mounts.saturating_add(1);
+            }
+            FileDropStatus::LazyMountClosed { .. } => {
+                self.file_drop.active_lazy_mounts =
+                    self.file_drop.active_lazy_mounts.saturating_sub(1);
+            }
+            _ => {}
+        }
+        let peer = self.file_drop_peer_label().to_owned();
+        self.notice = Some(status.format_notice(&peer));
+        self.file_drop.last_status = Some(status);
+        true
+    }
+
+    /// Drain queued drops belonging to the current [`Self::viewer_generation`], dropping any
+    /// stale entries from an earlier viewer session.
+    #[cfg_attr(
+        not(test),
+        allow(
+            dead_code,
+            reason = "called by the live session hook once plugged-in git pin is bumped"
+        )
+    )]
+    pub(crate) fn take_pending_file_drops(&mut self) -> Vec<PendingFileDrop> {
+        self.file_drop.drain_queued(self.viewer_generation)
+    }
+
+    /// Dispatch a pending drop to the active sink only if both match [`Self::viewer_generation`].
+    pub(crate) fn dispatch_pending_file_drop(
+        &self,
+        pending: &PendingFileDrop,
+    ) -> Option<Result<(), String>> {
+        self.file_drop.dispatch(pending, self.viewer_generation)
+    }
+
+    /// Re-evaluate every fail-closed gate at drop time (never trusting stale hover state), queue
+    /// or forward the payload through the active sink when allowed, and surface a status notice.
+    pub(crate) fn submit_file_drop(
+        &mut self,
+        paths: &[PathBuf],
+        local_point: Option<(f32, f32)>,
+    ) -> FileDropDecision {
+        self.file_drop.clear_hover();
+        let decision = self.evaluate_file_drop(paths, local_point);
+        self.file_drop.last_decision = Some(decision);
+        match decision {
+            FileDropDecision::Blocked(reason) => {
+                self.notice = Some(reason.to_owned());
+            }
+            FileDropDecision::Allowed { x_norm, y_norm } => {
+                let pending = PendingFileDrop {
+                    viewer_generation: self.viewer_generation,
+                    paths: paths.to_vec(),
+                    x_norm,
+                    y_norm,
+                };
+                let count_label = if paths.len() == 1 {
+                    "1 file".to_owned()
+                } else {
+                    format!("{} files", paths.len())
+                };
+                let peer = self.file_drop_peer_label().to_owned();
+                if self.file_drop.has_sink() {
+                    match self.dispatch_pending_file_drop(&pending) {
+                        Some(Ok(())) => {
+                            let status = FileDropStatus::Sending {
+                                count: paths.len(),
+                                peer: peer.clone(),
+                            };
+                            self.notice = Some(status.format_notice(&peer));
+                            self.file_drop.last_status = Some(status);
+                        }
+                        Some(Err(err)) => {
+                            let clean = clean_error_text(&err);
+                            let status = FileDropStatus::Failed { error: clean };
+                            self.notice = Some(status.format_notice(&peer));
+                            self.file_drop.last_status = Some(status);
+                        }
+                        None => {
+                            self.file_drop.clear_sink();
+                        }
+                    }
+                } else {
+                    self.file_drop.queue.push(pending);
+                    self.notice = Some(format!(
+                        "Queued {count_label} for {peer} (file transfer pending)"
+                    ));
+                }
+            }
+        }
+        decision
     }
 
     /// Returns `true` while the RT macOS `MacViewerInputTap` is actively streaming Tier 3 pointer
@@ -4557,6 +5175,7 @@ impl ViewerState {
     pub(crate) fn set_tab(&mut self, tab: ShellTab) {
         if self.tab == ShellTab::Viewer && tab != ShellTab::Viewer {
             self.pointer_in_video_rect = false;
+            self.file_drop.clear_hover();
             self.host_takeover.reset();
             self.release_all_remote();
             self.exit_capture_without_release(CaptureExitReason::FocusLost);
@@ -4574,6 +5193,7 @@ impl ViewerState {
         self.mac_tap.set_window_is_key(focused);
         if !focused {
             self.pointer_in_video_rect = false;
+            self.file_drop.clear_hover();
             self.on_keyboard_lost();
         } else {
             #[cfg(target_os = "macos")]
@@ -4597,6 +5217,7 @@ impl ViewerState {
         self.consumed_keys.clear();
         self.remote_held.clear();
         self.key_translator.reset();
+        self.reset_file_drop_session();
         self.exit_capture_without_release(CaptureExitReason::Disconnect);
         #[cfg(target_os = "macos")]
         self.mac_tap.shutdown(&self.rt_bridge);
@@ -4609,6 +5230,7 @@ impl ViewerState {
         let was_enabled = self.input_forwarding;
         self.input_forwarding = enabled;
         if !enabled {
+            self.file_drop.clear_hover();
             if was_enabled {
                 self.release_all_remote();
             }
@@ -6704,5 +7326,427 @@ mod tests {
             clean_error_text("Plain error message"),
             "Plain error message"
         );
+    }
+
+    #[test]
+    fn pending_file_drops_cleared_and_generation_bumped_on_viewer_lifecycle_transitions() {
+        type LifecycleAction = fn(&mut ViewerState);
+        let transitions: [(&str, LifecycleAction); 5] = [
+            ("reset_viewer", ViewerState::reset_viewer),
+            ("note_viewer_started", ViewerState::note_viewer_started),
+            ("note_disconnected", |s| {
+                s.note_disconnected("peer reset".into(), Some("Studio Mac".into()), None);
+            }),
+            (
+                "stop_seat_screen_session",
+                ViewerState::stop_seat_screen_session,
+            ),
+            ("teardown_for_exit", |s| {
+                let _ = s.teardown_for_exit();
+            }),
+        ];
+
+        for (label, action) in transitions {
+            let mut s = ViewerState::scene_viewer_live();
+            let before_gen = s.viewer_generation;
+            let file = PathBuf::from("/tmp/pending.txt");
+            let pt = Some((s.viewport_size[0] * 0.5, s.viewport_size[1] * 0.5));
+            let decision = s.submit_file_drop(&[file], pt);
+            assert!(
+                matches!(decision, FileDropDecision::Allowed { .. }),
+                "{label}: expected Allowed decision"
+            );
+            assert_eq!(s.file_drop.queued().len(), 1, "{label}");
+            assert_eq!(
+                s.file_drop.queued()[0].viewer_generation,
+                before_gen,
+                "{label}"
+            );
+            s.file_drop.hover = Some(FileDropHover {
+                decision,
+                file_count: 1,
+            });
+
+            action(&mut s);
+
+            assert!(
+                s.viewer_generation > before_gen,
+                "{label}: expected viewer_generation to advance from {before_gen}, got {}",
+                s.viewer_generation
+            );
+            assert!(
+                s.file_drop.queued().is_empty(),
+                "{label}: pending drops must be cleared"
+            );
+            assert!(s.file_drop.hover.is_none(), "{label}: hover must clear");
+            assert!(
+                s.file_drop.last_decision.is_none(),
+                "{label}: last_decision must clear"
+            );
+            assert!(!s.file_drop.has_sink(), "{label}: sink must clear");
+        }
+    }
+
+    #[test]
+    fn stale_pending_file_drop_is_never_drained_or_dispatched_to_newer_session() {
+        let mut s = ViewerState::scene_viewer_live();
+        let gen0 = s.viewer_generation;
+        let pt = Some((s.viewport_size[0] * 0.5, s.viewport_size[1] * 0.5));
+        let stale_files = vec![PathBuf::from("/tmp/old-session.pdf")];
+        assert!(matches!(
+            s.submit_file_drop(&stale_files, pt),
+            FileDropDecision::Allowed { .. }
+        ));
+        let stale_drop = s.file_drop.queued()[0].clone();
+        assert_eq!(stale_drop.viewer_generation, gen0);
+
+        s.note_viewer_started();
+        let gen1 = s.viewer_generation;
+        assert!(gen1 > gen0);
+        assert!(s.file_drop.queued().is_empty());
+
+        let fresh_drop = PendingFileDrop {
+            viewer_generation: gen1,
+            paths: vec![PathBuf::from("/tmp/new-session.pdf")],
+            x_norm: 1000,
+            y_norm: 2000,
+        };
+        s.file_drop.queue.push(stale_drop.clone());
+        s.file_drop.queue.push(fresh_drop.clone());
+
+        let drained = s.take_pending_file_drops();
+        assert_eq!(drained, vec![fresh_drop.clone()]);
+        assert!(s.file_drop.queued().is_empty());
+
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&received);
+        s.set_file_drop_sink(Arc::new(move |drop| {
+            log.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(drop.clone());
+            Ok(())
+        }));
+
+        assert_eq!(s.dispatch_pending_file_drop(&stale_drop), None);
+        assert_eq!(s.dispatch_pending_file_drop(&fresh_drop), Some(Ok(())));
+        let sent = received.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(sent.as_slice(), &[fresh_drop]);
+    }
+
+    #[test]
+    fn stale_sink_from_prior_generation_is_cleared_and_not_invoked() {
+        let mut s = ViewerState::scene_viewer_live();
+        let called = Arc::new(AtomicBool::new(false));
+        let called_flag = Arc::clone(&called);
+        s.set_file_drop_sink(Arc::new(move |_| {
+            called_flag.store(true, Ordering::Release);
+            Ok(())
+        }));
+
+        // Simulate a generation advance where a stale sink remained attached.
+        s.viewer_generation = s.viewer_generation.wrapping_add(1);
+        let pt = Some((s.viewport_size[0] * 0.5, s.viewport_size[1] * 0.5));
+        let decision = s.submit_file_drop(&[PathBuf::from("/tmp/fresh.txt")], pt);
+        assert!(matches!(decision, FileDropDecision::Allowed { .. }));
+        assert!(!called.load(Ordering::Acquire));
+        assert!(!s.file_drop.has_sink());
+        assert!(s.file_drop.queued().is_empty());
+    }
+
+    #[test]
+    fn file_drop_status_reports_delivery_lazy_lifecycle_errors_and_ignores_stale_outcomes() {
+        let mut s = ViewerState::scene_viewer_live();
+        let peer = s.file_drop_peer_label().to_owned();
+        let drop_gen = s.viewer_generation;
+
+        assert!(s.apply_file_drop_status(
+            drop_gen,
+            FileDropStatus::EagerCompleted {
+                transfer_id: 1,
+                total_entries: 1,
+                total_bytes: 2048,
+            },
+        ));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(format!("Sent 1 file (2.0 KB) to {peer}").as_str())
+        );
+        assert_eq!(s.file_drop.active_lazy_mounts, 0);
+
+        assert!(s.apply_file_drop_status(
+            drop_gen,
+            FileDropStatus::LazyMountActive {
+                transfer_id: 2,
+                total_entries: 3,
+                total_bytes: 512,
+            },
+        ));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(format!("Mounted 3 files (512 B) lazily on {peer}").as_str())
+        );
+        assert_eq!(s.file_drop.active_lazy_mounts, 1);
+
+        assert!(s.apply_file_drop_status(
+            drop_gen,
+            FileDropStatus::LazyMountClosed {
+                transfer_id: 2,
+                closure: LazyOfferClosure::HostClosed,
+            },
+        ));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(format!("Lazy mount closed by {peer}").as_str())
+        );
+        assert!(
+            !s.notice.as_deref().unwrap_or_default().starts_with("Sent "),
+            "lazy mount closure must not be reported as transfer success"
+        );
+        assert_eq!(s.file_drop.active_lazy_mounts, 0);
+
+        assert!(s.apply_file_drop_status(
+            drop_gen,
+            FileDropStatus::Rejected {
+                reason: "view-only session".into(),
+            },
+        ));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("File drop rejected: view-only session")
+        );
+
+        assert!(s.apply_file_drop_status(
+            drop_gen,
+            FileDropStatus::Unsupported {
+                message: "peer does not support PIFS file transfers".into(),
+            },
+        ));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("File drop unsupported: peer does not support PIFS file transfers")
+        );
+
+        assert!(s.apply_file_drop_status(
+            drop_gen,
+            FileDropStatus::Failed {
+                error: "stream reset".into(),
+            },
+        ));
+        assert_eq!(s.notice.as_deref(), Some("File drop failed: stream reset"));
+
+        // Advance generation and ensure stale outcome is ignored.
+        s.reset_viewer();
+        s.notice = Some("Fresh session".into());
+        assert!(!s.apply_file_drop_status(
+            drop_gen,
+            FileDropStatus::EagerCompleted {
+                transfer_id: 99,
+                total_entries: 1,
+                total_bytes: 100,
+            },
+        ));
+        assert_eq!(s.notice.as_deref(), Some("Fresh session"));
+        assert!(s.file_drop.last_status.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_pifs_file_drop_sink_transfers_exact_bytes_and_reports_completion() {
+        use plugged_in_platform::{BufferProfile, TrafficClass};
+        use plugged_in_protocol::{PifsCapabilities, RelayFallbackPolicy, TransferMode};
+        use plugged_in_session::{
+            BindLegRole, HostPifsManager, HostPifsManagerConfig, PinnedHostStats,
+            PinnedViewerConfig, RelayClampGovernor, dial_pinned_leg,
+            generate_session_binding_token, run_host_pifs_acceptor, spawn_pinned_viewer,
+        };
+        use plugged_in_transport::{PathKind, QuicPeer, SessionRole};
+        use std::net::Ipv4Addr;
+
+        #[derive(Debug)]
+        struct NoopHost;
+        impl ScreenShareHost for NoopHost {
+            fn on_video_frame(
+                &self,
+                _frame: &plugged_in_media::VideoFrame,
+                _is_warmup: bool,
+            ) -> plugged_in_session::FramePresentation {
+                plugged_in_session::FramePresentation::default()
+            }
+        }
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let src_dir = temp.path().join("src");
+        let stage_dir = temp.path().join("stage");
+        let mount_dir = temp.path().join("mount");
+        std::fs::create_dir_all(&src_dir).expect("create src");
+        std::fs::create_dir_all(&stage_dir).expect("create stage");
+        std::fs::create_dir_all(&mount_dir).expect("create mount");
+        let payload: Vec<u8> = (0..4096).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+        let file_name = "drop-payload.bin";
+        let src_file = src_dir.join(file_name);
+        std::fs::write(&src_file, &payload).expect("write source file");
+
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let (transport, advert) = PinnedViewerTransport::bind_for_direction(
+            loopback,
+            ScreenDialDirection::HostDialsViewer,
+        )
+        .expect("bind viewer transport");
+        let host_ctrl = QuicPeer::bind_client_only(
+            SocketAddr::new(loopback, 0),
+            TrafficClass::InteractiveVoice,
+            BufferProfile::Input,
+        )
+        .expect("bind host ctrl");
+        let host_media = QuicPeer::bind_client_only(
+            SocketAddr::new(loopback, 0),
+            TrafficClass::InteractiveVideo,
+            BufferProfile::Media,
+        )
+        .expect("bind host media");
+        let token = generate_session_binding_token().expect("generate binding token");
+        let session_id = "pifs-e2e-drop".to_owned();
+
+        let grant = ViewerSessionGrant {
+            session_id: session_id.clone(),
+            host_label: "loopback-host".into(),
+            host_node_id: host_ctrl.node_id().to_hex(),
+            host_media_node_id: Some(host_media.node_id().to_hex()),
+            pin_scheme: plugged_in_protocol::PinScheme::SpkiDerSha256V2,
+            direction: ScreenDialDirection::HostDialsViewer,
+            permissions: ScreenPermission::Interactive,
+            session_binding_token: token.clone(),
+            expires_at_unix_s: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() + 300)
+                .unwrap_or(0),
+            ..ViewerSessionGrant::default()
+        };
+        let cfg = PinnedViewerConfig::from_grant(&grant, transport).expect("viewer config");
+        let viewer_handle = Arc::new(spawn_pinned_viewer(cfg, Arc::new(NoopHost)));
+        viewer_handle.set_pifs_capabilities(PifsCapabilities::eager_and_lazy());
+
+        let deadline = Duration::from_secs(5);
+        let ctrl_cands = [(advert.control_addr, PathKind::DirectLan)];
+        let media_cands = [(advert.media_addr, PathKind::DirectLan)];
+        let ((host_ctrl_session, _, _), (_host_media_session, _, _)) = tokio::try_join!(
+            dial_pinned_leg(
+                &host_ctrl,
+                &ctrl_cands,
+                SessionRole::Input,
+                advert.control_node_id,
+                &session_id,
+                BindLegRole::Control,
+                &token,
+                deadline,
+            ),
+            dial_pinned_leg(
+                &host_media,
+                &media_cands,
+                SessionRole::Media,
+                advert.media_node_id,
+                &session_id,
+                BindLegRole::Media,
+                &token,
+                deadline,
+            ),
+        )
+        .expect("dial host ctrl+media legs");
+
+        let stats = Arc::new(PinnedHostStats::new());
+        let clamp = Arc::new(RelayClampGovernor::new(RelayFallbackPolicy::CappedRecovery));
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let mgr = Arc::new(HostPifsManager::new(
+            HostPifsManagerConfig {
+                staging_root: stage_dir.clone(),
+                mount_root: mount_dir,
+                max_quota_bytes: PIFS_DEFAULT_MAX_QUOTA_BYTES,
+                mode_pref: TransferMode::EagerStream,
+                publish_to_clipboard: false,
+                rpc_timeout: Duration::from_secs(5),
+            },
+            Arc::clone(&stats),
+        ));
+        let host_cfg = mgr.host_pifs_config(true, false);
+        let acceptor = tokio::spawn(run_host_pifs_acceptor(
+            host_ctrl_session,
+            true,
+            clamp,
+            host_cfg,
+            Arc::clone(&stats),
+            stop_rx,
+        ));
+
+        let (status_tx, status_rx) = std::sync::mpsc::channel();
+        let mut s = ViewerState::scene_viewer_live();
+        s.set_file_drop_sink(make_pinned_viewer_file_drop_sink_with_callback(
+            Arc::downgrade(&viewer_handle),
+            Arc::new(move |drop_gen, status| {
+                let _ = status_tx.send((drop_gen, status));
+            }),
+        ));
+        let active_gen = s.viewer_generation;
+        let pt = Some((s.viewport_size[0] * 0.5, s.viewport_size[1] * 0.5));
+        let decision = s.submit_file_drop(&[src_file], pt);
+        assert!(matches!(decision, FileDropDecision::Allowed { .. }));
+
+        let (received_gen, received_status) = tokio::task::spawn_blocking(move || {
+            status_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("PIFS outcome delivered")
+        })
+        .await
+        .expect("join recv");
+        assert_eq!(received_gen, active_gen);
+        assert!(
+            matches!(
+                received_status,
+                FileDropStatus::EagerCompleted {
+                    total_entries: 1,
+                    total_bytes: 4096,
+                    ..
+                }
+            ),
+            "expected EagerCompleted, got {received_status:?}"
+        );
+        assert!(s.apply_file_drop_status(received_gen, received_status));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(format!("Sent 1 file (4.0 KB) to {}", s.file_drop_peer_label()).as_str())
+        );
+
+        let mut found = None;
+        let mut stack = vec![stage_dir];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read staging dir") {
+                let entry = entry.expect("dir entry");
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.file_name().and_then(|n| n.to_str()) == Some(file_name) {
+                    found = Some(path);
+                }
+            }
+        }
+        let staged_path = found.expect("staged file must exist under staging_root");
+        let staged_bytes = std::fs::read(&staged_path).expect("read staged file");
+        assert_eq!(staged_bytes, payload);
+
+        // Stale outcome from an earlier viewer_generation must be ignored after reset.
+        s.reset_viewer();
+        s.notice = Some("New viewer".into());
+        assert!(!s.apply_file_drop_status(
+            active_gen,
+            FileDropStatus::EagerCompleted {
+                transfer_id: 999,
+                total_entries: 1,
+                total_bytes: 4096,
+            },
+        ));
+        assert_eq!(s.notice.as_deref(), Some("New viewer"));
+
+        let _ = stop_tx.send(true);
+        viewer_handle.shutdown();
+        let _ = tokio::time::timeout(Duration::from_secs(2), acceptor).await;
     }
 }
