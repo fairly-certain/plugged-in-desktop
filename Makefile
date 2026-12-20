@@ -40,8 +40,9 @@ run:
 build:
 	$(DIST_CARGO_ENV) $(CARGO) build --release
 
-# One plugged-in rev, one Rune rev, and exactly Rune's five required [patch.crates-io] entries.
+# One plugged-in rev, one Rune rev, no obsolete Rune patches, and profile/observer guards.
 pins:
+	python3 scripts/check-pins.py --self-test
 	python3 scripts/check-pins.py
 
 fmt:

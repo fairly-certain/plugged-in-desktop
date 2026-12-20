@@ -160,19 +160,20 @@ impl RuneScreenShareHost {
         });
         // The bridge helper deduplicates by ID before checking the draw time.
         let weak = Arc::downgrade(&host);
-        host.surface.set_observer(Arc::new(move |timing| {
-            if let Some(done) = timing.completed_at
-                && let Ok(id) = u32::try_from(timing.frame_id)
-                && let Some(host) = weak.upgrade()
-            {
-                let lag = u64::try_from(done.elapsed().as_micros()).unwrap_or(0);
-                let at = plugged_in_media::now_monotonic_us().saturating_sub(lag);
-                let confirm = host.frames().complete(id, timing.submitted_at, at);
-                if let Some(confirm) = confirm {
-                    confirm.deliver();
+        host.surface
+            .set_completion_observer(Arc::new(move |timing| {
+                if let Some(done) = timing.completed_at
+                    && let Ok(id) = u32::try_from(timing.frame_id)
+                    && let Some(host) = weak.upgrade()
+                {
+                    let lag = u64::try_from(done.elapsed().as_micros()).unwrap_or(0);
+                    let at = plugged_in_media::now_monotonic_us().saturating_sub(lag);
+                    let confirm = host.frames().complete(id, timing.submitted_at, at);
+                    if let Some(confirm) = confirm {
+                        confirm.deliver();
+                    }
                 }
-            }
-        }));
+            }));
         host
     }
 

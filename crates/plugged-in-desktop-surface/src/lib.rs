@@ -1,5 +1,5 @@
 //! Isolated zero-copy `VideoFrame` + [`plugged_in_wgpu::HeadlessVideoRenderer`] (`Nv12Renderer`)
-//! bridge into Rune's [`rune_media::NativeSurface`].
+//! bridge into Rune's [`rune_media_surface::NativeSurface`].
 //!
 //! Keeping this bridge in its own tiny crate allows `plugged-in-desktop` itself to stay
 //! `#![forbid(unsafe_code)]` while still pushing zero-copy macOS `IOSurface` frames, zero-copy
@@ -28,8 +28,10 @@ use plugged_in_media::{
     generate_test_card_with_format, now_monotonic_us,
 };
 use plugged_in_wgpu::{GpuRenderTiming, HeadlessVideoRenderer};
-use rune_media::NativeSurface;
-use rune_media::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Transfer};
+use rune_media_surface::NativeSurface;
+use rune_media_surface::native_surface::{
+    ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Transfer,
+};
 
 pub use crate::recovery::{
     DMABUF_REJECT_TTL, WGPU_INIT_RETRY_COOLDOWN, WGPU_INIT_TIMEOUT, WGPU_RECREATE_BUDGET,
@@ -52,10 +54,10 @@ const DRM_FORMAT_MOD_INVALID_SENTINEL: u64 = 0x00ff_ffff_ffff_ffff;
 
 #[cfg(target_os = "linux")]
 const _: () = {
-    assert!(DRM_FORMAT_NV12_FOURCC == rune_media::native_surface::linux::DRM_FORMAT_NV12);
+    assert!(DRM_FORMAT_NV12_FOURCC == rune_media_surface::native_surface::linux::DRM_FORMAT_NV12);
     assert!(
         DRM_FORMAT_MOD_INVALID_SENTINEL
-            == rune_media::native_surface::linux::DRM_FORMAT_MOD_INVALID
+            == rune_media_surface::native_surface::linux::DRM_FORMAT_MOD_INVALID
     );
 };
 
@@ -414,14 +416,14 @@ impl<T> Default for DmabufBufferCache<T> {
 
 #[cfg(target_os = "linux")]
 fn wrap_nv12_dmabuf<K: Send + 'static>(
-    buffer: Arc<rune_media::native_surface::linux::DmabufBuffer>,
+    buffer: Arc<rune_media_surface::native_surface::linux::DmabufBuffer>,
     modifier: u64,
     matrix: ColorMatrix,
     color: ColorInfo,
     keep_alive: K,
     rejects: Arc<DmabufRejectTracker>,
-) -> rune_media::native_surface::linux::Dmabuf {
-    use rune_media::native_surface::linux::{DRM_FORMAT_NV12, Dmabuf};
+) -> rune_media_surface::native_surface::linux::Dmabuf {
+    use rune_media_surface::native_surface::linux::{DRM_FORMAT_NV12, Dmabuf};
 
     let full_range = matches!(matrix, ColorMatrix::Bt709Full);
     // Stamp the frame with the scope it is pushed in. A rejection that arrives after a surface
@@ -446,8 +448,8 @@ fn build_nv12_dmabuf<K: Send + 'static>(
     color: ColorInfo,
     keep_alive: K,
     rejects: Arc<DmabufRejectTracker>,
-) -> Result<rune_media::native_surface::linux::Dmabuf, String> {
-    use rune_media::native_surface::linux::{DRM_FORMAT_NV12, DmabufBuffer, DmabufPlane};
+) -> Result<rune_media_surface::native_surface::linux::Dmabuf, String> {
+    use rune_media_surface::native_surface::linux::{DRM_FORMAT_NV12, DmabufBuffer, DmabufPlane};
 
     let planes = vec![
         DmabufPlane {
@@ -512,7 +514,7 @@ where
     F: Fn(u32, u64) + Send + Sync + 'static,
 {
     let last_presented_id = Arc::new(AtomicU64::new(u64::MAX));
-    surface.set_observer(Arc::new(move |timing| {
+    surface.set_completion_observer(Arc::new(move |timing| {
         let Some(completed_at) = timing.completed_at else {
             return;
         };
@@ -579,7 +581,7 @@ pub struct RuneVideoBridge {
     /// Bounded LRU cache of `Arc<DmabufBuffer>` keyed by `(dev, ino, offset, stride)` per plane,
     /// dimensions, and modifier so Rune's `Arc::as_ptr`-keyed Vulkan importer reuses imports.
     #[cfg(target_os = "linux")]
-    dmabuf_cache: DmabufBufferCache<rune_media::native_surface::linux::DmabufBuffer>,
+    dmabuf_cache: DmabufBufferCache<rune_media_surface::native_surface::linux::DmabufBuffer>,
 }
 
 impl std::fmt::Debug for RuneVideoBridge {
@@ -734,9 +736,9 @@ impl RuneVideoBridge {
             ));
         }
         let formats = self.dmabuf_formats.formats(&self.dmabuf_rejects, || {
-            rune_media::native_surface::linux::import_target()
+            rune_media_surface::native_surface::linux::import_target()
                 .is_some()
-                .then(rune_media::native_surface::linux::import_formats)
+                .then(rune_media_surface::native_surface::linux::import_formats)
         });
         let allowed = match formats {
             Some(formats) => is_dmabuf_modifier_allowed(validated.modifier, true, formats),
@@ -785,7 +787,7 @@ impl RuneVideoBridge {
         {
             Some(cached) => cached,
             None => {
-                use rune_media::native_surface::linux::{
+                use rune_media_surface::native_surface::linux::{
                     DRM_FORMAT_NV12, DmabufBuffer, DmabufPlane,
                 };
 
@@ -1039,7 +1041,9 @@ impl RuneVideoBridge {
             // SAFETY: `pb.raw_pixel_buffer()` is a live, immutable VideoToolbox-decoded
             // `CVPixelBufferRef`; `PixelBuffer::from_raw` retains it for Rune's GPU lifetime.
             let rune_pb = unsafe {
-                rune_media::native_surface::macos::PixelBuffer::from_raw(pb.raw_pixel_buffer())
+                rune_media_surface::native_surface::macos::PixelBuffer::from_raw(
+                    pb.raw_pixel_buffer(),
+                )
             }?;
             surface.push(rune_pb, u64::from(frame.frame_id))?;
             return Ok(SurfacePushResult {
@@ -1902,7 +1906,7 @@ mod tests {
             width,
             height,
             drm_fourcc: DRM_FORMAT_NV12_FOURCC,
-            drm_modifier: rune_media::native_surface::linux::DRM_FORMAT_MOD_LINEAR,
+            drm_modifier: rune_media_surface::native_surface::linux::DRM_FORMAT_MOD_LINEAR,
             num_planes: 2,
             y_offset: 0,
             y_stride: u64::from(width),
@@ -2131,7 +2135,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn bridge_clears_dmabuf_cache_on_reset_error_and_generation_advance() {
-        use rune_media::native_surface::linux::{DRM_FORMAT_NV12, DmabufBuffer, DmabufPlane};
+        use rune_media_surface::native_surface::linux::{
+            DRM_FORMAT_NV12, DmabufBuffer, DmabufPlane,
+        };
 
         let width: u32 = 64;
         let height: u32 = 64;
@@ -2295,7 +2301,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn dmabuf_invalidation_syncs_before_rejection_and_unsupported_modifier_returns() {
-        use rune_media::native_surface::linux::{DRM_FORMAT_NV12, DmabufBuffer, DmabufPlane};
+        use rune_media_surface::native_surface::linux::{
+            DRM_FORMAT_NV12, DmabufBuffer, DmabufPlane,
+        };
 
         let width: u32 = 64;
         let height: u32 = 64;
