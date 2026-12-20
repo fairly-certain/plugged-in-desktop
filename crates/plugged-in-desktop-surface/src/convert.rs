@@ -5,34 +5,475 @@
 //! mirrors `plugged_in_media::nv12_to_rgba_bt709`, validates every dimension, stride and plane
 //! length up front, and never indexes outside the planes.
 
+use std::sync::{Mutex, OnceLock, mpsc};
+
 use plugged_in_media::{ColorMatrix, Nv12PlanesRef, PixelFormat};
 
 /// Bytes per `P422_10` sample (`u16`).
 const SAMPLE_BYTES: usize = 2;
 /// Bytes per output BGRA8 pixel.
 const BGRA_BYTES: usize = 4;
+/// Minimum frame height before considering parallel row-stripe conversion.
+const PARALLEL_MIN_HEIGHT: usize = 64;
+/// Minimum total pixel count (`width * height`) before splitting across worker threads
+/// (512 × 512), keeping small narrow frames such as 2 × 256 serial.
+const PARALLEL_MIN_PIXELS: usize = 262_144;
+/// Upper bound on total threads (calling thread + pooled workers) used for CPU YUV-to-BGRA
+/// conversion.
+const MAX_CONVERT_THREADS: usize = 8;
+
+/// Fixed-point shift (`Q20`) for full-range 10-bit `P422_10` (`u16` in `0..=65535`).
+/// All products stay well inside `i32` (max magnitude ~516M vs `i32::MAX` ~2.15B).
+const P422_FULL_SHIFT: u32 = 20;
+const P422_FULL_HALF: i32 = 1 << (P422_FULL_SHIFT - 1);
+const P422_FULL_KY: i32 = 4_080; // round(255 * 2^20 / 65535)
+const P422_FULL_KRV: i32 = 6_425; // round(1.5748 * 255 * 2^20 / 65535)
+const P422_FULL_KGU: i32 = 764; // round(0.1873 * 255 * 2^20 / 65535)
+const P422_FULL_KGV: i32 = 1_910; // round(0.4681 * 255 * 2^20 / 65535)
+const P422_FULL_KBU: i32 = 7_571; // round(1.8556 * 255 * 2^20 / 65535)
+
+/// Fixed-point shift (`Q16`) for video-range 10-bit `P422_10` and 8-bit `P444_8`.
+const FIX_SHIFT: u32 = 16;
+const FIX_HALF: i32 = 1 << (FIX_SHIFT - 1);
+
+const P422_VIDEO_KY: i32 = 19_077; // round(255 * 2^16 / 876)
+const P422_VIDEO_KRV: i32 = 29_372; // round(1.5748 * 255 * 2^16 / 896)
+const P422_VIDEO_KGU: i32 = 3_493; // round(0.1873 * 255 * 2^16 / 896)
+const P422_VIDEO_KGV: i32 = 8_731; // round(0.4681 * 255 * 2^16 / 896)
+const P422_VIDEO_KBU: i32 = 34_610; // round(1.8556 * 255 * 2^16 / 896)
+
+const P444_FULL_KRV: i32 = 51_603; // round(1.5748 * 2^15) with du/dv = 2*s - 255
+const P444_FULL_KGU: i32 = 6_137; // round(0.1873 * 2^15)
+const P444_FULL_KGV: i32 = 15_339; // round(0.4681 * 2^15)
+const P444_FULL_KBU: i32 = 60_804; // round(1.8556 * 2^15)
+
+const P444_VIDEO_KY: i32 = 76_309; // round(255 * 2^16 / 219)
+const P444_VIDEO_KRV: i32 = 117_489; // round(1.5748 * 255 * 2^16 / 224)
+const P444_VIDEO_KGU: i32 = 13_974; // round(0.1873 * 255 * 2^16 / 224)
+const P444_VIDEO_KGV: i32 = 34_923; // round(0.4681 * 255 * 2^16 / 224)
+const P444_VIDEO_KBU: i32 = 138_438; // round(1.8556 * 255 * 2^16 / 224)
 
 #[inline]
-fn unit_to_u8(value: f32) -> u8 {
-    // The clamp keeps the rounded value inside 0..=255, so the cast cannot truncate.
-    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+fn round_clamp_u8<const SHIFT: u32>(value: i32, half: i32) -> u8 {
+    // Clamp bounds the value to 0..=255, so the narrowing cast cannot truncate.
+    ((value + half) >> SHIFT).clamp(0, 255) as u8
 }
 
-/// Normalised BT.709 luma in `0.0..=1.0` from one MSB-aligned 10-bit sample.
+/// Validated row strides and active byte widths for one biplanar frame.
+#[derive(Clone, Copy)]
+struct PlaneLayout {
+    y_stride: usize,
+    uv_stride: usize,
+    y_row_bytes: usize,
+    uv_row_bytes: usize,
+    out_row_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+enum StripeFormat {
+    P422_10 { full: bool },
+    P444_8 { full: bool },
+}
+
 #[inline]
-fn luma(sample: u16, matrix: ColorMatrix) -> f32 {
-    match matrix {
-        ColorMatrix::Bt709Full => f32::from(sample) / 65535.0,
-        ColorMatrix::Bt709Video => (f32::from(sample >> 6) - 64.0).clamp(0.0, 876.0) / 876.0,
+fn dispatch_stripe(
+    format: StripeFormat,
+    layout: PlaneLayout,
+    y_stripe: &[u8],
+    uv_stripe: &[u8],
+    out_stripe: &mut [u8],
+) {
+    match format {
+        StripeFormat::P422_10 { full: true } => {
+            convert_p422_10_stripe::<true>(layout, y_stripe, uv_stripe, out_stripe);
+        }
+        StripeFormat::P422_10 { full: false } => {
+            convert_p422_10_stripe::<false>(layout, y_stripe, uv_stripe, out_stripe);
+        }
+        StripeFormat::P444_8 { full: true } => {
+            convert_p444_8_stripe::<true>(layout, y_stripe, uv_stripe, out_stripe);
+        }
+        StripeFormat::P444_8 { full: false } => {
+            convert_p444_8_stripe::<false>(layout, y_stripe, uv_stripe, out_stripe);
+        }
     }
 }
 
-/// Normalised BT.709 chroma centred on `0.0` from one MSB-aligned 10-bit sample.
+struct StripeWork {
+    format: StripeFormat,
+    layout: PlaneLayout,
+    y_bytes: Vec<u8>,
+    uv_bytes: Vec<u8>,
+    out_bytes: Vec<u8>,
+}
+
+struct StripeResult {
+    y_bytes: Vec<u8>,
+    uv_bytes: Vec<u8>,
+    out_bytes: Vec<u8>,
+}
+
+struct ConvertWorker {
+    tx: mpsc::SyncSender<StripeWork>,
+    rx: mpsc::Receiver<StripeResult>,
+    y_scratch: Vec<u8>,
+    uv_scratch: Vec<u8>,
+    out_scratch: Vec<u8>,
+    dead: bool,
+}
+
+struct ConvertPool {
+    workers: Vec<ConvertWorker>,
+    #[cfg(test)]
+    dispatched_jobs: usize,
+}
+
+impl ConvertPool {
+    fn new(max_workers: usize) -> Self {
+        let mut workers = Vec::with_capacity(max_workers);
+        for index in 0..max_workers {
+            let Some(worker) = spawn_convert_worker(index) else {
+                // Stop spawning on thread-creation failure and run with the surviving workers
+                // (or serially on the calling thread if zero workers could be created).
+                break;
+            };
+            workers.push(worker);
+        }
+        Self {
+            workers,
+            #[cfg(test)]
+            dispatched_jobs: 0,
+        }
+    }
+}
+
+fn spawn_convert_worker(index: usize) -> Option<ConvertWorker> {
+    let (work_tx, work_rx) = mpsc::sync_channel::<StripeWork>(1);
+    let (done_tx, done_rx) = mpsc::sync_channel::<StripeResult>(1);
+    let spawned = std::thread::Builder::new()
+        .name(format!("pi-yuv-convert-{index}"))
+        .spawn(move || {
+            while let Ok(mut work) = work_rx.recv() {
+                dispatch_stripe(
+                    work.format,
+                    work.layout,
+                    &work.y_bytes,
+                    &work.uv_bytes,
+                    &mut work.out_bytes,
+                );
+                if done_tx
+                    .send(StripeResult {
+                        y_bytes: work.y_bytes,
+                        uv_bytes: work.uv_bytes,
+                        out_bytes: work.out_bytes,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    spawned.ok().map(|_| ConvertWorker {
+        tx: work_tx,
+        rx: done_rx,
+        y_scratch: Vec::new(),
+        uv_scratch: Vec::new(),
+        out_scratch: Vec::new(),
+        dead: false,
+    })
+}
+
+fn convert_pool() -> &'static Mutex<ConvertPool> {
+    static POOL: OnceLock<Mutex<ConvertPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let avail = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        let max_workers = avail.min(MAX_CONVERT_THREADS).saturating_sub(1);
+        Mutex::new(ConvertPool::new(max_workers))
+    })
+}
+
+/// Choose the number of row-stripes for CPU conversion.
+fn convert_thread_count(width: usize, height: usize) -> usize {
+    let pixels = width.saturating_mul(height);
+    if height < PARALLEL_MIN_HEIGHT || pixels < PARALLEL_MIN_PIXELS {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    avail.min(MAX_CONVERT_THREADS).min(height)
+}
+
+struct InFlightStripe<'a> {
+    worker_idx: usize,
+    y_stripe: &'a [u8],
+    uv_stripe: &'a [u8],
+    out_stripe: &'a mut [u8],
+}
+
+/// Run `format` across `height` output rows, splitting into horizontal stripes across a bounded
+/// reusable worker pool when the frame is large enough and more than one core is available.
+/// Falls back cleanly to single-threaded execution if thread creation failed, the pool is busy,
+/// or a worker channel disconnects. The caller has already validated that `y_plane` and
+/// `uv_plane` hold at least `height` rows at their respective strides.
+fn run_row_stripes(
+    format: StripeFormat,
+    width: usize,
+    height: usize,
+    layout: PlaneLayout,
+    y_plane: &[u8],
+    uv_plane: &[u8],
+    out: &mut [u8],
+) {
+    let threads = convert_thread_count(width, height);
+    if threads <= 1 {
+        dispatch_stripe(format, layout, y_plane, uv_plane, out);
+        return;
+    }
+    let Ok(mut pool) = convert_pool().try_lock() else {
+        // Another caller already owns the worker pool; run serially to avoid contention.
+        dispatch_stripe(format, layout, y_plane, uv_plane, out);
+        return;
+    };
+    let worker_count = pool.workers.len().min(threads - 1);
+    if worker_count == 0 {
+        dispatch_stripe(format, layout, y_plane, uv_plane, out);
+        return;
+    }
+
+    let effective_threads = worker_count + 1;
+    let stripe_rows = height.div_ceil(effective_threads);
+    let mut y_rem = y_plane;
+    let mut uv_rem = uv_plane;
+    let mut out_rem = out;
+    let mut remaining_rows = height;
+    let mut worker_idx = 0usize;
+    let mut in_flight: Vec<InFlightStripe<'_>> = Vec::with_capacity(worker_count);
+
+    while remaining_rows > 0 {
+        let rows_this = stripe_rows.min(remaining_rows);
+        let (out_stripe, out_next) = out_rem.split_at_mut(rows_this * layout.out_row_bytes);
+        out_rem = out_next;
+
+        let is_last = rows_this == remaining_rows;
+        let y_stripe = if is_last {
+            y_rem
+        } else {
+            let (head, tail) = y_rem.split_at(rows_this * layout.y_stride);
+            y_rem = tail;
+            head
+        };
+        let uv_stripe = if is_last {
+            uv_rem
+        } else {
+            let (head, tail) = uv_rem.split_at(rows_this * layout.uv_stride);
+            uv_rem = tail;
+            head
+        };
+        remaining_rows -= rows_this;
+
+        if remaining_rows == 0 || worker_idx >= worker_count {
+            // Run the final stripe on the calling thread to overlap with the workers.
+            dispatch_stripe(format, layout, y_stripe, uv_stripe, out_stripe);
+        } else {
+            let idx = worker_idx;
+            worker_idx += 1;
+            let worker = &mut pool.workers[idx];
+            let mut y_bytes = std::mem::take(&mut worker.y_scratch);
+            y_bytes.clear();
+            y_bytes.extend_from_slice(y_stripe);
+            let mut uv_bytes = std::mem::take(&mut worker.uv_scratch);
+            uv_bytes.clear();
+            uv_bytes.extend_from_slice(uv_stripe);
+            let mut out_bytes = std::mem::take(&mut worker.out_scratch);
+            out_bytes.resize(out_stripe.len(), 0);
+            let work = StripeWork {
+                format,
+                layout,
+                y_bytes,
+                uv_bytes,
+                out_bytes,
+            };
+            if worker.tx.send(work).is_ok() {
+                #[cfg(test)]
+                {
+                    pool.dispatched_jobs += 1;
+                }
+                in_flight.push(InFlightStripe {
+                    worker_idx: idx,
+                    y_stripe,
+                    uv_stripe,
+                    out_stripe,
+                });
+            } else {
+                worker.dead = true;
+                dispatch_stripe(format, layout, y_stripe, uv_stripe, out_stripe);
+            }
+        }
+    }
+
+    let mut saw_dead = false;
+    for stripe in in_flight {
+        let worker = &mut pool.workers[stripe.worker_idx];
+        match worker.rx.recv() {
+            Ok(res) if res.out_bytes.len() == stripe.out_stripe.len() => {
+                stripe.out_stripe.copy_from_slice(&res.out_bytes);
+                worker.y_scratch = res.y_bytes;
+                worker.uv_scratch = res.uv_bytes;
+                worker.out_scratch = res.out_bytes;
+            }
+            _ => {
+                worker.dead = true;
+                saw_dead = true;
+                dispatch_stripe(
+                    format,
+                    layout,
+                    stripe.y_stripe,
+                    stripe.uv_stripe,
+                    stripe.out_stripe,
+                );
+            }
+        }
+    }
+    if saw_dead || pool.workers.iter().any(|w| w.dead) {
+        pool.workers.retain(|w| !w.dead);
+    }
+}
+
+/// Ensure a poisoned pool mutex is still usable in tests if ever needed.
+#[cfg(test)]
+fn lock_pool_for_test() -> std::sync::MutexGuard<'static, ConvertPool> {
+    convert_pool()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[inline]
-fn chroma(sample: u16, matrix: ColorMatrix) -> f32 {
-    match matrix {
-        ColorMatrix::Bt709Full => f32::from(sample) / 65535.0 - 0.5,
-        ColorMatrix::Bt709Video => (f32::from(sample >> 6) - 512.0) / 896.0,
+fn convert_p422_10_stripe<const FULL: bool>(
+    layout: PlaneLayout,
+    y_stripe: &[u8],
+    uv_stripe: &[u8],
+    out_stripe: &mut [u8],
+) {
+    let rows = y_stripe
+        .chunks(layout.y_stride)
+        .zip(uv_stripe.chunks(layout.uv_stride))
+        .zip(out_stripe.chunks_exact_mut(layout.out_row_bytes));
+    for ((y_row, uv_row), out_row) in rows {
+        let (Some(y_row), Some(uv_row)) = (
+            y_row.get(..layout.y_row_bytes),
+            uv_row.get(..layout.uv_row_bytes),
+        ) else {
+            return;
+        };
+        // One step is two horizontally adjacent pixels sharing one CbCr pair.
+        let pairs = y_row
+            .as_chunks::<{ 2 * SAMPLE_BYTES }>()
+            .0
+            .iter()
+            .zip(uv_row.as_chunks::<{ 2 * SAMPLE_BYTES }>().0.iter())
+            .zip(out_row.as_chunks_mut::<{ 2 * BGRA_BYTES }>().0.iter_mut());
+        if FULL {
+            for ((&[y0a, y0b, y1a, y1b], &[ua, ub, va, vb]), out_pair) in pairs {
+                let u = i32::from(u16::from_ne_bytes([ua, ub])) - 32_768;
+                let v = i32::from(u16::from_ne_bytes([va, vb])) - 32_768;
+                let red = P422_FULL_KRV * v;
+                let green = -P422_FULL_KGU * u - P422_FULL_KGV * v;
+                let blue = P422_FULL_KBU * u;
+                let y0 = i32::from(u16::from_ne_bytes([y0a, y0b])) * P422_FULL_KY;
+                let y1 = i32::from(u16::from_ne_bytes([y1a, y1b])) * P422_FULL_KY;
+                *out_pair = [
+                    round_clamp_u8::<P422_FULL_SHIFT>(y0 + blue, P422_FULL_HALF),
+                    round_clamp_u8::<P422_FULL_SHIFT>(y0 + green, P422_FULL_HALF),
+                    round_clamp_u8::<P422_FULL_SHIFT>(y0 + red, P422_FULL_HALF),
+                    255,
+                    round_clamp_u8::<P422_FULL_SHIFT>(y1 + blue, P422_FULL_HALF),
+                    round_clamp_u8::<P422_FULL_SHIFT>(y1 + green, P422_FULL_HALF),
+                    round_clamp_u8::<P422_FULL_SHIFT>(y1 + red, P422_FULL_HALF),
+                    255,
+                ];
+            }
+        } else {
+            for ((&[y0a, y0b, y1a, y1b], &[ua, ub, va, vb]), out_pair) in pairs {
+                let u = i32::from(u16::from_ne_bytes([ua, ub]) >> 6) - 512;
+                let v = i32::from(u16::from_ne_bytes([va, vb]) >> 6) - 512;
+                let red = P422_VIDEO_KRV * v;
+                let green = -P422_VIDEO_KGU * u - P422_VIDEO_KGV * v;
+                let blue = P422_VIDEO_KBU * u;
+                let y0 = (i32::from(u16::from_ne_bytes([y0a, y0b]) >> 6) - 64).clamp(0, 876)
+                    * P422_VIDEO_KY;
+                let y1 = (i32::from(u16::from_ne_bytes([y1a, y1b]) >> 6) - 64).clamp(0, 876)
+                    * P422_VIDEO_KY;
+                *out_pair = [
+                    round_clamp_u8::<FIX_SHIFT>(y0 + blue, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(y0 + green, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(y0 + red, FIX_HALF),
+                    255,
+                    round_clamp_u8::<FIX_SHIFT>(y1 + blue, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(y1 + green, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(y1 + red, FIX_HALF),
+                    255,
+                ];
+            }
+        }
+    }
+}
+
+#[inline]
+fn convert_p444_8_stripe<const FULL: bool>(
+    layout: PlaneLayout,
+    y_stripe: &[u8],
+    uv_stripe: &[u8],
+    out_stripe: &mut [u8],
+) {
+    let rows = y_stripe
+        .chunks(layout.y_stride)
+        .zip(uv_stripe.chunks(layout.uv_stride))
+        .zip(out_stripe.chunks_exact_mut(layout.out_row_bytes));
+    for ((y_row, uv_row), out_row) in rows {
+        let (Some(y_row), Some(uv_row)) = (
+            y_row.get(..layout.y_row_bytes),
+            uv_row.get(..layout.uv_row_bytes),
+        ) else {
+            return;
+        };
+        let pixels = y_row
+            .iter()
+            .zip(uv_row.as_chunks::<2>().0.iter())
+            .zip(out_row.as_chunks_mut::<BGRA_BYTES>().0.iter_mut());
+        if FULL {
+            for ((&y_sample, &[u_sample, v_sample]), pixel) in pixels {
+                let y = i32::from(y_sample) << FIX_SHIFT;
+                let u = i32::from(u_sample) * 2 - 255;
+                let v = i32::from(v_sample) * 2 - 255;
+                *pixel = [
+                    round_clamp_u8::<FIX_SHIFT>(y + P444_FULL_KBU * u, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(
+                        y - P444_FULL_KGU * u - P444_FULL_KGV * v,
+                        FIX_HALF,
+                    ),
+                    round_clamp_u8::<FIX_SHIFT>(y + P444_FULL_KRV * v, FIX_HALF),
+                    255,
+                ];
+            }
+        } else {
+            for ((&y_sample, &[u_sample, v_sample]), pixel) in pixels {
+                let y = (i32::from(y_sample) - 16).clamp(0, 219) * P444_VIDEO_KY;
+                let u = i32::from(u_sample) - 128;
+                let v = i32::from(v_sample) - 128;
+                *pixel = [
+                    round_clamp_u8::<FIX_SHIFT>(y + P444_VIDEO_KBU * u, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(
+                        y - P444_VIDEO_KGU * u - P444_VIDEO_KGV * v,
+                        FIX_HALF,
+                    ),
+                    round_clamp_u8::<FIX_SHIFT>(y + P444_VIDEO_KRV * v, FIX_HALF),
+                    255,
+                ];
+            }
+        }
     }
 }
 
@@ -106,68 +547,27 @@ pub(crate) fn p422_10_to_bgra(planes: Nv12PlanesRef<'_>) -> Result<Vec<u8>, Stri
         ));
     };
 
-    let matrix = planes.matrix;
+    let layout = PlaneLayout {
+        y_stride: planes.y_stride,
+        uv_stride: planes.uv_stride,
+        y_row_bytes: row_bytes,
+        uv_row_bytes: row_bytes,
+        out_row_bytes,
+    };
     let mut out = vec![0u8; out_len];
-    // Strides are at least `row_bytes >= 4`, so `chunks` never gets a zero size. The length
-    // checks above guarantee each of the first `height` chunks holds at least `row_bytes`.
-    let rows = planes
-        .y_plane
-        .chunks(planes.y_stride)
-        .zip(planes.uv_plane.chunks(planes.uv_stride))
-        .zip(out.chunks_exact_mut(out_row_bytes));
-    for ((y_row, uv_row), out_row) in rows {
-        let (Some(y_row), Some(uv_row)) = (y_row.get(..row_bytes), uv_row.get(..row_bytes)) else {
-            return Err("P422_10 plane row is shorter than validated".to_owned());
-        };
-        // One step is two horizontally adjacent pixels sharing one CbCr pair.
-        let pairs = y_row
-            .as_chunks::<{ 2 * SAMPLE_BYTES }>()
-            .0
-            .iter()
-            .zip(uv_row.as_chunks::<{ 2 * SAMPLE_BYTES }>().0.iter())
-            .zip(out_row.as_chunks_mut::<{ 2 * BGRA_BYTES }>().0.iter_mut());
-        for ((&[y0a, y0b, y1a, y1b], &[ua, ub, va, vb]), out_pair) in pairs {
-            let u = chroma(u16::from_ne_bytes([ua, ub]), matrix);
-            let v = chroma(u16::from_ne_bytes([va, vb]), matrix);
-            let red = 1.5748 * v;
-            let green = -0.1873 * u - 0.4681 * v;
-            let blue = 1.8556 * u;
-            let lumas = [
-                luma(u16::from_ne_bytes([y0a, y0b]), matrix),
-                luma(u16::from_ne_bytes([y1a, y1b]), matrix),
-            ];
-            for (y, pixel) in lumas
-                .into_iter()
-                .zip(out_pair.as_chunks_mut::<BGRA_BYTES>().0.iter_mut())
-            {
-                *pixel = [
-                    unit_to_u8(y + blue),
-                    unit_to_u8(y + green),
-                    unit_to_u8(y + red),
-                    255,
-                ];
-            }
-        }
-    }
+    let format = StripeFormat::P422_10 {
+        full: matches!(planes.matrix, ColorMatrix::Bt709Full),
+    };
+    run_row_stripes(
+        format,
+        width,
+        height,
+        layout,
+        planes.y_plane,
+        planes.uv_plane,
+        &mut out,
+    );
     Ok(out)
-}
-
-/// Normalised BT.709 luma in `0.0..=1.0` from one 8-bit sample.
-#[inline]
-fn luma8(sample: u8, matrix: ColorMatrix) -> f32 {
-    match matrix {
-        ColorMatrix::Bt709Full => f32::from(sample) / 255.0,
-        ColorMatrix::Bt709Video => (f32::from(sample) - 16.0).clamp(0.0, 219.0) / 219.0,
-    }
-}
-
-/// Normalised BT.709 chroma centred on `0.0` from one 8-bit sample.
-#[inline]
-fn chroma8(sample: u8, matrix: ColorMatrix) -> f32 {
-    match matrix {
-        ColorMatrix::Bt709Full => f32::from(sample) / 255.0 - 0.5,
-        ColorMatrix::Bt709Video => (f32::from(sample) - 128.0) / 224.0,
-    }
 }
 
 /// Convert 8-bit 4:4:4 biplanar `P444_8` (`'444f'`) planes to tightly packed BGRA8
@@ -228,34 +628,26 @@ pub(crate) fn p444_8_to_bgra(planes: Nv12PlanesRef<'_>) -> Result<Vec<u8>, Strin
         ));
     };
 
-    let matrix = planes.matrix;
+    let layout = PlaneLayout {
+        y_stride: planes.y_stride,
+        uv_stride: planes.uv_stride,
+        y_row_bytes,
+        uv_row_bytes,
+        out_row_bytes,
+    };
     let mut out = vec![0u8; out_len];
-    let rows = planes
-        .y_plane
-        .chunks(planes.y_stride)
-        .zip(planes.uv_plane.chunks(planes.uv_stride))
-        .zip(out.chunks_exact_mut(out_row_bytes));
-    for ((y_row, uv_row), out_row) in rows {
-        let (Some(y_row), Some(uv_row)) = (y_row.get(..y_row_bytes), uv_row.get(..uv_row_bytes))
-        else {
-            return Err("P444_8 plane row is shorter than validated".to_owned());
-        };
-        let pixels = y_row
-            .iter()
-            .zip(uv_row.as_chunks::<2>().0.iter())
-            .zip(out_row.as_chunks_mut::<BGRA_BYTES>().0.iter_mut());
-        for ((&y_sample, &[u_sample, v_sample]), pixel) in pixels {
-            let y = luma8(y_sample, matrix);
-            let u = chroma8(u_sample, matrix);
-            let v = chroma8(v_sample, matrix);
-            *pixel = [
-                unit_to_u8(y + 1.8556 * u),
-                unit_to_u8(y - 0.1873 * u - 0.4681 * v),
-                unit_to_u8(y + 1.5748 * v),
-                255,
-            ];
-        }
-    }
+    let format = StripeFormat::P444_8 {
+        full: matches!(planes.matrix, ColorMatrix::Bt709Full),
+    };
+    run_row_stripes(
+        format,
+        width,
+        height,
+        layout,
+        planes.y_plane,
+        planes.uv_plane,
+        &mut out,
+    );
     Ok(out)
 }
 
@@ -576,5 +968,276 @@ mod tests {
         })
         .expect_err("NV12 planes mislabelled as P444_8 must fail");
         assert!(!err.is_empty());
+    }
+
+    /// Reference scalar float BT.709 conversion matching the original pre-fixed-point formulas.
+    fn ref_unit_to_u8(value: f32) -> u8 {
+        (value.clamp(0.0, 1.0) * 255.0).round() as u8
+    }
+
+    fn ref_p422_10_pixel(y: u16, u: u16, v: u16, matrix: ColorMatrix) -> [u8; 4] {
+        let (yf, uf, vf) = match matrix {
+            ColorMatrix::Bt709Full => (
+                f32::from(y) / 65535.0,
+                f32::from(u) / 65535.0 - 0.5,
+                f32::from(v) / 65535.0 - 0.5,
+            ),
+            ColorMatrix::Bt709Video => (
+                (f32::from(y >> 6) - 64.0).clamp(0.0, 876.0) / 876.0,
+                (f32::from(u >> 6) - 512.0) / 896.0,
+                (f32::from(v >> 6) - 512.0) / 896.0,
+            ),
+        };
+        [
+            ref_unit_to_u8(yf + 1.8556 * uf),
+            ref_unit_to_u8(yf - 0.1873 * uf - 0.4681 * vf),
+            ref_unit_to_u8(yf + 1.5748 * vf),
+            255,
+        ]
+    }
+
+    fn ref_p444_8_pixel(y: u8, u: u8, v: u8, matrix: ColorMatrix) -> [u8; 4] {
+        let (yf, uf, vf) = match matrix {
+            ColorMatrix::Bt709Full => (
+                f32::from(y) / 255.0,
+                f32::from(u) / 255.0 - 0.5,
+                f32::from(v) / 255.0 - 0.5,
+            ),
+            ColorMatrix::Bt709Video => (
+                (f32::from(y) - 16.0).clamp(0.0, 219.0) / 219.0,
+                (f32::from(u) - 128.0) / 224.0,
+                (f32::from(v) - 128.0) / 224.0,
+            ),
+        };
+        [
+            ref_unit_to_u8(yf + 1.8556 * uf),
+            ref_unit_to_u8(yf - 0.1873 * uf - 0.4681 * vf),
+            ref_unit_to_u8(yf + 1.5748 * vf),
+            255,
+        ]
+    }
+
+    #[test]
+    fn fixed_point_bt709_matches_reference_across_small_odd_and_multi_stripe_dimensions() {
+        let p422_dims = [(2u32, 1u32), (6, 3), (320, 257), (324, 512)];
+        for (width, height) in p422_dims {
+            let w = width as usize;
+            let h = height as usize;
+            let row_bytes = w * 2;
+            let mut y_plane = vec![0u8; row_bytes * h];
+            let mut uv_plane = vec![0u8; row_bytes * h];
+            for row in 0..h {
+                for x in 0..w {
+                    // Spread across full 10-bit range including sub-black and super-white codes.
+                    let y10 = ((row * 37 + x * 19) % 1024) as u16;
+                    let idx = row * row_bytes + x * 2;
+                    y_plane[idx..idx + 2].copy_from_slice(&(y10 << 6).to_ne_bytes());
+                }
+                for x in (0..w).step_by(2) {
+                    let u10 = ((row * 53 + x * 29) % 1024) as u16;
+                    let v10 = ((row * 41 + x * 67) % 1024) as u16;
+                    let idx = row * row_bytes + x * 2;
+                    uv_plane[idx..idx + 2].copy_from_slice(&(u10 << 6).to_ne_bytes());
+                    uv_plane[idx + 2..idx + 4].copy_from_slice(&(v10 << 6).to_ne_bytes());
+                }
+            }
+            for matrix in [ColorMatrix::Bt709Full, ColorMatrix::Bt709Video] {
+                let planes = Nv12PlanesRef {
+                    width,
+                    height,
+                    y_plane: &y_plane,
+                    y_stride: row_bytes,
+                    uv_plane: &uv_plane,
+                    uv_stride: row_bytes,
+                    pixel_format: PixelFormat::P422_10,
+                    matrix,
+                };
+                let bgra = p422_10_to_bgra(planes).expect("P422_10 fixed-point");
+                assert_eq!(bgra.len(), w * h * 4);
+                let mut max_diff = 0u8;
+                for row in 0..h {
+                    let y_row = &y_plane[row * row_bytes..];
+                    let uv_row = &uv_plane[row * row_bytes..];
+                    let out_row = &bgra[row * w * 4..];
+                    for x in (0..w).step_by(2) {
+                        let u = u16::from_ne_bytes([uv_row[x * 2], uv_row[x * 2 + 1]]);
+                        let v = u16::from_ne_bytes([uv_row[x * 2 + 2], uv_row[x * 2 + 3]]);
+                        for dx in 0..2 {
+                            let y =
+                                u16::from_ne_bytes([y_row[(x + dx) * 2], y_row[(x + dx) * 2 + 1]]);
+                            let expected = ref_p422_10_pixel(y, u, v, matrix);
+                            let px = &out_row[(x + dx) * 4..(x + dx) * 4 + 4];
+                            for c in 0..4 {
+                                max_diff = max_diff.max(px[c].abs_diff(expected[c]));
+                            }
+                            assert_eq!(px[3], 255);
+                        }
+                    }
+                }
+                assert!(
+                    max_diff <= 1,
+                    "P422_10 {matrix:?} {width}x{height} max diff {max_diff} > 1"
+                );
+            }
+        }
+
+        let p444_dims = [(1u32, 1u32), (5, 3), (319, 257), (320, 512)];
+        for (width, height) in p444_dims {
+            let w = width as usize;
+            let h = height as usize;
+            let y_stride = w;
+            let uv_stride = w * 2;
+            let mut y_plane = vec![0u8; y_stride * h];
+            let mut uv_plane = vec![0u8; uv_stride * h];
+            for row in 0..h {
+                for x in 0..w {
+                    y_plane[row * y_stride + x] = ((row * 37 + x * 19) % 256) as u8;
+                    let idx = row * uv_stride + x * 2;
+                    uv_plane[idx] = ((row * 53 + x * 29) % 256) as u8;
+                    uv_plane[idx + 1] = ((row * 41 + x * 67) % 256) as u8;
+                }
+            }
+            for matrix in [ColorMatrix::Bt709Full, ColorMatrix::Bt709Video] {
+                let planes = Nv12PlanesRef {
+                    width,
+                    height,
+                    y_plane: &y_plane,
+                    y_stride,
+                    uv_plane: &uv_plane,
+                    uv_stride,
+                    pixel_format: PixelFormat::P444_8,
+                    matrix,
+                };
+                let bgra = p444_8_to_bgra(planes).expect("P444_8 fixed-point");
+                assert_eq!(bgra.len(), w * h * 4);
+                let mut max_diff = 0u8;
+                for row in 0..h {
+                    let y_row = &y_plane[row * y_stride..];
+                    let uv_row = &uv_plane[row * uv_stride..];
+                    let out_row = &bgra[row * w * 4..];
+                    for x in 0..w {
+                        let expected =
+                            ref_p444_8_pixel(y_row[x], uv_row[x * 2], uv_row[x * 2 + 1], matrix);
+                        let px = &out_row[x * 4..x * 4 + 4];
+                        for c in 0..4 {
+                            max_diff = max_diff.max(px[c].abs_diff(expected[c]));
+                        }
+                        assert_eq!(px[3], 255);
+                    }
+                }
+                assert!(
+                    max_diff <= 1,
+                    "P444_8 {matrix:?} {width}x{height} max diff {max_diff} > 1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn thread_gating_keeps_small_and_narrow_frames_serial() {
+        assert_eq!(convert_thread_count(2, 256), 1);
+        assert_eq!(convert_thread_count(16, 1080), 1);
+        assert_eq!(convert_thread_count(320, 240), 1);
+        assert_eq!(convert_thread_count(512, 511), 1);
+        assert_eq!(convert_thread_count(4096, 63), 1);
+
+        let avail = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        let expected = avail.min(MAX_CONVERT_THREADS);
+        assert_eq!(convert_thread_count(512, 512), expected);
+        assert_eq!(convert_thread_count(4096, 64), expected);
+        assert_eq!(convert_thread_count(1920, 1080), expected);
+    }
+
+    #[test]
+    fn parallel_pool_matches_serial_and_reuses_workers_across_frames() {
+        let width = 512u32;
+        let height = 512u32;
+        let w = width as usize;
+        let h = height as usize;
+        let row_bytes = w * 2;
+        let mut y_plane = vec![0u8; row_bytes * h];
+        let mut uv_plane = vec![0u8; row_bytes * h];
+        for row in 0..h {
+            for x in 0..w {
+                let y10 = ((row * 31 + x * 17) % 1024) as u16;
+                let idx = row * row_bytes + x * 2;
+                y_plane[idx..idx + 2].copy_from_slice(&(y10 << 6).to_ne_bytes());
+            }
+            for x in (0..w).step_by(2) {
+                let u10 = ((row * 43 + x * 23) % 1024) as u16;
+                let v10 = ((row * 59 + x * 71) % 1024) as u16;
+                let idx = row * row_bytes + x * 2;
+                uv_plane[idx..idx + 2].copy_from_slice(&(u10 << 6).to_ne_bytes());
+                uv_plane[idx + 2..idx + 4].copy_from_slice(&(v10 << 6).to_ne_bytes());
+            }
+        }
+        let planes = Nv12PlanesRef {
+            width,
+            height,
+            y_plane: &y_plane,
+            y_stride: row_bytes,
+            uv_plane: &uv_plane,
+            uv_stride: row_bytes,
+            pixel_format: PixelFormat::P422_10,
+            matrix: ColorMatrix::Bt709Full,
+        };
+        let layout = PlaneLayout {
+            y_stride: row_bytes,
+            uv_stride: row_bytes,
+            y_row_bytes: row_bytes,
+            uv_row_bytes: row_bytes,
+            out_row_bytes: w * BGRA_BYTES,
+        };
+        let mut serial_out = vec![0u8; w * h * BGRA_BYTES];
+        convert_p422_10_stripe::<true>(layout, &y_plane, &uv_plane, &mut serial_out);
+
+        let before = {
+            let pool = lock_pool_for_test();
+            (pool.workers.len(), pool.dispatched_jobs)
+        };
+        let first = p422_10_to_bgra(planes).expect("first large frame");
+        let after_first = {
+            let pool = lock_pool_for_test();
+            (pool.workers.len(), pool.dispatched_jobs)
+        };
+        let second = p422_10_to_bgra(planes).expect("second large frame");
+        let after_second = {
+            let pool = lock_pool_for_test();
+            (pool.workers.len(), pool.dispatched_jobs)
+        };
+
+        assert_eq!(first, serial_out);
+        assert_eq!(second, serial_out);
+        assert_eq!(after_first.0, before.0, "pool worker count stays fixed");
+        assert_eq!(after_second.0, before.0, "pool worker count stays fixed");
+        if before.0 > 0 {
+            assert!(
+                after_first.1 >= before.1 + before.0,
+                "first large frame dispatches stripes to pooled workers"
+            );
+            assert!(
+                after_second.1 >= after_first.1 + before.0,
+                "second large frame reuses pooled workers"
+            );
+        }
+
+        // Narrow frame stays serial and does not dispatch to the pool.
+        let narrow_y = vec![0u8; 2 * 2 * 256];
+        let narrow_uv = vec![0u8; 2 * 2 * 256];
+        let narrow = Nv12PlanesRef {
+            width: 2,
+            height: 256,
+            y_plane: &narrow_y,
+            y_stride: 4,
+            uv_plane: &narrow_uv,
+            uv_stride: 4,
+            pixel_format: PixelFormat::P422_10,
+            matrix: ColorMatrix::Bt709Full,
+        };
+        assert_eq!(p422_10_to_bgra(narrow).expect("2x256").len(), 2 * 256 * 4);
+        let after_narrow = lock_pool_for_test().dispatched_jobs;
+        assert_eq!(after_narrow, after_second.1, "2x256 must run serially");
     }
 }

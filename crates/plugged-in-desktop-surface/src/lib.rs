@@ -190,7 +190,255 @@ fn block_on_sync<F: std::future::Future>(future: F) -> F::Output {
     }
 }
 
+/// Default LRU capacity for cached Linux `Arc<DmabufBuffer>` imports (matches typical VA-API
+/// decode pool depth plus headroom so Rune's `Arc::as_ptr`-keyed Vulkan import cache hits).
+#[cfg(any(target_os = "linux", test))]
+const DMABUF_BUFFER_CACHE_CAPACITY: usize = 16;
+
+/// Upper bound on estimated NV12 bytes held in `DmabufBufferCache`, matching Rune's bounded
+/// cache discipline so large 4K/8K pools cannot pin unbounded GPU memory.
+#[cfg(any(target_os = "linux", test))]
+const MAX_DMABUF_CACHE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Estimated backing size in bytes for a Linux NV12 DMA-BUF entry, taking the maximum of:
+/// - tightly packed pixels (`width * height * 3 / 2`),
+/// - stride-and-offset padded plane footprint (shared BO: `max(y_end, uv_end)`, distinct BOs:
+///   `y_end + uv_end`), and
+/// - actual kernel DMA-BUF backing byte length (`backing_bytes`) when known.
+///
+/// Saturates on overflow so malformed dimensions or offsets never wrap below the budget.
+#[cfg(any(target_os = "linux", test))]
+fn estimate_dmabuf_bytes(key: &DmabufCacheKey, backing_bytes: usize) -> usize {
+    let packed = usize::try_from(key.width)
+        .ok()
+        .and_then(|w| {
+            usize::try_from(key.height)
+                .ok()
+                .and_then(|h| w.checked_mul(h))
+        })
+        .map_or(usize::MAX, |pixels| pixels.saturating_add(pixels / 2));
+
+    let height = usize::try_from(key.height).ok();
+    let y_end = height.map_or(usize::MAX, |h| {
+        usize::try_from(key.plane0.stride)
+            .ok()
+            .and_then(|s| s.checked_mul(h))
+            .and_then(|sz| usize::try_from(key.plane0.offset).ok()?.checked_add(sz))
+            .unwrap_or(usize::MAX)
+    });
+    let uv_end = height.map_or(usize::MAX, |h| {
+        usize::try_from(key.plane1.stride)
+            .ok()
+            .and_then(|s| s.checked_mul(h.div_ceil(2)))
+            .and_then(|sz| usize::try_from(key.plane1.offset).ok()?.checked_add(sz))
+            .unwrap_or(usize::MAX)
+    });
+    let same_bo = key.plane0.dev == key.plane1.dev && key.plane0.ino == key.plane1.ino;
+    let layout = if same_bo {
+        y_end.max(uv_end)
+    } else {
+        y_end.saturating_add(uv_end)
+    };
+    packed.max(layout).max(backing_bytes)
+}
+
 #[cfg(target_os = "linux")]
+fn dmabuf_fd_backing_len(fd: std::os::fd::OwnedFd) -> (std::os::fd::OwnedFd, usize) {
+    use std::io::{Seek, SeekFrom};
+
+    let mut file = std::fs::File::from(fd);
+    let len = file
+        .seek(SeekFrom::End(0))
+        .ok()
+        .inspect(|_| {
+            let _ = file.seek(SeekFrom::Start(0));
+        })
+        .or_else(|| file.metadata().ok().map(|m| m.len()))
+        .unwrap_or(0);
+    let bytes = usize::try_from(len).unwrap_or(usize::MAX);
+    (std::os::fd::OwnedFd::from(file), bytes)
+}
+
+/// Per-plane identity and layout key for caching imported Linux DMA-BUF buffers.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DmabufPlaneKey {
+    dev: u64,
+    ino: u64,
+    offset: u32,
+    stride: u32,
+}
+
+/// Cache key identifying a specific 2-plane NV12 DMA-BUF backing object and layout.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DmabufCacheKey {
+    plane0: DmabufPlaneKey,
+    plane1: DmabufPlaneKey,
+    width: u32,
+    height: u32,
+    modifier: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl DmabufCacheKey {
+    /// Build a cache key only when both planes carry a valid kernel inode identity.
+    fn from_validated(
+        validated: ValidatedNv12Dmabuf,
+        plane0_id: (u64, u64),
+        plane1_id: (u64, u64),
+    ) -> Option<Self> {
+        let (dev0, ino0) = plane0_id;
+        let (dev1, ino1) = plane1_id;
+        if ino0 == 0 || ino1 == 0 {
+            return None;
+        }
+        Some(Self {
+            plane0: DmabufPlaneKey {
+                dev: dev0,
+                ino: ino0,
+                offset: validated.y_offset,
+                stride: validated.y_stride,
+            },
+            plane1: DmabufPlaneKey {
+                dev: dev1,
+                ino: ino1,
+                offset: validated.uv_offset,
+                stride: validated.uv_stride,
+            },
+            width: validated.width,
+            height: validated.height,
+            modifier: validated.modifier,
+        })
+    }
+}
+
+/// Bounded LRU cache preserving `Arc<DmabufBuffer>` pointer identity across frames so Rune's
+/// Vulkan `Importer::copy_source` (which matches by `Arc::as_ptr`) hits instead of re-importing
+/// every frame. Bounded by both entry count (`DMABUF_BUFFER_CACHE_CAPACITY`) and estimated NV12
+/// byte footprint (`MAX_DMABUF_CACHE_BYTES`).
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug)]
+struct DmabufBufferCache<T> {
+    capacity: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    /// Ordered least-recently-used (front) to most-recently-used (back), storing each entry's
+    /// estimated NV12 byte footprint.
+    entries: std::collections::VecDeque<(DmabufCacheKey, Arc<T>, usize)>,
+    /// Last `DmabufRejectTracker::invalidation_seq` observed; a mismatch clears stale entries.
+    seen_invalidation_seq: u64,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl<T> DmabufBufferCache<T> {
+    fn with_limits(capacity: usize, max_bytes: usize) -> Self {
+        Self {
+            capacity,
+            max_bytes,
+            total_bytes: 0,
+            entries: std::collections::VecDeque::with_capacity(capacity),
+            seen_invalidation_seq: 0,
+        }
+    }
+
+    fn sync_invalidation_seq(&mut self, seq: u64) {
+        if seq != self.seen_invalidation_seq {
+            self.seen_invalidation_seq = seq;
+            self.clear();
+        }
+    }
+
+    fn get(&mut self, key: &DmabufCacheKey) -> Option<Arc<T>> {
+        let pos = self.entries.iter().position(|(k, _, _)| k == key)?;
+        let entry = self.entries.remove(pos)?;
+        let buffer = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(buffer)
+    }
+
+    #[cfg(test)]
+    fn insert(&mut self, key: DmabufCacheKey, buffer: Arc<T>) {
+        self.insert_with_backing_bytes(key, buffer, 0);
+    }
+
+    fn insert_with_backing_bytes(
+        &mut self,
+        key: DmabufCacheKey,
+        buffer: Arc<T>,
+        backing_bytes: usize,
+    ) {
+        let entry_bytes = estimate_dmabuf_bytes(&key, backing_bytes);
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| *k == key)
+            && let Some((_, _, old_bytes)) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        if self.capacity == 0 || self.max_bytes == 0 || entry_bytes > self.max_bytes {
+            return;
+        }
+        while self.entries.len() >= self.capacity
+            || self.total_bytes.saturating_add(entry_bytes) > self.max_bytes
+        {
+            let Some((_, _, evicted_bytes)) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.entries.push_back((key, buffer, entry_bytes));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl<T> Default for DmabufBufferCache<T> {
+    fn default() -> Self {
+        Self::with_limits(DMABUF_BUFFER_CACHE_CAPACITY, MAX_DMABUF_CACHE_BYTES)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wrap_nv12_dmabuf<K: Send + 'static>(
+    buffer: Arc<rune_media::native_surface::linux::DmabufBuffer>,
+    modifier: u64,
+    matrix: ColorMatrix,
+    color: ColorInfo,
+    keep_alive: K,
+    rejects: Arc<DmabufRejectTracker>,
+) -> rune_media::native_surface::linux::Dmabuf {
+    use rune_media::native_surface::linux::{DRM_FORMAT_NV12, Dmabuf};
+
+    let full_range = matches!(matrix, ColorMatrix::Bt709Full);
+    // Stamp the frame with the scope it is pushed in. A rejection that arrives after a surface
+    // generation advance or compositor reset is then ignored instead of banishing the new scope.
+    let scope = rejects.scope();
+    Dmabuf::new(buffer)
+        .with_color(color)
+        .with_full_range(full_range)
+        .on_read(move |res| {
+            if res.is_err() {
+                rejects.record_at(DRM_FORMAT_NV12, modifier, scope, Instant::now());
+            }
+            drop(keep_alive);
+        })
+}
+
+#[cfg(all(target_os = "linux", test))]
 fn build_nv12_dmabuf<K: Send + 'static>(
     validated: ValidatedNv12Dmabuf,
     [y_fd, uv_fd]: [std::os::fd::OwnedFd; 2],
@@ -199,7 +447,7 @@ fn build_nv12_dmabuf<K: Send + 'static>(
     keep_alive: K,
     rejects: Arc<DmabufRejectTracker>,
 ) -> Result<rune_media::native_surface::linux::Dmabuf, String> {
-    use rune_media::native_surface::linux::{DRM_FORMAT_NV12, Dmabuf, DmabufBuffer, DmabufPlane};
+    use rune_media::native_surface::linux::{DRM_FORMAT_NV12, DmabufBuffer, DmabufPlane};
 
     let planes = vec![
         DmabufPlane {
@@ -217,21 +465,14 @@ fn build_nv12_dmabuf<K: Send + 'static>(
     ];
     let buffer =
         DmabufBuffer::from_planes(planes, [validated.width, validated.height], DRM_FORMAT_NV12)?;
-    let full_range = matches!(matrix, ColorMatrix::Bt709Full);
-    let modifier = validated.modifier;
-    // Stamp the frame with the scope it is pushed in. A rejection that arrives after a surface
-    // generation advance or compositor reset is then ignored instead of banishing the new scope.
-    let scope = rejects.scope();
-    let dmabuf = Dmabuf::new(Arc::new(buffer))
-        .with_color(color)
-        .with_full_range(full_range)
-        .on_read(move |res| {
-            if res.is_err() {
-                rejects.record_at(DRM_FORMAT_NV12, modifier, scope, Instant::now());
-            }
-            drop(keep_alive);
-        });
-    Ok(dmabuf)
+    Ok(wrap_nv12_dmabuf(
+        Arc::new(buffer),
+        validated.modifier,
+        matrix,
+        color,
+        keep_alive,
+        rejects,
+    ))
 }
 
 /// Colour description for untagged/sRGB frames: BT.709 YCbCr matrix, sRGB transfer and
@@ -335,6 +576,10 @@ pub struct RuneVideoBridge {
     /// Cached Vulkan DMA-BUF import format list once Rune registers its import target.
     #[cfg(target_os = "linux")]
     dmabuf_formats: DmabufFormatCache,
+    /// Bounded LRU cache of `Arc<DmabufBuffer>` keyed by `(dev, ino, offset, stride)` per plane,
+    /// dimensions, and modifier so Rune's `Arc::as_ptr`-keyed Vulkan importer reuses imports.
+    #[cfg(target_os = "linux")]
+    dmabuf_cache: DmabufBufferCache<rune_media::native_surface::linux::DmabufBuffer>,
 }
 
 impl std::fmt::Debug for RuneVideoBridge {
@@ -357,6 +602,8 @@ impl RuneVideoBridge {
             dmabuf_rejects: Arc::new(DmabufRejectTracker::default()),
             #[cfg(target_os = "linux")]
             dmabuf_formats: DmabufFormatCache::default(),
+            #[cfg(target_os = "linux")]
+            dmabuf_cache: DmabufBufferCache::default(),
         }
     }
 
@@ -429,7 +676,19 @@ impl RuneVideoBridge {
     /// rejection for the modifier. No-op off Linux.
     pub fn notify_async_dmabuf_error(&mut self) {
         #[cfg(target_os = "linux")]
-        self.dmabuf_formats.invalidate();
+        {
+            self.dmabuf_formats.invalidate();
+            self.dmabuf_cache.clear();
+        }
+    }
+
+    /// Drop cached Linux DMA-BUF buffer handles (and their duplicated FDs) so idle VRAM is
+    /// released immediately on viewer stop or disconnect. No-op off Linux.
+    pub fn clear_dmabuf_cache(&mut self) {
+        #[cfg(target_os = "linux")]
+        {
+            self.dmabuf_cache.clear();
+        }
     }
 
     fn reset_compositor_scope(&mut self) {
@@ -438,6 +697,7 @@ impl RuneVideoBridge {
         {
             self.dmabuf_rejects.reset_scope();
             self.dmabuf_formats.invalidate();
+            self.dmabuf_cache.clear();
         }
     }
 
@@ -451,26 +711,18 @@ impl RuneVideoBridge {
         ))
     }
 
+    /// Sync async DMA-BUF invalidations first, then validate the descriptor and modifier gates so
+    /// stale cached buffers are released immediately even when a frame fails descriptor validation
+    /// (such as `DRM_FORMAT_MOD_INVALID`) or takes an early fallback return.
     #[cfg(target_os = "linux")]
-    fn try_push_linux_dmabuf(
+    fn validate_and_check_linux_dmabuf(
         &mut self,
-        surface: &NativeSurface,
-        frame: &VideoFrame,
-        dma: &plugged_in_media::linux::LinuxDmabufFrame,
+        desc: LinuxDmabufDesc,
         now: Instant,
-    ) -> Result<SurfacePushResult, String> {
-        let validated = validate_linux_dmabuf_desc(LinuxDmabufDesc {
-            pixel_format: frame.pixel_format,
-            width: frame.width,
-            height: frame.height,
-            drm_fourcc: dma.drm_fourcc,
-            drm_modifier: dma.drm_modifier,
-            num_planes: dma.num_planes,
-            y_offset: dma.planes[0].offset,
-            y_stride: dma.planes[0].stride,
-            uv_offset: dma.planes[1].offset,
-            uv_stride: dma.planes[1].stride,
-        })?;
+    ) -> Result<ValidatedNv12Dmabuf, String> {
+        self.dmabuf_cache
+            .sync_invalidation_seq(self.dmabuf_rejects.invalidation_seq());
+        let validated = validate_linux_dmabuf_desc(desc)?;
         if self
             .dmabuf_rejects
             .is_rejected_at(DRM_FORMAT_NV12_FOURCC, validated.modifier, now)
@@ -496,22 +748,102 @@ impl RuneVideoBridge {
                 validated.modifier
             ));
         }
-        let y_fd = dma
-            .dup_plane_fd(0)
-            .ok_or_else(|| "failed to dup Linux DMA-BUF Y plane fd".to_owned())?;
-        let uv_fd = dma
-            .dup_plane_fd(1)
-            .ok_or_else(|| "failed to dup Linux DMA-BUF UV plane fd".to_owned())?;
-        let dmabuf = build_nv12_dmabuf(
+        Ok(validated)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn try_push_linux_dmabuf(
+        &mut self,
+        surface: &NativeSurface,
+        frame: &VideoFrame,
+        dma: &plugged_in_media::linux::LinuxDmabufFrame,
+        now: Instant,
+    ) -> Result<SurfacePushResult, String> {
+        let validated = self.validate_and_check_linux_dmabuf(
+            LinuxDmabufDesc {
+                pixel_format: frame.pixel_format,
+                width: frame.width,
+                height: frame.height,
+                drm_fourcc: dma.drm_fourcc,
+                drm_modifier: dma.drm_modifier,
+                num_planes: dma.num_planes,
+                y_offset: dma.planes[0].offset,
+                y_stride: dma.planes[0].stride,
+                uv_offset: dma.planes[1].offset,
+                uv_stride: dma.planes[1].stride,
+            },
+            now,
+        )?;
+        let cache_key = DmabufCacheKey::from_validated(
             validated,
-            [y_fd, uv_fd],
+            (dma.planes[0].dev, dma.planes[0].ino),
+            (dma.planes[1].dev, dma.planes[1].ino),
+        );
+        let buffer = match cache_key
+            .as_ref()
+            .and_then(|key| self.dmabuf_cache.get(key))
+        {
+            Some(cached) => cached,
+            None => {
+                use rune_media::native_surface::linux::{
+                    DRM_FORMAT_NV12, DmabufBuffer, DmabufPlane,
+                };
+
+                let (y_fd, y_backing) = dmabuf_fd_backing_len(
+                    dma.dup_plane_fd(0)
+                        .ok_or_else(|| "failed to dup Linux DMA-BUF Y plane fd".to_owned())?,
+                );
+                let (uv_fd, uv_backing) = dmabuf_fd_backing_len(
+                    dma.dup_plane_fd(1)
+                        .ok_or_else(|| "failed to dup Linux DMA-BUF UV plane fd".to_owned())?,
+                );
+                let backing_bytes = if dma.planes[0].dev == dma.planes[1].dev
+                    && dma.planes[0].ino == dma.planes[1].ino
+                {
+                    y_backing.max(uv_backing)
+                } else {
+                    y_backing.saturating_add(uv_backing)
+                };
+                let planes = vec![
+                    DmabufPlane {
+                        fd: y_fd,
+                        offset: validated.y_offset,
+                        stride: validated.y_stride,
+                        modifier: validated.modifier,
+                    },
+                    DmabufPlane {
+                        fd: uv_fd,
+                        offset: validated.uv_offset,
+                        stride: validated.uv_stride,
+                        modifier: validated.modifier,
+                    },
+                ];
+                let buffer = Arc::new(DmabufBuffer::from_planes(
+                    planes,
+                    [validated.width, validated.height],
+                    DRM_FORMAT_NV12,
+                )?);
+                if let Some(key) = cache_key {
+                    self.dmabuf_cache.insert_with_backing_bytes(
+                        key,
+                        Arc::clone(&buffer),
+                        backing_bytes,
+                    );
+                }
+                buffer
+            }
+        };
+        let dmabuf = wrap_nv12_dmabuf(
+            buffer,
+            validated.modifier,
             frame.matrix,
             color_info_for_frame(frame),
             dma.clone(),
             Arc::clone(&self.dmabuf_rejects),
-        )?;
+        );
         if let Err(err) = surface.push_dmabuf(dmabuf, u64::from(frame.frame_id)) {
             self.dmabuf_formats.invalidate();
+            self.dmabuf_cache.clear();
             return Err(err);
         }
         Ok(SurfacePushResult {
@@ -746,27 +1078,13 @@ impl RuneVideoBridge {
         }
 
         // 3. Portable CPU NV12 path -> single upload into Rune's NV12 shader.
-        let mut y_out = Vec::new();
-        let mut uv_out = Vec::new();
         let fmt = match frame.matrix {
             ColorMatrix::Bt709Full => Format::Nv12Full,
             ColorMatrix::Bt709Video => Format::Nv12Video,
         };
-        frame
-            .with_nv12_planes(|p| {
-                let w = p.width as usize;
-                let h = p.height as usize;
-                let uv_h = h / 2;
-                y_out.reserve_exact(w * h);
-                uv_out.reserve_exact(w * uv_h);
-                for row in 0..h {
-                    y_out.extend_from_slice(&p.y_plane[row * p.y_stride..row * p.y_stride + w]);
-                }
-                for row in 0..uv_h {
-                    uv_out.extend_from_slice(&p.uv_plane[row * p.uv_stride..row * p.uv_stride + w]);
-                }
-            })
-            .map_err(|e| format!("extract NV12 planes: {e}"))?;
+        let (y_out, uv_out) = frame
+            .with_nv12_planes(|p| copy_nv12_planes(p, frame.width, frame.height))
+            .map_err(|e| format!("extract NV12 planes: {e}"))??;
 
         let bf = ByteFrame {
             width: frame.width,
@@ -820,6 +1138,87 @@ impl RuneVideoBridge {
         }
         self.push_frame_at(surface, &frame, now)
     }
+}
+
+/// Validate and copy 8-bit 4:2:0 NV12 planes into tightly packed Y and interleaved UV buffers.
+/// Returns an explicit error instead of panicking on zero/odd dimensions, mismatched backing size,
+/// strides shorter than `width`, truncated planes, or arithmetic overflow.
+fn copy_nv12_planes(
+    p: Nv12PlanesRef<'_>,
+    frame_width: u32,
+    frame_height: u32,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    if p.width != frame_width || p.height != frame_height {
+        return Err(format!(
+            "NV12 backing is {}x{} but the frame is {}x{}",
+            p.width, p.height, frame_width, frame_height
+        ));
+    }
+    if frame_width == 0
+        || frame_height == 0
+        || !frame_width.is_multiple_of(2)
+        || !frame_height.is_multiple_of(2)
+    {
+        return Err(format!(
+            "NV12 requires positive even dimensions, got {frame_width}x{frame_height}"
+        ));
+    }
+    let w = usize::try_from(frame_width)
+        .map_err(|_| format!("NV12 width {frame_width} exceeds usize"))?;
+    let h = usize::try_from(frame_height)
+        .map_err(|_| format!("NV12 height {frame_height} exceeds usize"))?;
+    let uv_h = h / 2;
+    if p.y_stride < w || p.uv_stride < w {
+        return Err(format!(
+            "NV12 strides (Y {}, UV {}) are shorter than width {w}",
+            p.y_stride, p.uv_stride
+        ));
+    }
+    let y_out_len = w
+        .checked_mul(h)
+        .ok_or_else(|| format!("NV12 Y output size overflows for {w}x{h}"))?;
+    let uv_out_len = w
+        .checked_mul(uv_h)
+        .ok_or_else(|| format!("NV12 UV output size overflows for {w}x{h}"))?;
+    let y_needed = h
+        .checked_sub(1)
+        .and_then(|rows| rows.checked_mul(p.y_stride))
+        .and_then(|off| off.checked_add(w))
+        .ok_or_else(|| format!("NV12 Y plane size overflows for {w}x{h}"))?;
+    let uv_needed = uv_h
+        .checked_sub(1)
+        .and_then(|rows| rows.checked_mul(p.uv_stride))
+        .and_then(|off| off.checked_add(w))
+        .ok_or_else(|| format!("NV12 UV plane size overflows for {w}x{h}"))?;
+    if p.y_plane.len() < y_needed || p.uv_plane.len() < uv_needed {
+        return Err(format!(
+            "NV12 planes are truncated for {w}x{h}: Y {} of {y_needed} bytes, UV {} of {uv_needed} bytes",
+            p.y_plane.len(),
+            p.uv_plane.len()
+        ));
+    }
+
+    let y_out = if p.y_stride == w {
+        p.y_plane[..y_out_len].to_vec()
+    } else {
+        let mut out = Vec::with_capacity(y_out_len);
+        for row in 0..h {
+            let start = row * p.y_stride;
+            out.extend_from_slice(&p.y_plane[start..start + w]);
+        }
+        out
+    };
+    let uv_out = if p.uv_stride == w {
+        p.uv_plane[..uv_out_len].to_vec()
+    } else {
+        let mut out = Vec::with_capacity(uv_out_len);
+        for row in 0..uv_h {
+            let start = row * p.uv_stride;
+            out.extend_from_slice(&p.uv_plane[start..start + w]);
+        }
+        out
+    };
+    Ok((y_out, uv_out))
 }
 
 /// Explicit error for a renderer that could not be made available, naming the device loss that
@@ -1610,6 +2009,549 @@ mod tests {
             )
             .is_err(),
             "undersized plane fd must error cleanly so bridge falls back to HeadlessVideoRenderer"
+        );
+    }
+
+    #[test]
+    fn dmabuf_buffer_cache_preserves_arc_identity_evicts_lru_and_clears() {
+        let base_validated = ValidatedNv12Dmabuf {
+            width: 1920,
+            height: 1080,
+            modifier: 0x0200_0000_1040_1b04,
+            y_offset: 0,
+            y_stride: 1920,
+            uv_offset: 1920 * 1080,
+            uv_stride: 1920,
+        };
+
+        // Missing inode identity falls back to uncached.
+        assert!(DmabufCacheKey::from_validated(base_validated, (0, 0), (0, 0)).is_none());
+        assert!(DmabufCacheKey::from_validated(base_validated, (10, 0), (10, 2)).is_none());
+        assert!(DmabufCacheKey::from_validated(base_validated, (10, 1), (10, 0)).is_none());
+
+        let key_for = |ino: u64, v: ValidatedNv12Dmabuf| {
+            DmabufCacheKey::from_validated(v, (42, ino), (42, ino)).expect("valid key")
+        };
+
+        let mut cache = DmabufBufferCache::<u64>::default();
+        let k1 = key_for(1, base_validated);
+        let b1 = Arc::new(100u64);
+        let b1_ptr = Arc::as_ptr(&b1);
+        assert!(cache.get(&k1).is_none());
+        cache.insert(k1, b1);
+
+        // Cache hit returns the exact same Arc allocation (pointer identity matches).
+        let hit = cache.get(&k1).expect("cache hit");
+        assert!(std::ptr::eq(Arc::as_ptr(&hit), b1_ptr));
+
+        // Layout, modifier, or inode change misses.
+        assert!(cache.get(&key_for(2, base_validated)).is_none());
+        assert!(
+            cache
+                .get(&key_for(
+                    1,
+                    ValidatedNv12Dmabuf {
+                        modifier: 0,
+                        ..base_validated
+                    }
+                ))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(&key_for(
+                    1,
+                    ValidatedNv12Dmabuf {
+                        y_stride: 2048,
+                        ..base_validated
+                    }
+                ))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(&key_for(
+                    1,
+                    ValidatedNv12Dmabuf {
+                        uv_offset: 1920 * 1088,
+                        ..base_validated
+                    }
+                ))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(&key_for(
+                    1,
+                    ValidatedNv12Dmabuf {
+                        width: 1280,
+                        height: 720,
+                        ..base_validated
+                    }
+                ))
+                .is_none()
+        );
+
+        // Bounded LRU eviction at capacity 16.
+        for ino in 2..=16u64 {
+            cache.insert(key_for(ino, base_validated), Arc::new(ino));
+        }
+        assert_eq!(cache.len(), DMABUF_BUFFER_CACHE_CAPACITY);
+
+        // Touch ino=1 so ino=2 becomes the least-recently-used entry.
+        let hit_again = cache.get(&k1).expect("ino=1 still present");
+        assert!(std::ptr::eq(Arc::as_ptr(&hit_again), b1_ptr));
+
+        // Inserting ino=17 evicts ino=2, keeping ino=1 and ino=3..=17.
+        cache.insert(key_for(17, base_validated), Arc::new(17));
+        assert_eq!(cache.len(), DMABUF_BUFFER_CACHE_CAPACITY);
+        assert!(
+            cache.get(&key_for(2, base_validated)).is_none(),
+            "LRU entry ino=2 must be evicted"
+        );
+        assert!(
+            cache.get(&k1).is_some(),
+            "recently accessed ino=1 must survive eviction"
+        );
+
+        // Invalidation sequence bump clears all entries.
+        cache.sync_invalidation_seq(0);
+        assert_eq!(cache.len(), DMABUF_BUFFER_CACHE_CAPACITY);
+        cache.sync_invalidation_seq(1);
+        assert_eq!(cache.len(), 0);
+        assert!(cache.get(&k1).is_none());
+
+        // Explicit clear empties the cache.
+        cache.insert(k1, Arc::new(999));
+        assert_eq!(cache.len(), 1);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bridge_clears_dmabuf_cache_on_reset_error_and_generation_advance() {
+        use rune_media::native_surface::linux::{DRM_FORMAT_NV12, DmabufBuffer, DmabufPlane};
+
+        let width: u32 = 64;
+        let height: u32 = 64;
+        let y_bytes = u64::from(width) * u64::from(height);
+        let path = std::env::temp_dir().join(format!(
+            "plugged-in-surface-dmabuf-cache-{}.bin",
+            std::process::id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("create temp dmabuf file");
+        file.set_len(y_bytes + y_bytes / 2).expect("size temp file");
+        let _ = std::fs::remove_file(&path);
+        let fd: std::os::fd::OwnedFd = file.into();
+
+        let y_bytes_u32 = u32::try_from(y_bytes).expect("y_bytes fits u32");
+        let make_buf = || {
+            let planes = vec![
+                DmabufPlane {
+                    fd: fd.try_clone().expect("dup y"),
+                    offset: 0,
+                    stride: width,
+                    modifier: 0,
+                },
+                DmabufPlane {
+                    fd: fd.try_clone().expect("dup uv"),
+                    offset: y_bytes_u32,
+                    stride: width,
+                    modifier: 0,
+                },
+            ];
+            Arc::new(
+                DmabufBuffer::from_planes(planes, [width, height], DRM_FORMAT_NV12)
+                    .expect("build dmabuf buffer"),
+            )
+        };
+        let key = DmabufCacheKey::from_validated(
+            ValidatedNv12Dmabuf {
+                width,
+                height,
+                modifier: 0,
+                y_offset: 0,
+                y_stride: width,
+                uv_offset: y_bytes_u32,
+                uv_stride: width,
+            },
+            (1, 101),
+            (1, 101),
+        )
+        .expect("valid key");
+
+        let mut bridge = RuneVideoBridge::without_wgpu();
+        bridge.dmabuf_cache.insert(key, make_buf());
+        assert_eq!(bridge.dmabuf_cache.len(), 1);
+        bridge.on_compositor_reset();
+        assert_eq!(bridge.dmabuf_cache.len(), 0);
+
+        bridge.dmabuf_cache.insert(key, make_buf());
+        bridge.notify_async_dmabuf_error();
+        assert_eq!(bridge.dmabuf_cache.len(), 0);
+
+        bridge.dmabuf_cache.insert(key, make_buf());
+        bridge.advance_surface_generation();
+        assert_eq!(bridge.dmabuf_cache.len(), 0);
+
+        bridge.dmabuf_cache.insert(key, make_buf());
+        bridge.reset_compositor_scope();
+        assert_eq!(bridge.dmabuf_cache.len(), 0);
+
+        bridge.dmabuf_cache.insert(key, make_buf());
+        bridge.clear_dmabuf_cache();
+        assert_eq!(bridge.dmabuf_cache.len(), 0);
+        assert_eq!(bridge.dmabuf_cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn dmabuf_buffer_cache_enforces_byte_budget_and_handles_oversized_entries() {
+        let hd = ValidatedNv12Dmabuf {
+            width: 1920,
+            height: 1080,
+            modifier: 0,
+            y_offset: 0,
+            y_stride: 1920,
+            uv_offset: 1920 * 1080,
+            uv_stride: 1920,
+        };
+        let uhd_8k = ValidatedNv12Dmabuf {
+            width: 7680,
+            height: 4320,
+            modifier: 0,
+            y_offset: 0,
+            y_stride: 7680,
+            uv_offset: 7680 * 4320,
+            uv_stride: 7680,
+        };
+        let key_for = |ino: u64, v: ValidatedNv12Dmabuf| {
+            DmabufCacheKey::from_validated(v, (7, ino), (7, ino)).expect("valid key")
+        };
+
+        let bytes_hd = estimate_dmabuf_bytes(&key_for(1, hd), 0);
+        let bytes_8k = estimate_dmabuf_bytes(&key_for(1, uhd_8k), 0);
+        assert_eq!(bytes_hd, 3_110_400);
+        assert_eq!(bytes_8k, 49_766_400);
+
+        // Padded strides and larger backing allocations are budgeted honestly.
+        let padded_hd = ValidatedNv12Dmabuf {
+            width: 1920,
+            height: 1080,
+            modifier: 0,
+            y_offset: 0,
+            y_stride: 4096,
+            uv_offset: 4096 * 1088,
+            uv_stride: 4096,
+        };
+        let padded_key = key_for(9, padded_hd);
+        assert_eq!(
+            estimate_dmabuf_bytes(&padded_key, 0),
+            4096 * 1088 + 4096 * 540
+        );
+        assert_eq!(
+            estimate_dmabuf_bytes(&padded_key, 16 * 1024 * 1024),
+            16 * 1024 * 1024
+        );
+
+        // 256 MB cap fits at most 5 8K NV12 frames (49,766,400 bytes each), below the 16-entry cap.
+        let mut default_cache = DmabufBufferCache::<u64>::default();
+        for ino in 1..=6u64 {
+            default_cache.insert(key_for(ino, uhd_8k), Arc::new(ino));
+        }
+        assert_eq!(default_cache.len(), 5);
+        assert_eq!(default_cache.total_bytes(), 5 * bytes_8k);
+        assert!(default_cache.total_bytes() <= MAX_DMABUF_CACHE_BYTES);
+        assert!(
+            default_cache.get(&key_for(1, uhd_8k)).is_none(),
+            "oldest 8K buffer must be evicted by byte budget"
+        );
+        assert!(default_cache.get(&key_for(6, uhd_8k)).is_some());
+
+        // Tight budget rejects an oversized entry (or oversized backing BO) without corrupting total_bytes.
+        let mut small = DmabufBufferCache::<u64>::with_limits(16, bytes_hd * 2);
+        small.insert(key_for(1, hd), Arc::new(1));
+        small.insert(key_for(2, hd), Arc::new(2));
+        assert_eq!(small.total_bytes(), bytes_hd * 2);
+        small.insert(key_for(3, uhd_8k), Arc::new(3));
+        small.insert_with_backing_bytes(key_for(4, hd), Arc::new(4), bytes_hd * 3);
+        assert_eq!(small.len(), 2);
+        assert_eq!(small.total_bytes(), bytes_hd * 2);
+        assert!(small.get(&key_for(3, uhd_8k)).is_none());
+        assert!(small.get(&key_for(4, hd)).is_none());
+
+        // Invalidation clears byte accounting too.
+        small.sync_invalidation_seq(1);
+        assert_eq!(small.len(), 0);
+        assert_eq!(small.total_bytes(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dmabuf_invalidation_syncs_before_rejection_and_unsupported_modifier_returns() {
+        use rune_media::native_surface::linux::{DRM_FORMAT_NV12, DmabufBuffer, DmabufPlane};
+
+        let width: u32 = 64;
+        let height: u32 = 64;
+        let y_bytes = u64::from(width) * u64::from(height);
+        let path = std::env::temp_dir().join(format!(
+            "plugged-in-surface-dmabuf-early-sync-{}.bin",
+            std::process::id()
+        ));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .expect("create temp dmabuf file");
+        file.set_len(y_bytes + y_bytes / 2).expect("size temp file");
+        let _ = std::fs::remove_file(&path);
+        let fd: std::os::fd::OwnedFd = file.into();
+        let y_bytes_u32 = u32::try_from(y_bytes).expect("y_bytes fits u32");
+
+        let make_buf = || {
+            let planes = vec![
+                DmabufPlane {
+                    fd: fd.try_clone().expect("dup y"),
+                    offset: 0,
+                    stride: width,
+                    modifier: 0,
+                },
+                DmabufPlane {
+                    fd: fd.try_clone().expect("dup uv"),
+                    offset: y_bytes_u32,
+                    stride: width,
+                    modifier: 0,
+                },
+            ];
+            Arc::new(
+                DmabufBuffer::from_planes(planes, [width, height], DRM_FORMAT_NV12)
+                    .expect("build dmabuf buffer"),
+            )
+        };
+        let key = DmabufCacheKey::from_validated(
+            ValidatedNv12Dmabuf {
+                width,
+                height,
+                modifier: 0,
+                y_offset: 0,
+                y_stride: width,
+                uv_offset: y_bytes_u32,
+                uv_stride: width,
+            },
+            (1, 202),
+            (1, 202),
+        )
+        .expect("valid key");
+
+        let now = Instant::now();
+        let mut bridge = RuneVideoBridge::without_wgpu();
+        bridge.dmabuf_cache.insert(key, make_buf());
+        assert_eq!(bridge.dmabuf_cache.len(), 1);
+
+        let make_desc = |drm_modifier: u64| LinuxDmabufDesc {
+            pixel_format: PixelFormat::Nv12,
+            width,
+            height,
+            drm_fourcc: DRM_FORMAT_NV12_FOURCC,
+            drm_modifier,
+            num_planes: 2,
+            y_offset: 0,
+            y_stride: u64::from(width),
+            uv_offset: y_bytes,
+            uv_stride: u64::from(width),
+        };
+
+        // Async rejection bumps invalidation_seq; next production validation/gate check must clear
+        // the cache before returning the rejection error.
+        let scope = bridge.dmabuf_rejects.scope();
+        assert!(bridge.dmabuf_rejects.record_at(
+            DRM_FORMAT_NV12_FOURCC,
+            0x0200_0000_1040_1b04,
+            scope,
+            now
+        ));
+        let err = bridge
+            .validate_and_check_linux_dmabuf(make_desc(0x0200_0000_1040_1b04), now)
+            .expect_err("rejected modifier must error");
+        assert!(err.contains("rejected"), "{err}");
+        assert_eq!(
+            bridge.dmabuf_cache.len(),
+            0,
+            "stale cached buffers must be released before rejection early return"
+        );
+        assert_eq!(bridge.dmabuf_cache.total_bytes(), 0);
+
+        // Also verify cache clears before an invalid-modifier descriptor validation early return.
+        bridge.dmabuf_cache.insert(key, make_buf());
+        assert_eq!(bridge.dmabuf_cache.len(), 1);
+        bridge.dmabuf_rejects.reset_scope();
+        let err = bridge
+            .validate_and_check_linux_dmabuf(make_desc(DRM_FORMAT_MOD_INVALID_SENTINEL), now)
+            .expect_err("invalid modifier must error");
+        assert!(
+            err.contains("DRM_FORMAT_MOD_INVALID") || err.contains("does not advertise"),
+            "{err}"
+        );
+        assert_eq!(
+            bridge.dmabuf_cache.len(),
+            0,
+            "stale cached buffers must be released before descriptor validation early return"
+        );
+    }
+
+    #[test]
+    fn portable_nv12_copy_rejects_malformed_planes_without_panicking() {
+        let good_y = vec![16u8; 4 * 2];
+        let good_uv = vec![128u8; 4];
+        let good = Nv12PlanesRef {
+            width: 4,
+            height: 2,
+            y_plane: &good_y,
+            y_stride: 4,
+            uv_plane: &good_uv,
+            uv_stride: 4,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+        };
+        let (y, uv) = copy_nv12_planes(good, 4, 2).expect("valid tight NV12");
+        assert_eq!(y, good_y);
+        assert_eq!(uv, good_uv);
+
+        // Valid padded strides with an unpadded last row.
+        let padded_y = [1u8, 2, 3, 4, 0xAA, 0xBB, 5, 6, 7, 8];
+        let padded_uv = [9u8, 10, 11, 12];
+        let padded = Nv12PlanesRef {
+            y_plane: &padded_y,
+            y_stride: 6,
+            uv_plane: &padded_uv,
+            uv_stride: 4,
+            ..good
+        };
+        let (y, uv) = copy_nv12_planes(padded, 4, 2).expect("valid padded NV12");
+        assert_eq!(y, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(uv, [9, 10, 11, 12]);
+
+        // Malformed inputs all return Err cleanly without panicking.
+        let cases: Vec<(Nv12PlanesRef<'_>, u32, u32, &str)> = vec![
+            (
+                Nv12PlanesRef {
+                    y_plane: &good_y[..good_y.len() - 1],
+                    ..good
+                },
+                4,
+                2,
+                "short tight Y plane",
+            ),
+            (
+                Nv12PlanesRef {
+                    y_plane: &padded_y[..padded_y.len() - 1],
+                    y_stride: 6,
+                    ..good
+                },
+                4,
+                2,
+                "short strided Y plane",
+            ),
+            (
+                Nv12PlanesRef {
+                    uv_plane: &good_uv[..good_uv.len() - 1],
+                    ..good
+                },
+                4,
+                2,
+                "short tight UV plane",
+            ),
+            (
+                Nv12PlanesRef {
+                    uv_plane: &good_uv[..2],
+                    height: 4,
+                    y_plane: &[0u8; 16],
+                    ..good
+                },
+                4,
+                4,
+                "short strided UV plane",
+            ),
+            (Nv12PlanesRef { width: 3, ..good }, 3, 2, "odd width"),
+            (Nv12PlanesRef { height: 3, ..good }, 4, 3, "odd height"),
+            (Nv12PlanesRef { width: 0, ..good }, 0, 2, "zero width"),
+            (Nv12PlanesRef { height: 0, ..good }, 4, 0, "zero height"),
+            (
+                Nv12PlanesRef {
+                    y_stride: 3,
+                    ..good
+                },
+                4,
+                2,
+                "Y stride < width",
+            ),
+            (
+                Nv12PlanesRef {
+                    uv_stride: 2,
+                    ..good
+                },
+                4,
+                2,
+                "UV stride < width",
+            ),
+            (
+                Nv12PlanesRef {
+                    y_stride: usize::MAX,
+                    ..good
+                },
+                4,
+                2,
+                "overflowing Y stride",
+            ),
+            (
+                Nv12PlanesRef {
+                    uv_stride: usize::MAX,
+                    height: 4,
+                    ..good
+                },
+                4,
+                4,
+                "overflowing UV stride",
+            ),
+            (good, 6, 2, "frame/backing dimension mismatch"),
+        ];
+        for (planes, fw, fh, label) in cases {
+            assert!(
+                copy_nv12_planes(planes, fw, fh).is_err(),
+                "{label} must return Err"
+            );
+        }
+
+        // End-to-end push_frame refuses a truncated CPU NV12 frame without changing the surface.
+        let surface = NativeSurface::new();
+        let mut bridge = RuneVideoBridge::without_wgpu();
+        let (ok_frame, _) = cpu_frame(1, PixelFormat::Nv12);
+        bridge.push_frame(&surface, &ok_frame).expect("good frame");
+
+        let (mut bad_y, _) = cpu_frame(2, PixelFormat::Nv12);
+        if let FrameBacking::CpuNv12(buf) = &mut bad_y.backing {
+            buf.y_plane.truncate(buf.y_plane.len() - 1);
+        }
+        assert!(bridge.push_frame(&surface, &bad_y).is_err());
+
+        let (mut bad_uv, _) = cpu_frame(3, PixelFormat::Nv12);
+        if let FrameBacking::CpuNv12(buf) = &mut bad_uv.backing {
+            buf.uv_plane.truncate(buf.uv_plane.len() - 1);
+        }
+        assert!(bridge.push_frame(&surface, &bad_uv).is_err());
+
+        assert_eq!(
+            latest_id(&surface),
+            Some(1),
+            "bad NV12 frames must not present"
         );
     }
 }

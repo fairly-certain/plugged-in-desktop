@@ -20,8 +20,12 @@ endif
 endif
 endif
 ifeq ($(UNAME_S),Linux)
+# Only add /usr/lib/x86_64-linux-gnu for local dev/run/build/test goals so install and
+# install-dev run scripts/install-linux.sh with the caller's unmodified LD_LIBRARY_PATH.
+ifeq ($(filter install install-dev,$(MAKECMDGOALS)),)
 ifneq ($(wildcard /usr/lib/x86_64-linux-gnu),)
 export LD_LIBRARY_PATH := $(if $(LD_LIBRARY_PATH),$(if $(filter /usr/lib/x86_64-linux-gnu,$(subst :, ,$(LD_LIBRARY_PATH))),$(LD_LIBRARY_PATH),$(LD_LIBRARY_PATH):/usr/lib/x86_64-linux-gnu),/usr/lib/x86_64-linux-gnu)
+endif
 endif
 export RUST_MIN_STACK ?= 8388608
 endif

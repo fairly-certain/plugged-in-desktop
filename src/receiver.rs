@@ -260,12 +260,46 @@ impl RuneScreenShareHost {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn clear_dmabuf_cache_if_current(&self) {
+        let clear = |bridge: &mut RuneVideoBridge| {
+            if self
+                .surface_gen
+                .is_none_or(|surface_gen| surface_gen == bridge.surface_generation())
+            {
+                bridge.clear_dmabuf_cache();
+            }
+        };
+        match self.bridge.try_lock() {
+            Ok(mut bridge) => clear(&mut bridge),
+            Err(std::sync::TryLockError::Poisoned(err)) => clear(&mut err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Never block teardown behind an in-flight render or GPU recovery; retire the
+                // Linux DMA-BUF cache asynchronously once the bridge lock becomes available.
+                let bridge = Arc::clone(&self.bridge);
+                let surface_gen = self.surface_gen;
+                let _ = std::thread::Builder::new()
+                    .name("pi-dmabuf-clear".into())
+                    .spawn(move || {
+                        let mut guard = bridge.lock().unwrap_or_else(PoisonError::into_inner);
+                        if surface_gen.is_none_or(|g| g == guard.surface_generation()) {
+                            guard.clear_dmabuf_cache();
+                        }
+                    });
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn clear_dmabuf_cache_if_current(&self) {}
+
     pub(crate) fn stop(&self) {
         self.pending_rtt_ms_bits
             .store(RTT_UNSET_BITS, Ordering::Release);
         self.clear_last_error_notice();
         self.frames().stop();
         self.surface.clear();
+        self.clear_dmabuf_cache_if_current();
     }
 
     pub(crate) fn take_pending_rtt_ms(&self) -> Option<f64> {
@@ -1047,6 +1081,7 @@ impl ScreenShareHost for RuneScreenShareHost {
         let final_confirmations = self.frames().confirmation_snapshot();
         self.frames().disconnect();
         self.surface.clear();
+        self.clear_dmabuf_cache_if_current();
         let update = disconnect_update_with_confirmations(
             self.scope.clone(),
             listen_addr,

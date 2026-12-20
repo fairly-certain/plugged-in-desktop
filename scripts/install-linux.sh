@@ -125,11 +125,84 @@ fi
 echo "Building plugged-in-desktop ($PROFILE)..."
 cargo build --manifest-path "$REPO_DIR/Cargo.toml" "${CARGO_FLAGS[@]}"
 
+LIB_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/plugged-in-desktop"
 mkdir -p "$BIN_DIR"
-tmp="$(mktemp "$BIN_DIR/.plugged-in-desktop.tmp-XXXXXX")"
-trap 'rm -f -- "$tmp"' EXIT
-install -m 0755 "$TARGET_DIR/$TARGET_SUBDIR/plugged-in-desktop" "$tmp"
-mv -f -- "$tmp" "$BIN_DIR/plugged-in-desktop"
-trap - EXIT
+
+tmp_files=()
+cleanup_tmp() {
+  for path in "${tmp_files[@]:-}"; do
+    [[ -n "$path" ]] && rm -rf -- "$path"
+  done
+}
+trap cleanup_tmp EXIT
+
+# A vendor libdrm (for example /opt/amdgpu) can shadow the version used by Mesa. Probe fresh
+# registries so a cached negative result can't decide which stack wins.
+system_lib=/usr/lib/x86_64-linux-gnu
+use_system_mesa=0
+registry=""
+if [[ -d /opt/amdgpu && -f "$system_lib/libdrm_amdgpu.so.1" ]] &&
+  command -v gst-inspect-1.0 >/dev/null && command -v timeout >/dev/null; then
+  probe_dir="$(mktemp -d)"
+  tmp_files+=("$probe_dir")
+  wrapper_ld_library_path="${system_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  # Unset both GST_REGISTRY and GST_REGISTRY_1_0 so an inherited versioned override cannot
+  # invalidate either fresh probe.
+  if ! env -u GST_REGISTRY_1_0 -u GST_REGISTRY GST_REGISTRY="$probe_dir/default.bin" \
+    timeout 6 gst-inspect-1.0 vah265dec >/dev/null 2>&1 &&
+    env -u GST_REGISTRY_1_0 -u GST_REGISTRY \
+      LD_LIBRARY_PATH="$wrapper_ld_library_path" \
+      GST_REGISTRY="$probe_dir/system.bin" \
+      timeout 6 gst-inspect-1.0 vah265dec >/dev/null 2>&1; then
+    registry="$HOME/.cache/plugged-in-desktop/va-ubuntu-registry.bin"
+    mkdir -p "$(dirname "$registry")"
+    # Atomically refresh the app-owned cache from this successful probe so a stale registry never
+    # survives a reinstall. A missing cache is recoverable.
+    if [[ -s "$probe_dir/system.bin" ]] &&
+      seed="$(mktemp "$registry.XXXXXXXX")"; then
+      tmp_files+=("$seed")
+      if cat "$probe_dir/system.bin" >"$seed"; then
+        mv -f -- "$seed" "$registry" 2>/dev/null || true
+      fi
+    fi
+    use_system_mesa=1
+  fi
+fi
+
+if [[ "$use_system_mesa" == 1 ]]; then
+  mkdir -p "$LIB_DIR"
+  real_bin="$LIB_DIR/plugged-in-desktop"
+  bin_tmp="$(mktemp "$LIB_DIR/.plugged-in-desktop.tmp-XXXXXX")"
+  tmp_files+=("$bin_tmp")
+  install -m 0755 "$TARGET_DIR/$TARGET_SUBDIR/plugged-in-desktop" "$bin_tmp"
+  mv -f -- "$bin_tmp" "$real_bin"
+
+  wrapper_tmp="$(mktemp "$BIN_DIR/.plugged-in-desktop.tmp-XXXXXX")"
+  tmp_files+=("$wrapper_tmp")
+  {
+    printf '%s\n' '#!/usr/bin/env bash'
+    printf '%s\n' 'set -euo pipefail'
+    printf 'system_lib=%q\n' "$system_lib"
+    printf 'registry=%q\n' "$registry"
+    # shellcheck disable=SC2016
+    printf '%s\n' 'export LD_LIBRARY_PATH="${system_lib}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"'
+    # shellcheck disable=SC2016
+    printf '%s\n' 'if [[ -z "${GST_REGISTRY:-}" && -z "${GST_REGISTRY_1_0:-}" ]]; then'
+    # shellcheck disable=SC2016
+    printf '%s\n' '  export GST_REGISTRY="$registry"'
+    printf '%s\n' 'fi'
+    printf 'exec %q "$@"\n' "$real_bin"
+  } >"$wrapper_tmp"
+  chmod 0755 "$wrapper_tmp"
+  mv -f -- "$wrapper_tmp" "$BIN_DIR/plugged-in-desktop"
+  echo "Using system Mesa for Plugged-In Desktop (VA-API H.265 decoder verified)."
+else
+  tmp="$(mktemp "$BIN_DIR/.plugged-in-desktop.tmp-XXXXXX")"
+  tmp_files+=("$tmp")
+  install -m 0755 "$TARGET_DIR/$TARGET_SUBDIR/plugged-in-desktop" "$tmp"
+  mv -f -- "$tmp" "$BIN_DIR/plugged-in-desktop"
+  # Leave any previous payload in $LIB_DIR intact so an already-launched wrapper's exec cannot
+  # race with unlink during a wrapper-to-binary upgrade.
+fi
 
 echo "Installed $BIN_DIR/plugged-in-desktop"
