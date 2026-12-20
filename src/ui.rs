@@ -36,7 +36,7 @@ use plugged_in_session::{StressStage, WaterfallSnapshot};
 use crate::link_hud::{CAPPED_RECOVERY_MAX_FPS, CAPPED_RECOVERY_MAX_MBPS, LinkRoute, breaches_cap};
 use crate::state::{
     ConnectionStatus, FileDropDecision, HostSourceMode, ReconnectUiState, SessionCommand, ShellTab,
-    ViewerState,
+    ViewerState, format_byte_count, format_entry_count,
 };
 use crate::theme::{METRICS, Paint};
 
@@ -1067,6 +1067,69 @@ fn capture_hud_pill(state: &ViewerState, p: Paint) -> Option<El> {
     )
 }
 
+/// Formatted progress text and target `transfer_id` for the active outgoing `PIFS` transfer pill.
+fn format_transfer_progress_label(state: &ViewerState) -> Option<(u64, String)> {
+    let (&transfer_id, transfer) = state.file_drop.inflight_transfers.iter().next()?;
+    let mut label = if transfer.total_bytes > 0 {
+        let done = format_byte_count(transfer.bytes_transferred);
+        let total = format_byte_count(transfer.total_bytes);
+        if transfer.bytes_per_sec > 0 {
+            format!(
+                "Sending {done} / {total} ({}/s)",
+                format_byte_count(transfer.bytes_per_sec)
+            )
+        } else {
+            format!("Sending {done} / {total}")
+        }
+    } else if transfer.total_files > 0 {
+        format!(
+            "Sending {}/{} files",
+            transfer.files_completed, transfer.total_files
+        )
+    } else {
+        "Preparing transfer...".to_owned()
+    };
+    let extra = state.file_drop.inflight_transfers.len().saturating_sub(1);
+    if extra > 0 {
+        label.push_str(&format!(" (+{extra} more)"));
+    }
+    Some((transfer_id, label))
+}
+
+/// Top-right live transfer progress pill with a local Cancel action.
+fn file_drop_progress_pill(state: &ViewerState, p: Paint) -> Option<El> {
+    let (transfer_id, label) = format_transfer_progress_label(state)?;
+    let accent = p.info();
+    Some(
+        row()
+            .key("viewer-transfer-progress-pill")
+            .role("status")
+            .items_center()
+            .gap(METRICS.gap_sm)
+            .fill(p.bg_panel())
+            .border(1.0, accent.fg)
+            .radius(999.0)
+            .pl(12.0)
+            .pr(6.0)
+            .py(4.0)
+            .child(
+                text(label)
+                    .role("status")
+                    .font(p.mono_metric())
+                    .color(p.text()),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(move |s: &mut ViewerState| {
+                        let _ = s.cancel_active_file_drop(transfer_id);
+                    })
+                    .build(p.k)
+                    .key("viewer-transfer-cancel-btn"),
+            ),
+    )
+}
+
 /// Label text for the active Rung 2 on-demand `PIFS` share pill, if any mount is active.
 fn file_drop_lazy_mount_pill_label(state: &ViewerState) -> Option<String> {
     let count = state.file_drop.active_lazy_mounts;
@@ -1083,32 +1146,127 @@ fn file_drop_lazy_mount_pill_label(state: &ViewerState) -> Option<String> {
     })
 }
 
-/// Non-intrusive top-right status pill shown while Rung 2 on-demand `PIFS` shares are active.
+/// Non-intrusive clickable top-right pill shown while Rung 2 on-demand `PIFS` shares are active.
 fn file_drop_lazy_mount_pill(state: &ViewerState, p: Paint) -> Option<El> {
     let label = file_drop_lazy_mount_pill_label(state)?;
     let accent = p.info();
     Some(
         row()
-            .inert()
+            .key("viewer-lazy-mount-pill")
+            .cursor(Cursor::Pointer)
+            .items_center()
+            .gap(METRICS.gap_xs)
+            .fill(p.bg_panel())
+            .border(1.0, accent.fg)
+            .radius(999.0)
+            .px(12.0)
+            .py(5.0)
+            .on_press(|s: &mut ViewerState| {
+                s.toggle_lazy_mount_popover();
+            })
+            .child(
+                text(label)
+                    .role("status")
+                    .font(p.mono_metric())
+                    .color(p.text()),
+            ),
+    )
+}
+
+/// Interactive mount-manager popover listing active Rung 2 shares with per-mount Unmount actions.
+fn file_drop_lazy_mount_popover(state: &ViewerState, p: Paint) -> Option<El> {
+    if !state.file_drop.mount_popover_open || state.file_drop.active_mounts.is_empty() {
+        return None;
+    }
+    let accent = p.info();
+    let mut panel = col()
+        .key("viewer-lazy-mount-popover")
+        .min_w(260.0)
+        .max_w(380.0)
+        .fill(p.bg_panel())
+        .border(1.0, p.border())
+        .radius(METRICS.radius)
+        .px(10.0)
+        .py(10.0)
+        .gap(METRICS.gap_xs)
+        .child(
+            text("Active on-demand shares")
+                .font(p.body_strong())
+                .color(p.text()),
+        );
+    for (&transfer_id, mount) in &state.file_drop.active_mounts {
+        let badge = if mount.mount_confirmed {
+            "Mounted"
+        } else {
+            "Sharing"
+        };
+        let meta = format!(
+            "{} · {} · {badge}",
+            format_entry_count(mount.total_entries),
+            format_byte_count(mount.total_bytes),
+        );
+        let entry_row = row()
+            .key(format!("viewer-lazy-mount-row-{transfer_id}"))
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap(METRICS.gap_sm)
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text(mount.label.clone()).font(p.body()).color(p.text()))
+                    .child(
+                        text(meta)
+                            .font(p.mono_metric())
+                            .color(if mount.mount_confirmed {
+                                accent.fg
+                            } else {
+                                p.muted()
+                            }),
+                    ),
+            )
+            .child(
+                Button::new("Unmount")
+                    .variant(ButtonVariant::Neutral)
+                    .on_press(move |s: &mut ViewerState| {
+                        let _ = s.unmount_active_lazy_mount(transfer_id);
+                    })
+                    .build(p.k)
+                    .key(format!("viewer-lazy-unmount-{transfer_id}")),
+            );
+        panel = panel.child(entry_row);
+    }
+    Some(panel)
+}
+
+/// Top-right stack of interactive `PIFS` transfer progress, lazy-mount pill, and mount-manager
+/// popover mounted as a sibling of `viewer-capture` so clicks never bubble to the remote host.
+fn file_drop_controls_overlay(state: &ViewerState, p: Paint) -> Option<El> {
+    let progress_pill = file_drop_progress_pill(state, p);
+    let lazy_pill = file_drop_lazy_mount_pill(state, p);
+    let popover = file_drop_lazy_mount_popover(state, p);
+    if progress_pill.is_none() && lazy_pill.is_none() && popover.is_none() {
+        return None;
+    }
+    let mut stack = col().items_end().gap(METRICS.gap_xs);
+    if let Some(pill) = progress_pill {
+        stack = stack.child(pill);
+    }
+    if let Some(pill) = lazy_pill {
+        stack = stack.child(pill);
+    }
+    if let Some(pop) = popover {
+        stack = stack.child(pop);
+    }
+    Some(
+        row()
             .absolute(0.0, 14.0)
             .w_full()
             .justify_end()
             .px(14.0)
-            .child(
-                el().key("viewer-lazy-mount-pill")
-                    .inert()
-                    .fill(p.bg_panel())
-                    .border(1.0, accent.fg)
-                    .radius(999.0)
-                    .px(12.0)
-                    .py(5.0)
-                    .child(
-                        text(label)
-                            .role("status")
-                            .font(p.mono_metric())
-                            .color(p.text()),
-                    ),
-            ),
+            .child(stack),
     )
 }
 
@@ -2042,11 +2200,18 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
         surface_box = surface_box.child(pill);
     }
 
-    if let Some(lazy_pill) = file_drop_lazy_mount_pill(state, p) {
-        surface_box = surface_box.child(lazy_pill);
-    }
+    let controls_overlay = file_drop_controls_overlay(state, p);
 
     if immersive {
+        if let Some(overlay) = controls_overlay {
+            return col()
+                .key("viewer-picture")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(surface_box)
+                .child(overlay);
+        }
         return surface_box;
     }
 
@@ -2072,6 +2237,9 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
         if state.waterfall.visible {
             overlay = overlay.child(waterfall_overlay(state, p));
         }
+        surface_box = surface_box.child(overlay);
+    }
+    if let Some(overlay) = controls_overlay {
         surface_box = surface_box.child(overlay);
     }
 
@@ -6389,5 +6557,174 @@ mod tests {
         assert!(rt.find("viewer-lazy-mount-pill").is_none());
         assert_eq!(file_drop_lazy_mount_pill_label(&rt.state), None);
         assert!(rt.state.file_drop.confirmed_lazy_mount_ids.is_empty());
+        assert!(rt.state.file_drop.active_mounts.is_empty());
+        assert!(!rt.state.file_drop.mount_popover_open);
+    }
+
+    #[test]
+    fn transfer_progress_pill_formats_rate_and_cancel_button_invokes_exact_id() {
+        use plugged_in_session::{PifsDirection, PifsTransferProgress};
+        use std::sync::{Arc, Mutex};
+
+        let cancelled = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let cancelled_cb = Arc::clone(&cancelled);
+        let mut rt = Runtime::new(
+            ViewerState::scene_viewer_live(),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        let _ = rt.frame(0.0);
+        assert!(rt.find("viewer-transfer-progress-pill").is_none());
+
+        rt.update(|s, _| {
+            s.set_file_drop_actions(
+                Arc::new(move |tid| {
+                    cancelled_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(tid);
+                    true
+                }),
+                Arc::new(|_| false),
+            );
+            let drop_gen = s.viewer_generation;
+            assert!(s.apply_file_drop_progress(
+                drop_gen,
+                PifsTransferProgress {
+                    transfer_id: 42,
+                    direction: PifsDirection::ViewerToHost,
+                    files_completed: 1,
+                    total_files: 2,
+                    bytes_transferred: 8 * 1024 * 1024,
+                    total_bytes: 16 * 1024 * 1024,
+                    bytes_per_sec: (25.4_f64 * 1024.0 * 1024.0) as u64,
+                },
+            ));
+            // Stale generation progress must be ignored.
+            assert!(!s.apply_file_drop_progress(
+                drop_gen.wrapping_sub(1),
+                PifsTransferProgress {
+                    transfer_id: 99,
+                    direction: PifsDirection::ViewerToHost,
+                    files_completed: 0,
+                    total_files: 1,
+                    bytes_transferred: 1024,
+                    total_bytes: 2048,
+                    bytes_per_sec: 1024,
+                },
+            ));
+        });
+        let _ = rt.frame(1.0 / 60.0);
+        assert!(rt.find("viewer-transfer-progress-pill").is_some());
+        assert_eq!(
+            format_transfer_progress_label(&rt.state),
+            Some((42, "Sending 8.0 MB / 16.0 MB (25.4 MB/s)".to_owned()))
+        );
+
+        let (x, y) = rt
+            .find("viewer-transfer-cancel-btn")
+            .expect("expected cancel button");
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        let _ = rt.frame(2.0 / 60.0);
+
+        assert_eq!(
+            *cancelled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![42]
+        );
+        assert!(rt.find("viewer-transfer-progress-pill").is_none());
+        assert!(rt.state.file_drop.inflight_transfers.is_empty());
+        assert_eq!(rt.state.notice.as_deref(), Some("Cancelled file transfer"));
+    }
+
+    #[test]
+    fn lazy_mount_pill_opens_popover_and_unmounts_exact_sibling() {
+        use crate::state::FileDropStatus;
+        use std::sync::{Arc, Mutex};
+
+        let unmounted = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let unmounted_cb = Arc::clone(&unmounted);
+        let mut rt = Runtime::new(
+            ViewerState::scene_viewer_live(),
+            view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.update(|s, _| {
+            s.set_file_drop_actions(
+                Arc::new(|_| false),
+                Arc::new(move |tid| {
+                    unmounted_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(tid);
+                    true
+                }),
+            );
+            let drop_gen = s.viewer_generation;
+            assert!(s.apply_file_drop_status(
+                drop_gen,
+                FileDropStatus::LazyMountActive {
+                    transfer_id: 11,
+                    total_entries: 1,
+                    total_bytes: 512,
+                    mount_confirmed: true,
+                    mount_label: Some("Alpha".into()),
+                },
+            ));
+            assert!(s.apply_file_drop_status(
+                drop_gen,
+                FileDropStatus::LazyMountActive {
+                    transfer_id: 22,
+                    total_entries: 3,
+                    total_bytes: 4096,
+                    mount_confirmed: false,
+                    mount_label: Some("Beta".into()),
+                },
+            ));
+        });
+        let _ = rt.frame(0.0);
+        assert!(rt.find("viewer-lazy-mount-pill").is_some());
+        assert!(rt.find("viewer-lazy-mount-popover").is_none());
+
+        let click = |rt: &mut Runtime<ViewerState>, key: &str| {
+            let (x, y) = rt.find(key).expect("expected element key");
+            rt.pointer_down(x, y);
+            rt.pointer_up(x, y);
+            let _ = rt.frame(1.0 / 60.0);
+        };
+
+        click(&mut rt, "viewer-lazy-mount-pill");
+        assert!(rt.find("viewer-lazy-mount-popover").is_some());
+        assert!(rt.find("viewer-lazy-unmount-11").is_some());
+        assert!(rt.find("viewer-lazy-unmount-22").is_some());
+
+        click(&mut rt, "viewer-lazy-unmount-11");
+        assert_eq!(
+            *unmounted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![11]
+        );
+        assert!(!rt.state.file_drop.active_mounts.contains_key(&11));
+        assert!(rt.state.file_drop.active_mounts.contains_key(&22));
+        assert!(rt.find("viewer-lazy-mount-popover").is_some());
+        assert!(rt.find("viewer-lazy-unmount-11").is_none());
+        assert!(rt.find("viewer-lazy-unmount-22").is_some());
+
+        click(&mut rt, "viewer-lazy-unmount-22");
+        assert_eq!(
+            *unmounted
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            vec![11, 22]
+        );
+        assert!(rt.state.file_drop.active_mounts.is_empty());
+        assert!(!rt.state.file_drop.mount_popover_open);
+        assert!(rt.find("viewer-lazy-mount-popover").is_none());
+        assert!(rt.find("viewer-lazy-mount-pill").is_none());
     }
 }

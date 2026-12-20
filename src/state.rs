@@ -7,7 +7,7 @@
 //!   & Linux Wayland Portal Permissions Onboarding
 //! - Deterministic `--snap` headless scenes for every major view.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -35,7 +35,8 @@ use plugged_in_protocol::{CarrierTier, NetworkPath, StressDirective, StressPrese
 use plugged_in_seat_client::{SeatClient, UnixSeatClient, default_seat_socket_path};
 pub(crate) use plugged_in_session::HostSourceMode;
 use plugged_in_session::{
-    CursorUpdate, LazyOfferClosure, PIFS_DEFAULT_MAX_QUOTA_BYTES, PinnedViewerHandle,
+    CursorUpdate, HostPifsManagerConfig, IncomingPifsEvent, LazyOfferClosure,
+    PIFS_DEFAULT_MAX_QUOTA_BYTES, PifsReceiverManager, PifsTransferProgress, PinnedViewerHandle,
     PinnedViewerTransport, ScreenShareHandle, ScreenShareHost, TelemetryHub, ViewerFileDropOutcome,
     WaterfallSnapshot,
 };
@@ -1813,6 +1814,8 @@ pub(crate) struct ActiveViewer {
     wan_hud: WanHudGuard,
     /// Deadline and stop latch of this viewer's idle cursor reconciliation worker.
     idle_cursor: IdleCursorGuard,
+    /// Viewer-side incoming host-to-viewer `PIFS` receiver manager (weakly held by `handle`).
+    incoming_pifs: Mutex<Option<Arc<PifsReceiverManager>>>,
 }
 
 impl ActiveViewer {
@@ -1824,11 +1827,16 @@ impl ActiveViewer {
         self.wan_hud.0.stop();
     }
 
-    /// Stop everything that runs beside this viewer: the 10 Hz WAN HUD ticker and the idle
-    /// cursor reconciliation worker. Called as soon as the viewer ends, for whatever reason.
+    /// Stop everything that runs beside this viewer: the 10 Hz WAN HUD ticker, the idle
+    /// cursor reconciliation worker, and any incoming host-to-viewer `PIFS` receiver callbacks.
+    /// Called as soon as the viewer ends, for whatever reason.
     pub(crate) fn stop_workers(&self) {
         self.stop_wan_hud();
         self.idle_cursor.0.stop();
+        self.handle.clear_incoming_pifs_manager();
+        if let Some(mgr) = lock_or_recover(&self.incoming_pifs).as_ref() {
+            mgr.clear_event_callback();
+        }
     }
 
     /// The idle cursor schedule of this viewer. Local pointer moves arm it.
@@ -2645,6 +2653,7 @@ impl SessionHandle {
             stopped,
             wan_hud: WanHudGuard(wan_hud),
             idle_cursor: IdleCursorGuard::new(Arc::default()),
+            incoming_pifs: Mutex::new(None),
         });
         let (refused, reconnect_obsolete) = {
             let mut state = lock_or_recover(&self.viewer_lifecycle);
@@ -2713,6 +2722,28 @@ impl SessionHandle {
         let pifs_handle_weak = Arc::downgrade(&active.handle);
         let pifs_app = self.app.clone();
         let interactive = grant.permissions == ScreenPermission::Interactive;
+        let negotiated_pifs = active
+            .handle
+            .pifs_capabilities()
+            .is_some_and(|c| !c.is_empty());
+        let incoming_pifs = if interactive || negotiated_pifs {
+            let mgr = Arc::new(PifsReceiverManager::new_viewer_receiver(
+                HostPifsManagerConfig {
+                    allowed_capabilities: active.handle.pifs_capabilities(),
+                    ..HostPifsManagerConfig::default()
+                },
+            ));
+            *lock_or_recover(&active.incoming_pifs) = Some(Arc::clone(&mgr));
+            Some(mgr)
+        } else {
+            None
+        };
+        let cancel_handle_weak = Arc::downgrade(&active.handle);
+        let cancel_fence = Arc::clone(&current);
+        let unmount_handle_weak = Arc::downgrade(&active.handle);
+        let unmount_fence = Arc::clone(&current);
+        let incoming_handle_weak = Arc::downgrade(&active.handle);
+        let incoming_app = self.app.clone();
         let summary = SeatViewerSummary {
             session_id: grant.session_id.clone(),
             host_label: grant.host_label.clone(),
@@ -2742,11 +2773,53 @@ impl SessionHandle {
                 )
             });
             st.seat_viewer = Some(summary);
+            let ui_viewer_gen = st.viewer_generation;
+            if let Some(mgr) = incoming_pifs {
+                let ev_app = incoming_app;
+                let ev_current = Arc::clone(&current);
+                mgr.set_event_callback(Arc::new(move |event| {
+                    if ev_current.load(Ordering::Acquire) != generation {
+                        return;
+                    }
+                    let ev_current = Arc::clone(&ev_current);
+                    ev_app.update_if(move |s, _tx| {
+                        if ev_current.load(Ordering::Acquire) != generation {
+                            return false;
+                        }
+                        s.apply_incoming_pifs_event(ui_viewer_gen, event)
+                    });
+                }));
+                if let Some(handle) = incoming_handle_weak.upgrade() {
+                    handle.set_incoming_pifs_manager(&mgr, false);
+                    if current.load(Ordering::Acquire) != generation {
+                        handle.clear_incoming_pifs_manager();
+                        mgr.clear_event_callback();
+                        return;
+                    }
+                }
+            }
             st.set_file_drop_sink(make_pinned_viewer_file_drop_sink(
                 pifs_handle_weak,
                 pifs_app,
                 Some((Arc::clone(&current), generation)),
             ));
+            let cancel_cb: FileDropTransferAction = Arc::new(move |transfer_id| {
+                if cancel_fence.load(Ordering::Acquire) != generation {
+                    return false;
+                }
+                cancel_handle_weak
+                    .upgrade()
+                    .is_some_and(|handle| handle.cancel_file_drop(transfer_id))
+            });
+            let unmount_cb: FileDropTransferAction = Arc::new(move |transfer_id| {
+                if unmount_fence.load(Ordering::Acquire) != generation {
+                    return false;
+                }
+                unmount_handle_weak
+                    .upgrade()
+                    .is_some_and(|handle| handle.unmount_lazy_drop(transfer_id))
+            });
+            st.set_file_drop_actions(cancel_cb, unmount_cb);
         });
         Ok(())
     }
@@ -2843,6 +2916,10 @@ impl SessionHandle {
                 let viewer = lock_or_recover(&joiner).take();
                 if let Some(viewer) = viewer {
                     viewer.stopped.wait();
+                    let mgr = lock_or_recover(&viewer.incoming_pifs).take();
+                    if let Some(mgr) = mgr {
+                        mgr.teardown();
+                    }
                     drop(viewer);
                 }
             });
@@ -3031,7 +3108,7 @@ pub(crate) enum FileDropStatus {
     },
 }
 
-fn format_entry_count(count: usize) -> String {
+pub(crate) fn format_entry_count(count: usize) -> String {
     if count == 1 {
         "1 file".to_owned()
     } else {
@@ -3039,7 +3116,7 @@ fn format_entry_count(count: usize) -> String {
     }
 }
 
-fn format_byte_count(bytes: u64) -> String {
+pub(crate) fn format_byte_count(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -3115,28 +3192,95 @@ impl FileDropStatus {
     }
 }
 
+/// Live progress snapshot for an outgoing `PIFS` transfer tracked in [`FileDropState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InflightFileTransfer {
+    pub(crate) transfer_id: u64,
+    pub(crate) files_completed: u32,
+    pub(crate) total_files: u32,
+    pub(crate) bytes_transferred: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) bytes_per_sec: u64,
+}
+
+impl From<PifsTransferProgress> for InflightFileTransfer {
+    fn from(progress: PifsTransferProgress) -> Self {
+        Self {
+            transfer_id: progress.transfer_id,
+            files_completed: progress.files_completed,
+            total_files: progress.total_files,
+            bytes_transferred: progress.bytes_transferred,
+            total_bytes: progress.total_bytes,
+            bytes_per_sec: progress.bytes_per_sec,
+        }
+    }
+}
+
+/// Active Rung 2 lazy mount displayed inside the interactive mount-manager popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveLazyMountUi {
+    pub(crate) transfer_id: u64,
+    pub(crate) label: String,
+    pub(crate) total_entries: usize,
+    pub(crate) total_bytes: u64,
+    pub(crate) mount_confirmed: bool,
+}
+
 /// Optional live session hook that forwards validated drops to `PIFS` `offer_files`.
 pub(crate) type FileDropSink = Arc<dyn Fn(&PendingFileDrop) -> Result<(), String> + Send + Sync>;
 
 /// Callback receiving asynchronous `PIFS` outcome updates tagged with `viewer_generation`.
 pub(crate) type FileDropStatusCallback = Arc<dyn Fn(u64, FileDropStatus) + Send + Sync>;
 
-/// Build a [`FileDropSink`] wired to a live [`PinnedViewerHandle`], forwarding async `PIFS`
-/// outcomes (and Rung 2 lazy mount closure reasons) through `on_status`.
+/// Callback receiving throttled live `PIFS` progress updates tagged with `viewer_generation`.
+pub(crate) type FileDropProgressCallback = Arc<dyn Fn(u64, PifsTransferProgress) + Send + Sync>;
+
+/// Callback clearing an in-flight `PIFS` transfer entry tagged with `(viewer_generation, transfer_id)`.
+pub(crate) type FileDropFinishCallback = Arc<dyn Fn(u64, u64) + Send + Sync>;
+
+/// Callback invoking cancel or unmount for a specific `transfer_id` on the active viewer handle.
+pub(crate) type FileDropTransferAction = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
+enum MonitorStep {
+    Outcome(Result<ViewerFileDropOutcome, tokio::sync::oneshot::error::RecvError>),
+    Progress(
+        Option<(
+            tokio::sync::watch::Receiver<PifsTransferProgress>,
+            PifsTransferProgress,
+        )>,
+    ),
+}
+
+async fn await_next_pifs_progress(
+    mut rx: tokio::sync::watch::Receiver<PifsTransferProgress>,
+) -> Option<(
+    tokio::sync::watch::Receiver<PifsTransferProgress>,
+    PifsTransferProgress,
+)> {
+    rx.changed().await.ok()?;
+    let snap = rx.borrow_and_update().clone();
+    Some((rx, snap))
+}
+
+/// Build a [`FileDropSink`] wired to a live [`PinnedViewerHandle`], forwarding throttled
+/// `PIFS` progress updates, terminal cleanup, and async outcomes (plus Rung 2 lazy mount closure
+/// reasons) through callbacks.
 ///
 /// The sink holds only a [`Weak`] reference to `handle` and drops any temporary strong clone
 /// before spawning the outcome monitor thread so the monitor can never retain the final
 /// `Arc<PinnedViewerHandle>` across teardown.
-pub(crate) fn make_pinned_viewer_file_drop_sink_with_callback(
+pub(crate) fn make_pinned_viewer_file_drop_sink_with_callbacks(
     handle: Weak<PinnedViewerHandle>,
     on_status: FileDropStatusCallback,
+    on_progress: FileDropProgressCallback,
+    on_finish: FileDropFinishCallback,
 ) -> FileDropSink {
     Arc::new(move |pending| {
         let Some(viewer) = handle.upgrade() else {
             return Err("Viewer session closed".into());
         };
         let lazy_supported = viewer.pifs_capabilities().is_none_or(|c| c.lazy_mount);
-        let rx = viewer.send_file_drop(
+        let (rx, mut progress_rx) = viewer.send_file_drop_with_progress(
             pending.paths.clone(),
             DropOrigin::CanvasDrop,
             Some(DropTargetHint {
@@ -3146,16 +3290,61 @@ pub(crate) fn make_pinned_viewer_file_drop_sink_with_callback(
             PIFS_DEFAULT_MAX_QUOTA_BYTES,
             lazy_supported,
         );
+        // Synchronously read transfer_id before releasing the temporary strong handle.
+        let initial_progress = progress_rx.borrow_and_update().clone();
+        let transfer_id = initial_progress.transfer_id;
         // Never keep a strong `Arc<PinnedViewerHandle>` alive inside the monitor thread.
         drop(viewer);
         let drop_generation = pending.viewer_generation;
         let on_status = Arc::clone(&on_status);
+        let on_progress = Arc::clone(&on_progress);
+        let on_finish = Arc::clone(&on_finish);
         let spawned = std::thread::Builder::new()
             .name("plugged-in-pifs-outcome".into())
             .spawn(move || {
-                let outcome = match rx.blocking_recv() {
+                let outcome = match tokio::runtime::Builder::new_current_thread().build() {
+                    Ok(rt) => rt.block_on(async move {
+                        let mut outcome_rx = std::pin::pin!(rx);
+                        let mut prog_opt = Some(progress_rx);
+                        let mut sent_initial = false;
+                        loop {
+                            let mut prog_fut = prog_opt
+                                .take()
+                                .map(|p| Box::pin(await_next_pifs_progress(p)));
+                            let step = std::future::poll_fn(|cx| {
+                                if let std::task::Poll::Ready(res) = outcome_rx.as_mut().poll(cx) {
+                                    return std::task::Poll::Ready(MonitorStep::Outcome(res));
+                                }
+                                if !sent_initial {
+                                    sent_initial = true;
+                                    on_progress(drop_generation, initial_progress.clone());
+                                }
+                                if let Some(pf) = prog_fut.as_mut()
+                                    && let std::task::Poll::Ready(ev) = pf.as_mut().poll(cx)
+                                {
+                                    return std::task::Poll::Ready(MonitorStep::Progress(ev));
+                                }
+                                std::task::Poll::Pending
+                            })
+                            .await;
+                            match step {
+                                MonitorStep::Outcome(res) => break res,
+                                MonitorStep::Progress(Some((rx_back, snap))) => {
+                                    on_progress(drop_generation, snap);
+                                    prog_opt = Some(rx_back);
+                                }
+                                MonitorStep::Progress(None) => {
+                                    prog_opt = None;
+                                }
+                            }
+                        }
+                    }),
+                    Err(_) => rx.blocking_recv(),
+                };
+                let outcome = match outcome {
                     Ok(outcome) => outcome,
                     Err(_) => {
+                        on_finish(drop_generation, transfer_id);
                         on_status(
                             drop_generation,
                             FileDropStatus::Failed {
@@ -3171,6 +3360,7 @@ pub(crate) fn make_pinned_viewer_file_drop_sink_with_callback(
                         total_entries,
                         total_bytes,
                     } => {
+                        on_finish(drop_generation, transfer_id);
                         on_status(
                             drop_generation,
                             FileDropStatus::EagerCompleted {
@@ -3188,6 +3378,7 @@ pub(crate) fn make_pinned_viewer_file_drop_sink_with_callback(
                         mount_label,
                         handle,
                     } => {
+                        on_finish(drop_generation, transfer_id);
                         on_status(
                             drop_generation,
                             FileDropStatus::LazyMountActive {
@@ -3213,6 +3404,7 @@ pub(crate) fn make_pinned_viewer_file_drop_sink_with_callback(
                         );
                     }
                     ViewerFileDropOutcome::Rejected(reason) => {
+                        on_finish(drop_generation, transfer_id);
                         on_status(
                             drop_generation,
                             FileDropStatus::Rejected {
@@ -3221,9 +3413,11 @@ pub(crate) fn make_pinned_viewer_file_drop_sink_with_callback(
                         );
                     }
                     ViewerFileDropOutcome::Unsupported(message) => {
+                        on_finish(drop_generation, transfer_id);
                         on_status(drop_generation, FileDropStatus::Unsupported { message });
                     }
                     ViewerFileDropOutcome::Failed(err) => {
+                        on_finish(drop_generation, transfer_id);
                         on_status(
                             drop_generation,
                             FileDropStatus::Failed {
@@ -3240,22 +3434,39 @@ pub(crate) fn make_pinned_viewer_file_drop_sink_with_callback(
     })
 }
 
-/// Build a production [`FileDropSink`] wired to `handle` that delivers async `PIFS` status
-/// updates back into `ViewerState` via `app.update_if`, guarded by both `viewer_generation` and
-/// the optional `SessionHandle` generation fence.
+/// Build a [`FileDropSink`] wired to a live [`PinnedViewerHandle`], forwarding async `PIFS`
+/// outcomes (and Rung 2 lazy mount closure reasons) through `on_status`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn make_pinned_viewer_file_drop_sink_with_callback(
+    handle: Weak<PinnedViewerHandle>,
+    on_status: FileDropStatusCallback,
+) -> FileDropSink {
+    make_pinned_viewer_file_drop_sink_with_callbacks(
+        handle,
+        on_status,
+        Arc::new(|_, _| {}),
+        Arc::new(|_, _| {}),
+    )
+}
+
+/// Build a production [`FileDropSink`] wired to `handle` that delivers async `PIFS` progress and
+/// status updates back into `ViewerState` via `app.update_if`, guarded by both `viewer_generation`
+/// and the optional `SessionHandle` generation fence.
 pub(crate) fn make_pinned_viewer_file_drop_sink(
     handle: Weak<PinnedViewerHandle>,
     app: AppHandle<ViewerState>,
     session_fence: Option<(Arc<AtomicU64>, u64)>,
 ) -> FileDropSink {
+    let status_app = app.clone();
+    let status_fence = session_fence.clone();
     let on_status: FileDropStatusCallback = Arc::new(move |drop_generation, status| {
-        if let Some((current, expected)) = &session_fence
+        if let Some((current, expected)) = &status_fence
             && current.load(Ordering::Acquire) != *expected
         {
             return;
         }
-        let fence = session_fence.clone();
-        app.update_if(move |st, _tx| {
+        let fence = status_fence.clone();
+        status_app.update_if(move |st, _tx| {
             if let Some((current, expected)) = &fence
                 && current.load(Ordering::Acquire) != *expected
             {
@@ -3264,7 +3475,42 @@ pub(crate) fn make_pinned_viewer_file_drop_sink(
             st.apply_file_drop_status(drop_generation, status)
         });
     });
-    make_pinned_viewer_file_drop_sink_with_callback(handle, on_status)
+    let progress_app = app.clone();
+    let progress_fence = session_fence.clone();
+    let on_progress: FileDropProgressCallback = Arc::new(move |drop_generation, progress| {
+        if let Some((current, expected)) = &progress_fence
+            && current.load(Ordering::Acquire) != *expected
+        {
+            return;
+        }
+        let fence = progress_fence.clone();
+        progress_app.update_if(move |st, _tx| {
+            if let Some((current, expected)) = &fence
+                && current.load(Ordering::Acquire) != *expected
+            {
+                return false;
+            }
+            st.apply_file_drop_progress(drop_generation, progress)
+        });
+    });
+    let finish_fence = session_fence;
+    let on_finish: FileDropFinishCallback = Arc::new(move |drop_generation, transfer_id| {
+        if let Some((current, expected)) = &finish_fence
+            && current.load(Ordering::Acquire) != *expected
+        {
+            return;
+        }
+        let fence = finish_fence.clone();
+        app.update_if(move |st, _tx| {
+            if let Some((current, expected)) = &fence
+                && current.load(Ordering::Acquire) != *expected
+            {
+                return false;
+            }
+            st.finish_file_drop_transfer(drop_generation, transfer_id)
+        });
+    });
+    make_pinned_viewer_file_drop_sink_with_callbacks(handle, on_status, on_progress, on_finish)
 }
 
 /// Viewer-side OS file drag-and-drop state, fail-closed hover overlay, and deterministic queue.
@@ -3274,8 +3520,14 @@ pub(crate) struct FileDropState {
     pub(crate) queue: Vec<PendingFileDrop>,
     pub(crate) last_decision: Option<FileDropDecision>,
     pub(crate) last_status: Option<FileDropStatus>,
+    pub(crate) inflight_transfers: BTreeMap<u64, InflightFileTransfer>,
+    pub(crate) active_mounts: BTreeMap<u64, ActiveLazyMountUi>,
+    pub(crate) mount_popover_open: bool,
     pub(crate) active_lazy_mounts: usize,
     pub(crate) confirmed_lazy_mount_ids: BTreeSet<u64>,
+    cancel_cb: Option<FileDropTransferAction>,
+    unmount_cb: Option<FileDropTransferAction>,
+    actions_generation: Option<u64>,
     sink: Option<FileDropSink>,
     sink_generation: Option<u64>,
 }
@@ -3287,11 +3539,17 @@ impl fmt::Debug for FileDropState {
             .field("queue", &self.queue)
             .field("last_decision", &self.last_decision)
             .field("last_status", &self.last_status)
+            .field("inflight_transfers", &self.inflight_transfers.len())
+            .field("active_mounts", &self.active_mounts.len())
+            .field("mount_popover_open", &self.mount_popover_open)
             .field("active_lazy_mounts", &self.active_lazy_mounts)
             .field(
                 "confirmed_lazy_mounts",
                 &self.confirmed_lazy_mount_ids.len(),
             )
+            .field("has_cancel_cb", &self.cancel_cb.is_some())
+            .field("has_unmount_cb", &self.unmount_cb.is_some())
+            .field("actions_generation", &self.actions_generation)
             .field("has_sink", &self.sink.is_some())
             .field("sink_generation", &self.sink_generation)
             .finish()
@@ -3304,16 +3562,35 @@ impl FileDropState {
         self.hover.take().is_some()
     }
 
-    /// Clear all hover, queue, decision, status, and sink state when a viewer resets, stops, or retires.
+    /// Clear all hover, queue, decision, status, transfer, mount, action, and sink state when a
+    /// viewer resets, stops, or retires.
     pub(crate) fn reset(&mut self) {
         self.hover = None;
         self.queue.clear();
         self.last_decision = None;
         self.last_status = None;
+        self.inflight_transfers.clear();
+        self.active_mounts.clear();
+        self.mount_popover_open = false;
         self.active_lazy_mounts = 0;
         self.confirmed_lazy_mount_ids.clear();
+        self.cancel_cb = None;
+        self.unmount_cb = None;
+        self.actions_generation = None;
         self.sink = None;
         self.sink_generation = None;
+    }
+
+    /// Install live cancel & unmount callbacks pinned to `generation`.
+    pub(crate) fn set_actions(
+        &mut self,
+        generation: u64,
+        cancel_cb: FileDropTransferAction,
+        unmount_cb: FileDropTransferAction,
+    ) {
+        self.cancel_cb = Some(cancel_cb);
+        self.unmount_cb = Some(unmount_cb);
+        self.actions_generation = Some(generation);
     }
 
     /// Install a live session sink (e.g., `PIFS` `offer_files`) pinned to `generation`.
@@ -4442,6 +4719,140 @@ impl ViewerState {
         self.file_drop.set_sink(self.viewer_generation, sink);
     }
 
+    /// Install live cancel & unmount callbacks pinned to the current [`Self::viewer_generation`].
+    pub(crate) fn set_file_drop_actions(
+        &mut self,
+        cancel_cb: FileDropTransferAction,
+        unmount_cb: FileDropTransferAction,
+    ) {
+        self.file_drop
+            .set_actions(self.viewer_generation, cancel_cb, unmount_cb);
+    }
+
+    /// Apply a throttled live `PIFS` progress update only when `drop_generation` matches
+    /// the current [`Self::viewer_generation`]. Returns `true` if state changed.
+    pub(crate) fn apply_file_drop_progress(
+        &mut self,
+        drop_generation: u64,
+        progress: PifsTransferProgress,
+    ) -> bool {
+        if self.viewer_generation != drop_generation {
+            return false;
+        }
+        let transfer_id = progress.transfer_id;
+        let next = InflightFileTransfer::from(progress);
+        let changed = self.file_drop.inflight_transfers.get(&transfer_id) != Some(&next);
+        if changed {
+            self.file_drop.inflight_transfers.insert(transfer_id, next);
+        }
+        changed
+    }
+
+    /// Remove a finished in-flight transfer entry only when `drop_generation` matches
+    /// the current [`Self::viewer_generation`]. Returns `true` if an entry was removed.
+    pub(crate) fn finish_file_drop_transfer(
+        &mut self,
+        drop_generation: u64,
+        transfer_id: u64,
+    ) -> bool {
+        if self.viewer_generation != drop_generation {
+            return false;
+        }
+        self.file_drop
+            .inflight_transfers
+            .remove(&transfer_id)
+            .is_some()
+    }
+
+    /// Cancel an active outgoing `PIFS` transfer by `transfer_id`.
+    pub(crate) fn cancel_active_file_drop(&mut self, transfer_id: u64) -> bool {
+        let cb_ok = if self.file_drop.actions_generation == Some(self.viewer_generation) {
+            self.file_drop
+                .cancel_cb
+                .as_ref()
+                .is_some_and(|cb| cb(transfer_id))
+        } else {
+            false
+        };
+        let removed = self
+            .file_drop
+            .inflight_transfers
+            .remove(&transfer_id)
+            .is_some();
+        if cb_ok || removed {
+            self.notice = Some("Cancelled file transfer".to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unmount a single active viewer-originated lazy mount without affecting siblings.
+    pub(crate) fn unmount_active_lazy_mount(&mut self, transfer_id: u64) -> bool {
+        let cb_ok = if self.file_drop.actions_generation == Some(self.viewer_generation) {
+            self.file_drop
+                .unmount_cb
+                .as_ref()
+                .is_some_and(|cb| cb(transfer_id))
+        } else {
+            false
+        };
+        let removed = self.file_drop.active_mounts.remove(&transfer_id).is_some();
+        if removed {
+            self.file_drop.active_lazy_mounts = self.file_drop.active_mounts.len();
+            self.file_drop.confirmed_lazy_mount_ids.remove(&transfer_id);
+            if self.file_drop.active_mounts.is_empty() {
+                self.file_drop.mount_popover_open = false;
+            }
+        }
+        if cb_ok || removed {
+            self.notice = Some("Unmounted on-demand share".to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Toggle the interactive lazy-mount manager popover when mounts are active.
+    pub(crate) fn toggle_lazy_mount_popover(&mut self) {
+        if self.file_drop.active_mounts.is_empty() {
+            self.file_drop.mount_popover_open = false;
+        } else {
+            self.file_drop.mount_popover_open = !self.file_drop.mount_popover_open;
+        }
+    }
+
+    /// Apply an incoming host-to-viewer `PIFS` event only when `viewer_generation` matches
+    /// the current [`Self::viewer_generation`]. Returns `true` if state changed.
+    pub(crate) fn apply_incoming_pifs_event(
+        &mut self,
+        viewer_generation: u64,
+        event: IncomingPifsEvent,
+    ) -> bool {
+        if self.viewer_generation != viewer_generation {
+            return false;
+        }
+        let peer = self.file_drop_peer_label().to_owned();
+        let notice = match event {
+            IncomingPifsEvent::EagerReceived {
+                files, total_bytes, ..
+            } => format!(
+                "Received {} ({}) from {peer}",
+                format_entry_count(files.len()),
+                format_byte_count(total_bytes)
+            ),
+            IncomingPifsEvent::LazyMounted { mount_label, .. } => {
+                format!("Mounted remote share ({mount_label}) from {peer}")
+            }
+            IncomingPifsEvent::LazyUnmounted { .. } => "Remote share closed".to_owned(),
+            IncomingPifsEvent::Failed { error, .. } => {
+                format!("Incoming file drop failed: {}", clean_error_text(&error))
+            }
+        };
+        self.notice = Some(notice);
+        true
+    }
+
     /// Apply an asynchronous `PIFS` file-drop status update only when `drop_generation` matches
     /// the current [`Self::viewer_generation`]. Returns `true` if state changed.
     pub(crate) fn apply_file_drop_status(
@@ -4453,21 +4864,47 @@ impl ViewerState {
             return false;
         }
         match &status {
+            FileDropStatus::EagerCompleted { transfer_id, .. } => {
+                self.file_drop.inflight_transfers.remove(transfer_id);
+            }
             FileDropStatus::LazyMountActive {
                 transfer_id,
+                total_entries,
+                total_bytes,
                 mount_confirmed,
-                ..
+                mount_label,
             } => {
-                self.file_drop.active_lazy_mounts =
-                    self.file_drop.active_lazy_mounts.saturating_add(1);
+                self.file_drop.inflight_transfers.remove(transfer_id);
+                let label = mount_label
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map_or_else(|| format_entry_count(*total_entries), ToOwned::to_owned);
+                self.file_drop.active_mounts.insert(
+                    *transfer_id,
+                    ActiveLazyMountUi {
+                        transfer_id: *transfer_id,
+                        label,
+                        total_entries: *total_entries,
+                        total_bytes: *total_bytes,
+                        mount_confirmed: *mount_confirmed,
+                    },
+                );
+                self.file_drop.active_lazy_mounts = self.file_drop.active_mounts.len();
                 if *mount_confirmed {
                     self.file_drop.confirmed_lazy_mount_ids.insert(*transfer_id);
+                } else {
+                    self.file_drop.confirmed_lazy_mount_ids.remove(transfer_id);
                 }
             }
             FileDropStatus::LazyMountClosed { transfer_id, .. } => {
-                self.file_drop.active_lazy_mounts =
-                    self.file_drop.active_lazy_mounts.saturating_sub(1);
+                self.file_drop.inflight_transfers.remove(transfer_id);
+                self.file_drop.active_mounts.remove(transfer_id);
+                self.file_drop.active_lazy_mounts = self.file_drop.active_mounts.len();
                 self.file_drop.confirmed_lazy_mount_ids.remove(transfer_id);
+                if self.file_drop.active_mounts.is_empty() {
+                    self.file_drop.mount_popover_open = false;
+                }
             }
             _ => {}
         }
@@ -7729,6 +8166,87 @@ mod tests {
         assert!(s.file_drop.last_status.is_none());
     }
 
+    #[test]
+    fn incoming_pifs_event_updates_notice_and_ignores_stale_generation() {
+        use plugged_in_session::StagedFile;
+
+        let mut s = ViewerState::scene_viewer_live();
+        let peer = s.file_drop_peer_label().to_owned();
+        let viewer_gen = s.viewer_generation;
+
+        assert!(s.apply_incoming_pifs_event(
+            viewer_gen,
+            IncomingPifsEvent::EagerReceived {
+                transfer_id: 1,
+                files: vec![
+                    StagedFile {
+                        handle: 1,
+                        name: "a.txt".into(),
+                        rel_path: "a.txt".into(),
+                        staged_path: PathBuf::from("/tmp/a.txt"),
+                        size_bytes: 1024,
+                        is_dir: false,
+                        mtime_unix_s: 0,
+                    },
+                    StagedFile {
+                        handle: 2,
+                        name: "b.txt".into(),
+                        rel_path: "b.txt".into(),
+                        staged_path: PathBuf::from("/tmp/b.txt"),
+                        size_bytes: 2048,
+                        is_dir: false,
+                        mtime_unix_s: 0,
+                    },
+                ],
+                total_bytes: 3072,
+            },
+        ));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(format!("Received 2 files (3.0 KB) from {peer}").as_str())
+        );
+
+        assert!(s.apply_incoming_pifs_event(
+            viewer_gen,
+            IncomingPifsEvent::LazyMounted {
+                transfer_id: 2,
+                mount_dir: PathBuf::from("/tmp/mount"),
+                mount_label: "Host Clips".into(),
+            },
+        ));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(format!("Mounted remote share (Host Clips) from {peer}").as_str())
+        );
+
+        assert!(s.apply_incoming_pifs_event(
+            viewer_gen,
+            IncomingPifsEvent::LazyUnmounted { transfer_id: 2 },
+        ));
+        assert_eq!(s.notice.as_deref(), Some("Remote share closed"));
+
+        assert!(s.apply_incoming_pifs_event(
+            viewer_gen,
+            IncomingPifsEvent::Failed {
+                transfer_id: 3,
+                error: "quota exceeded".into(),
+            },
+        ));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some("Incoming file drop failed: quota exceeded")
+        );
+
+        // Stale viewer_generation must be ignored without altering the notice.
+        s.reset_viewer();
+        s.notice = Some("Fresh viewer".into());
+        assert!(!s.apply_incoming_pifs_event(
+            viewer_gen,
+            IncomingPifsEvent::LazyUnmounted { transfer_id: 2 },
+        ));
+        assert_eq!(s.notice.as_deref(), Some("Fresh viewer"));
+    }
+
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn live_pifs_file_drop_sink_transfers_exact_bytes_and_reports_completion() {
@@ -7844,6 +8362,7 @@ mod tests {
                 mode_pref: TransferMode::EagerStream,
                 publish_to_clipboard: false,
                 rpc_timeout: Duration::from_secs(5),
+                allowed_capabilities: None,
             },
             Arc::clone(&stats),
         ));
