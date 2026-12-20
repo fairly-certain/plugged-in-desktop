@@ -585,7 +585,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2443,7 +2443,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-core"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "arc-swap",
  "plugged-in-platform",
@@ -2489,7 +2489,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-media"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "block2",
  "bytes",
@@ -2504,7 +2504,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-platform"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "ashpd",
  "cc",
@@ -2525,7 +2525,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-protocol"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "postcard",
  "serde",
@@ -2534,7 +2534,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-seat"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "plugged-in-core",
  "plugged-in-platform",
@@ -2549,7 +2549,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-seat-client"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "plugged-in-protocol",
  "serde_json",
@@ -2559,7 +2559,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-session"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "bytes",
  "plugged-in-media",
@@ -2577,7 +2577,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-transport"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2602,7 +2602,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-transport-iroh"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2625,7 +2625,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-wgpu"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=de75b1f6a97e28fec89e4e8f9d9646100910f711#de75b1f6a97e28fec89e4e8f9d9646100910f711"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b#0c2e51e7fbf45a77f3e9d585ffcd532a20dcfd3b"
 dependencies = [
  "ash",
  "libc",
