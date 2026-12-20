@@ -29,6 +29,27 @@ DRIVER = os.environ["CUA_DRIVER_BIN"]
 HARNESS_LISTEN_ADDR = "127.0.0.1:24940"
 WINDOW_SIZE = ("1280", "780")
 
+GEOMETRY_KEYS: tuple[str, ...] = (
+    "duplicate_labels",
+    "out_of_bounds",
+    "overlapping_pairs",
+    "oversized_elements",
+)
+
+REQUIRED_CHECKS: tuple[str, ...] = (
+    "scenes_rendered",
+    "prod_viewer_present",
+    "prod_topology_vdisp_guarded",
+    "prod_peers_rendered",
+    "prod_permissions_rendered",
+    "prod_geometry_clean",
+    "harness_waiting_form",
+    "harness_loopback_rejected",
+    "harness_escape_dismisses_notice",
+    "harness_peers_not_duplicated",
+    "harness_geometry_clean",
+)
+
 SCENE_JOBS: tuple[tuple[str, str, str, str], ...] = (
     ("viewer-relayed", "dark", "800x600", "viewer-relayed_800x600_dark.png"),
     ("viewer-relayed", "dark", "1024x700", "viewer-relayed_1024x700_dark.png"),
@@ -41,6 +62,14 @@ SCENE_JOBS: tuple[tuple[str, str, str, str], ...] = (
 )
 
 
+def check_passed(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, dict):
+        return value.get("passed") is True
+    return False
+
+
 def element_labels(state: dict[str, Any]) -> list[str]:
     return [str(e.get("label") or "") for e in (state.get("elements") or [])]
 
@@ -49,6 +78,69 @@ def has_label(labels: list[str], needle: str, *, exact: bool = False) -> bool:
     if exact:
         return any(lbl == needle for lbl in labels)
     return any(needle in lbl for lbl in labels)
+
+
+def normalize_geometry_audit(step: str, state: dict[str, Any]) -> dict[str, Any]:
+    raw = audit_geometry(state)
+    duplicate_labels = raw.get("duplicate_labels") or {}
+    out_of_bounds = raw.get("out_of_bounds") or []
+    overlapping_pairs = raw.get("overlapping_pairs") or []
+    oversized_elements = raw.get("oversized_elements") or []
+    return {
+        "step": step,
+        "window": raw.get("window") or {"width": 0, "height": 0},
+        "element_count": int(raw.get("element_count") or 0),
+        "duplicate_labels": duplicate_labels,
+        "out_of_bounds": out_of_bounds,
+        "overlapping_pairs": overlapping_pairs,
+        "oversized_elements": oversized_elements,
+        "counts": {
+            "duplicate_labels": len(duplicate_labels),
+            "out_of_bounds": len(out_of_bounds),
+            "overlapping_pairs": len(overlapping_pairs),
+            "oversized_elements": len(oversized_elements),
+        },
+    }
+
+
+def record_geometry_audit(
+    audits: list[dict[str, Any]],
+    warnings: list[dict[str, Any]],
+    step: str,
+    state: dict[str, Any],
+) -> dict[str, Any]:
+    audit = normalize_geometry_audit(step, state)
+    audits.append(audit)
+    issues = {key: audit[key] for key in GEOMETRY_KEYS if audit[key]}
+    if issues:
+        warnings.append({"step": step, **issues})
+    return audit
+
+
+def summarize_geometry_audits(audits: list[dict[str, Any]]) -> dict[str, Any]:
+    totals = {key: sum(int(a["counts"][key]) for a in audits) for key in GEOMETRY_KEYS}
+    return {
+        "audited_steps": len(audits),
+        "totals": totals,
+        "steps_with_findings": [
+            a["step"] for a in audits if any(int(v) > 0 for v in a["counts"].values())
+        ],
+    }
+
+
+def build_phase_geometry_check(phase_audits: list[dict[str, Any]]) -> dict[str, Any]:
+    oob = sum(int(a["counts"]["out_of_bounds"]) for a in phase_audits)
+    overlaps = sum(int(a["counts"]["overlapping_pairs"]) for a in phase_audits)
+    oversized = sum(int(a["counts"]["oversized_elements"]) for a in phase_audits)
+    duplicates = sum(int(a["counts"]["duplicate_labels"]) for a in phase_audits)
+    return {
+        "passed": bool(phase_audits) and oob == 0 and overlaps == 0 and oversized == 0,
+        "audited_steps": [a["step"] for a in phase_audits],
+        "out_of_bounds": oob,
+        "overlapping_pairs": overlaps,
+        "oversized_elements": oversized,
+        "duplicate_labels": duplicates,
+    }
 
 
 def run_scene(scene: str, theme: str, size: str, filename: str) -> dict[str, Any]:
@@ -131,22 +223,12 @@ def terminate_proc(proc: subprocess.Popen[Any]) -> None:
         proc.wait(timeout=5)
 
 
-def collect_geometry_warning(step: str, audit: dict[str, Any]) -> dict[str, Any] | None:
-    issues = {
-        key: audit.get(key)
-        for key in ("out_of_bounds", "overlapping_pairs", "duplicate_labels", "oversized_elements")
-        if audit.get(key)
-    }
-    if not issues:
-        return None
-    return {"step": step, **issues}
-
-
 def launch_and_prepare(proc: subprocess.Popen[Any], label: str) -> str:
     win_id = find_xwin(proc.pid)
     if not win_id:
         raise RuntimeError(f"Timed out waiting for X11 window for {label} (pid {proc.pid})")
     time.sleep(1.2)
+    xdo("windowmove", "--sync", win_id, "0", "0", settle=0.2)
     xdo("windowsize", "--sync", win_id, WINDOW_SIZE[0], WINDOW_SIZE[1], settle=0.6)
     return win_id
 
@@ -154,9 +236,11 @@ def launch_and_prepare(proc: subprocess.Popen[Any], label: str) -> str:
 def run_prod_checks(
     cua: CuaSession,
     report: dict[str, Any],
-    checks: dict[str, bool],
+    checks: dict[str, Any],
+    geometry_audits: list[dict[str, Any]],
     geometry_warnings: list[dict[str, Any]],
 ) -> None:
+    phase_audits: list[dict[str, Any]] = []
     with (OUT / "prod.log").open("w", encoding="utf-8") as prod_log:
         proc = subprocess.Popen([BIN], stdout=prod_log, stderr=prod_log)
         try:
@@ -165,10 +249,9 @@ def run_prod_checks(
             # Viewer tab
             state = cua.snapshot(proc.pid, screenshot_out=str(OUT / "prod_01_viewer.png"))
             labels = element_labels(state)
-            audit = audit_geometry(state)
+            audit = record_geometry_audit(geometry_audits, geometry_warnings, "prod_viewer", state)
+            phase_audits.append(audit)
             report["prod"].append({"step": "viewer", "audit": audit, "labels": labels})
-            if warn := collect_geometry_warning("prod_viewer", audit):
-                geometry_warnings.append(warn)
             checks["prod_viewer_present"] = (
                 "Viewer" in labels
                 and "Open Peers & Link" in labels
@@ -180,6 +263,10 @@ def run_prod_checks(
             xdo("windowactivate", "--sync", win_id, "key", "--clearmodifiers", "ctrl+2", settle=0.6)
             before = cua.snapshot(proc.pid, screenshot_out=str(OUT / "prod_02_topology.png"))
             before_labels = element_labels(before)
+            topo_audit = record_geometry_audit(
+                geometry_audits, geometry_warnings, "prod_topology", before
+            )
+            phase_audits.append(topo_audit)
             click_res = click_el_xdo(win_id, before, "Add virtual display", contains=True)
             after = cua.snapshot(
                 proc.pid,
@@ -189,6 +276,7 @@ def run_prod_checks(
             report["prod"].append(
                 {
                     "step": "topology_vdisp",
+                    "audit": topo_audit,
                     "click": click_res,
                     "labels_before": before_labels,
                     "labels_after": after_labels,
@@ -207,10 +295,11 @@ def run_prod_checks(
             xdo("windowactivate", "--sync", win_id, "key", "--clearmodifiers", "ctrl+3", settle=0.6)
             peers = cua.snapshot(proc.pid, screenshot_out=str(OUT / "prod_04_peers.png"))
             peers_labels = element_labels(peers)
-            peers_audit = audit_geometry(peers)
+            peers_audit = record_geometry_audit(
+                geometry_audits, geometry_warnings, "prod_peers", peers
+            )
+            phase_audits.append(peers_audit)
             report["prod"].append({"step": "peers", "audit": peers_audit, "labels": peers_labels})
-            if warn := collect_geometry_warning("prod_peers", peers_audit):
-                geometry_warnings.append(warn)
             checks["prod_peers_rendered"] = (
                 "Peers & Link" in peers_labels and "Retry" in peers_labels
             )
@@ -219,15 +308,17 @@ def run_prod_checks(
             xdo("windowactivate", "--sync", win_id, "key", "--clearmodifiers", "ctrl+4", settle=0.6)
             perms = cua.snapshot(proc.pid, screenshot_out=str(OUT / "prod_05_permissions.png"))
             perms_labels = element_labels(perms)
-            perms_audit = audit_geometry(perms)
+            perms_audit = record_geometry_audit(
+                geometry_audits, geometry_warnings, "prod_permissions", perms
+            )
+            phase_audits.append(perms_audit)
             report["prod"].append(
                 {"step": "permissions", "audit": perms_audit, "labels": perms_labels}
             )
-            if warn := collect_geometry_warning("prod_permissions", perms_audit):
-                geometry_warnings.append(warn)
             checks["prod_permissions_rendered"] = (
                 "Permissions" in perms_labels and "Refresh" in perms_labels
             )
+            checks["prod_geometry_clean"] = build_phase_geometry_check(phase_audits)
         finally:
             terminate_proc(proc)
 
@@ -235,9 +326,11 @@ def run_prod_checks(
 def run_harness_checks(
     cua: CuaSession,
     report: dict[str, Any],
-    checks: dict[str, bool],
+    checks: dict[str, Any],
+    geometry_audits: list[dict[str, Any]],
     geometry_warnings: list[dict[str, Any]],
 ) -> None:
+    phase_audits: list[dict[str, Any]] = []
     cmd = [BIN, "--listen", HARNESS_LISTEN_ADDR, "--source", "synthetic"]
     with (OUT / "harness.log").open("w", encoding="utf-8") as harness_log:
         proc = subprocess.Popen(cmd, stdout=harness_log, stderr=harness_log)
@@ -247,12 +340,13 @@ def run_harness_checks(
             # Waiting screen with direct share form
             waiting = cua.snapshot(proc.pid, screenshot_out=str(OUT / "harness_01_waiting.png"))
             waiting_labels = element_labels(waiting)
-            waiting_audit = audit_geometry(waiting)
+            waiting_audit = record_geometry_audit(
+                geometry_audits, geometry_warnings, "harness_waiting", waiting
+            )
+            phase_audits.append(waiting_audit)
             report["harness"].append(
                 {"step": "waiting", "audit": waiting_audit, "labels": waiting_labels}
             )
-            if warn := collect_geometry_warning("harness_waiting", waiting_audit):
-                geometry_warnings.append(warn)
             checks["harness_waiting_form"] = (
                 "Viewer address" in waiting_labels and "Start sharing" in waiting_labels
             )
@@ -297,44 +391,40 @@ def run_harness_checks(
             xdo("windowactivate", "--sync", win_id, "key", "--clearmodifiers", "ctrl+3", settle=0.5)
             peers = cua.snapshot(proc.pid, screenshot_out=str(OUT / "harness_04_peers.png"))
             peers_labels = element_labels(peers)
-            peers_audit = audit_geometry(peers)
+            peers_audit = record_geometry_audit(
+                geometry_audits, geometry_warnings, "harness_peers", peers
+            )
+            phase_audits.append(peers_audit)
             report["harness"].append(
                 {"step": "harness_peers", "audit": peers_audit, "labels": peers_labels}
             )
-            if warn := collect_geometry_warning("harness_peers", peers_audit):
-                geometry_warnings.append(warn)
             checks["harness_peers_not_duplicated"] = (
                 "Retry" in peers_labels
                 and "Open Viewer" in peers_labels
                 and "Viewer address" not in peers_labels
                 and "Start sharing" not in peers_labels
             )
+            checks["harness_geometry_clean"] = build_phase_geometry_check(phase_audits)
         finally:
             terminate_proc(proc)
 
 
 def main() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
-    checks: dict[str, bool] = {
-        "scenes_rendered": False,
-        "prod_viewer_present": False,
-        "prod_topology_vdisp_guarded": False,
-        "prod_peers_rendered": False,
-        "prod_permissions_rendered": False,
-        "harness_waiting_form": False,
-        "harness_loopback_rejected": False,
-        "harness_escape_dismisses_notice": False,
-        "harness_peers_not_duplicated": False,
-    }
+    run_id = os.environ.get("QA_RUN_ID")
+    checks: dict[str, Any] = {name: False for name in REQUIRED_CHECKS}
+    geometry_audits: list[dict[str, Any]] = []
     geometry_warnings: list[dict[str, Any]] = []
     report: dict[str, Any] = {
-        "run_id": os.environ.get("QA_RUN_ID"),
+        "run_id": run_id,
         "scenes": [],
         "prod": [],
         "harness": [],
         "passed": False,
         "checks": checks,
         "failed_checks": [],
+        "geometry_summary": {},
+        "geometry_audits": geometry_audits,
         "geometry_warnings": geometry_warnings,
     }
 
@@ -350,15 +440,20 @@ def main() -> int:
         cua = CuaSession(DRIVER, session="pi-qa-smoke")
         cua.start()
         try:
-            run_prod_checks(cua, report, checks, geometry_warnings)
-            run_harness_checks(cua, report, checks, geometry_warnings)
+            run_prod_checks(cua, report, checks, geometry_audits, geometry_warnings)
+            run_harness_checks(cua, report, checks, geometry_audits, geometry_warnings)
         finally:
             cua.end()
     except Exception as exc:  # noqa: BLE001
         report["error"] = f"{type(exc).__name__}: {exc}"
     finally:
-        failed = [name for name, ok in checks.items() if not ok]
-        passed = ("error" not in report) and not failed
+        report["geometry_summary"] = summarize_geometry_audits(geometry_audits)
+        failed = [
+            name
+            for name in dict.fromkeys((*REQUIRED_CHECKS, *checks.keys()))
+            if not check_passed(checks.get(name))
+        ]
+        passed = ("error" not in report) and bool(checks) and not failed
         report["passed"] = passed
         report["failed_checks"] = failed
         (OUT / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

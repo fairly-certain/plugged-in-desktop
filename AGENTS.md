@@ -11,19 +11,15 @@
 ## 120 Hz ProMotion & Viewer Invariants
 - Never hard-clamp negotiated receiver `max_fps` to `60` on seat offers or harness paths (`1..=120` is supported; `120` is advertised for seat offers).
 - Preserve zero-copy GPU presentation and `CAFrameRateRange` 120 Hz ProMotion cadence on macOS (`present_call_to_vsync max <= 8.5 ms` on 120 Hz displays).
-- Keep cross-platform compilation warning-free on both Linux and macOS (`cargo clippy --workspace --all-targets -- -D warnings`). Gate macOS-only RT tap helpers cleanly instead of leaving Linux `dead_code` warnings.
+- Keep cross-platform compilation warning-free on both Linux and macOS (`RUSTUP_TOOLCHAIN=ohm make check` locally; see `../AGENTS.md` and `Makefile` for Ohm build-dir and stock-cargo release/CI rules). Gate macOS-only RT tap helpers cleanly instead of leaving Linux `dead_code` warnings.
 
-## Local Rust Builds (Ohm)
-- Use `RUSTUP_TOOLCHAIN=ohm make check` for local development `check`, `clippy`, `fmt`, and `test` loops (the `Makefile` exports `CARGO_BUILD_BUILD_DIR=~/.cache/ohm-build-dir` when `RUSTUP_TOOLCHAIN=ohm`), and plain `cargo +ohm <cmd>` for direct cargo calls.
-- Use stock `cargo` (`1.100.0`) for release builds (`scripts/install-macos.sh`, `~/.local/bin/plugged-in-desktop`) and CI.
-
-## Installs & Signing
-- On macOS, install `/Applications/Plugged-In.app` via `scripts/install-macos.sh` with `CODESIGN_IDENTITY="Apple Development: ratmreilly@gmail.com (9769Q2AJ9M)"` (Team `T28GRFP54C`), then verify with `codesign --verify --deep --strict --verbose=2 /Applications/Plugged-In.app` and `../plugged-in/scripts/check-macos-codesign-contract.py --verify-installed`.
-- On Linux, `make check` / `make clippy` / `make test` export `LD_LIBRARY_PATH` (only when `/usr/lib/x86_64-linux-gnu` exists) and `RUST_MIN_STACK=8388608`. `make install` / `make install-dev` dispatch to `./scripts/install-linux.sh --no-deps`.
-- Run `make hooks` to activate `.githooks` (`core.hooksPath=.githooks`; refuses to overwrite a different path unless `FORCE=1`) for fast pre-commit checks on the staged index snapshot (pins, codesign, and `rustfmt --edition 2024 --check` on staged `.rs` files only).
+## Installs, Hooks & Signing
+- **macOS:** Install `/Applications/Plugged-In.app` via `scripts/install-macos.sh` (`CODESIGN_IDENTITY` is auto-detected; override with `CODESIGN_IDENTITY="$(../somewhere/tools/scripts/detect-codesign-identity.sh)"` or `CODESIGN_IDENTITY="Apple Development: <your-signing-identity>"`), then verify with `codesign --verify --deep --strict --verbose=2 /Applications/Plugged-In.app` and `../plugged-in/scripts/check-macos-codesign-contract.py --verify-installed`.
+- **Linux:** `make check` / `make clippy` / `make test` export `LD_LIBRARY_PATH` (only when `/usr/lib/x86_64-linux-gnu` exists) and `RUST_MIN_STACK=8388608`. `make install` / `make install-dev` dispatch to `./scripts/install-linux.sh --no-deps`.
+- **Hooks:** Run `make hooks` to activate `.githooks` (`core.hooksPath=.githooks`; refuses to overwrite a different path unless `FORCE=1`) for fast pre-commit checks on the staged index snapshot (pins, codesign, and `rustfmt --edition 2024 --check` on staged `.rs` files only).
 
 ## Remote Desktop UI QA (Any `sw` Provider)
-- After non-trivial UI, layout, narrow-window, modal, or harness changes, verify visually in an isolated Linux sandbox (Xvfb + openbox + lavapipe + MIT `cua-driver`) without touching the host display:
+- After non-trivial UI, layout, narrow-window, modal, or harness changes, verify in an isolated Linux sandbox (Xvfb + openbox + lavapipe + MIT `cua-driver`) without touching the host display:
   - `make qa-remote` takes ~3–5 min cold; run it asynchronously / in background (defaults to `boat` `included_pool`; check `sw provider list` before overriding `QA_INSTANCE=<provider>` since `daytona` (15m TTL) and `modal` are `payg`; set `SOMEWHERE_DIR=/path/to/somewhere` from linked worktrees; leave `QA_OUT` unset for a unique per-run temp dir).
-  - Always inspect the pulled screenshots in the output directory alongside `report.json` (especially `viewer-relayed` at `800x600` and `1024x700`) to catch visual clipping or contrast regressions.
+  - Treat `report.json` (scene rendering, AT-SPI element assertions, and geometry audits) as the executable pass/fail oracle; pulled screenshots (including `viewer-relayed` at `800x600` and `1024x700`) serve as human or independent visual-review evidence rather than agent self-verification.
   - Keep physical hardware for 120 Hz ProMotion cadence, zero-copy GPU presentation, Wayland portals, and macOS `Plugged-In.app` checks.
