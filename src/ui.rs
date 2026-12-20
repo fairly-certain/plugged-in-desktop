@@ -21,11 +21,12 @@ use plugged_in_desktop_surface::wheel::{
 };
 use plugged_in_protocol::{
     CarrierTier, CursorShape, Edge, InputKind, KeyboardProfile, PermissionEntry, PermissionKind,
-    PermissionStatus, SeatReadiness, StressPreset,
+    PermissionStatus, ScrollPhase, SeatReadiness, StressPreset,
 };
 use rune::{
-    ColorScheme, Cursor, Cx, Drag, DropFeedback, El, GesturePhase, Key, KeyEvent, Mods, Phase,
-    PhysicalInput, PhysicalKeyCode, PointerEvent, SurfaceFit, Tx, WheelEvent, col, el, row, text,
+    ColorScheme, Cursor, Cx, Drag, DropFeedback, El, GesturePhase, Key, KeyEvent, MagnifyEvent,
+    Mods, Phase, PhysicalInput, PhysicalKeyCode, PointerEvent, SurfaceFit, Tx, WheelEvent, col, el,
+    row, text,
 };
 use rune_kit::{Button, ButtonVariant, TextInput};
 
@@ -2109,18 +2110,13 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
             let _ = s.submit_file_drop(paths, tx.drop_point().map(|p| (p.x, p.y)));
         })
         .on_wheel(|s: &mut ViewerState, w: WheelEvent, tx: &mut Tx| {
-            if s.status.blocks_input()
-                || (s.capture.is_pointer_locked() && s.is_rt_tap_streaming_pointer())
-            {
-                tx.live_only();
-                return true;
-            }
             let phase = match w.phase {
                 GesturePhase::Began => WheelGesturePhase::Began,
                 GesturePhase::Moved => WheelGesturePhase::Moved,
                 GesturePhase::Ended => WheelGesturePhase::Ended,
             };
-            let outcome = encode_wheel_event(
+            forward_wheel_input(
+                s,
                 WheelInput {
                     x: w.x,
                     y: w.y,
@@ -2133,51 +2129,81 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
                     cancelled: w.cancelled,
                     is_linux_viewer: cfg!(target_os = "linux"),
                 },
+                tx,
+            )
+        })
+        .on_magnify(|s: &mut ViewerState, m: MagnifyEvent, tx: &mut Tx| {
+            if m.wheel {
+                if !s.input_gate_open() {
+                    s.pinch_active = false;
+                }
+                return forward_wheel_input(s, magnify_wheel_to_wheel_input(m), tx);
+            }
+            if !s.input_gate_open() {
+                s.pinch_active = false;
+                tx.live_only();
+                return true;
+            }
+            let outcome = encode_magnify_event(
+                MagnifyInput {
+                    x: m.x,
+                    y: m.y,
+                    delta: m.delta,
+                    phase: m.phase,
+                    cancelled: m.cancelled,
+                    wheel: m.wheel,
+                },
                 s.viewport_size[0],
                 s.viewport_size[1],
                 s.telemetry.width,
                 s.telemetry.height,
                 s.last_synced_abs,
-                WheelRouting {
-                    pass_through_letterbox: false,
-                },
+                s.pinch_active,
             );
-            if let WheelEncodeOutcome::Handled {
-                actions,
-                count,
-                synced_abs,
-            } = outcome
-            {
-                for action in actions.into_iter().take(count).flatten() {
-                    match action {
-                        WheelWireAction::MouseAbs { ax, ay } => {
-                            if !s.capture.is_pointer_locked() {
+            match outcome {
+                PinchEncodeOutcome::Ignored => false,
+                PinchEncodeOutcome::Handled {
+                    actions,
+                    count,
+                    synced_abs,
+                    next_pinch_active,
+                } => {
+                    let pointer_locked = s.capture.is_pointer_locked();
+                    for action in actions.into_iter().take(count).flatten() {
+                        match action {
+                            PinchWireAction::MouseAbs { ax, ay } => {
+                                if !pointer_locked {
+                                    s.send_input_kind(
+                                        InputKind::MouseAbs,
+                                        0,
+                                        i32::from(ax),
+                                        i32::from(ay),
+                                    );
+                                }
+                            }
+                            PinchWireAction::GesturePinch {
+                                packed_code,
+                                scale_delta_q16,
+                            } => {
                                 s.send_input_kind(
-                                    InputKind::MouseAbs,
+                                    InputKind::GesturePinch,
+                                    packed_code,
+                                    scale_delta_q16,
                                     0,
-                                    i32::from(ax),
-                                    i32::from(ay),
                                 );
                             }
                         }
-                        WheelWireAction::ScrollContinuous {
-                            packed_code,
-                            dx,
-                            dy,
-                        } => {
-                            s.send_input_kind(InputKind::ScrollContinuous, packed_code, dx, dy);
-                        }
-                        WheelWireAction::ScrollDiscrete { dx, dy } => {
-                            s.send_input_kind(InputKind::ScrollDiscrete, 0, dx, dy);
+                    }
+                    if s.input_gate_open() {
+                        s.pinch_active = next_pinch_active;
+                        if !pointer_locked {
+                            s.last_synced_abs = synced_abs;
                         }
                     }
-                }
-                if s.input_gate_open() {
-                    s.last_synced_abs = synced_abs;
+                    tx.live_only();
+                    true
                 }
             }
-            tx.live_only();
-            true
         })
         .child(
             el().key("native-video-surface")
@@ -2259,6 +2285,285 @@ fn viewer_view(state: &ViewerState, p: Paint, immersive: bool) -> El {
         .gap(METRICS.gap_sm)
         .children(banners)
         .child(surface_box)
+}
+
+/// Rune's `PINCH_WHEEL` divisor mapping pixel-precise Ctrl+scroll `dy` to `MagnifyEvent::delta`.
+const RUNE_PINCH_WHEEL_DIVISOR: f32 = 200.0;
+
+fn forward_wheel_input(s: &mut ViewerState, input: WheelInput, tx: &mut Tx) -> bool {
+    if s.status.blocks_input() || (s.capture.is_pointer_locked() && s.is_rt_tap_streaming_pointer())
+    {
+        tx.live_only();
+        return true;
+    }
+    let outcome = encode_wheel_event(
+        input,
+        s.viewport_size[0],
+        s.viewport_size[1],
+        s.telemetry.width,
+        s.telemetry.height,
+        s.last_synced_abs,
+        WheelRouting {
+            pass_through_letterbox: false,
+        },
+    );
+    if let WheelEncodeOutcome::Handled {
+        actions,
+        count,
+        synced_abs,
+    } = outcome
+    {
+        for action in actions.into_iter().take(count).flatten() {
+            match action {
+                WheelWireAction::MouseAbs { ax, ay } => {
+                    if !s.capture.is_pointer_locked() {
+                        s.send_input_kind(InputKind::MouseAbs, 0, i32::from(ax), i32::from(ay));
+                    }
+                }
+                WheelWireAction::ScrollContinuous {
+                    packed_code,
+                    dx,
+                    dy,
+                } => {
+                    s.send_input_kind(InputKind::ScrollContinuous, packed_code, dx, dy);
+                }
+                WheelWireAction::ScrollDiscrete { dx, dy } => {
+                    s.send_input_kind(InputKind::ScrollDiscrete, 0, dx, dy);
+                }
+            }
+        }
+        if s.input_gate_open() {
+            s.last_synced_abs = synced_abs;
+        }
+    }
+    tx.live_only();
+    true
+}
+
+/// Converts a Ctrl+wheel `MagnifyEvent` (`m.wheel == true`) back into the matching [`WheelInput`]
+/// so registering `.on_magnify` never swallows Linux/Windows Ctrl+wheel scrolling.
+fn magnify_wheel_to_wheel_input(m: MagnifyEvent) -> WheelInput {
+    let is_linux_viewer = cfg!(target_os = "linux");
+    if let Some(ticks) = m.ticks {
+        WheelInput {
+            x: m.x,
+            y: m.y,
+            dx: 0.0,
+            dy: 0.0,
+            ticks: Some(ticks),
+            precise: false,
+            phase: WheelGesturePhase::Moved,
+            momentum: false,
+            cancelled: false,
+            is_linux_viewer,
+        }
+    } else {
+        WheelInput {
+            x: m.x,
+            y: m.y,
+            dx: 0.0,
+            dy: m.delta * RUNE_PINCH_WHEEL_DIVISOR,
+            ticks: None,
+            precise: true,
+            phase: WheelGesturePhase::Moved,
+            momentum: false,
+            cancelled: false,
+            is_linux_viewer,
+        }
+    }
+}
+
+/// Platform-neutral snapshot of a Rune `MagnifyEvent` for pure pinch encoding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MagnifyInput {
+    x: f32,
+    y: f32,
+    delta: f32,
+    phase: GesturePhase,
+    cancelled: bool,
+    wheel: bool,
+}
+
+/// Ordered wire input action produced by [`encode_magnify_event`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinchWireAction {
+    MouseAbs {
+        ax: u16,
+        ay: u16,
+    },
+    GesturePinch {
+        packed_code: u16,
+        scale_delta_q16: i32,
+    },
+}
+
+/// Result of normalising a Rune `MagnifyEvent`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinchEncodeOutcome {
+    /// Leave the event unhandled (for example `Ctrl+wheel`, or `Began`/`Moved` outside the fitted
+    /// video rectangle when no pinch is active).
+    Ignored,
+    /// Consume the event with `tx.live_only()` and emit `actions[..count]` in order.
+    Handled {
+        actions: [Option<PinchWireAction>; 3],
+        count: usize,
+        synced_abs: Option<(u16, u16)>,
+        next_pinch_active: bool,
+    },
+}
+
+#[inline]
+fn encode_magnify_delta_q16(delta: f32) -> i32 {
+    if !delta.is_finite() {
+        return 0;
+    }
+    (f64::from(delta) * 65_536.0)
+        .round()
+        .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+}
+
+/// Normalises a Rune `MagnifyEvent` into ordered `plugged-in` wire actions.
+fn encode_magnify_event(
+    input: MagnifyInput,
+    viewport_w: f32,
+    viewport_h: f32,
+    stream_w: u32,
+    stream_h: u32,
+    last_synced_abs: Option<(u16, u16)>,
+    pinch_active: bool,
+) -> PinchEncodeOutcome {
+    if input.wheel {
+        return PinchEncodeOutcome::Ignored;
+    }
+    let mapped = local_to_stream_norm(input.x, input.y, viewport_w, viewport_h, stream_w, stream_h);
+    let scale_delta_q16 = encode_magnify_delta_q16(input.delta);
+
+    let mut actions = [None; 3];
+    let mut count = 0;
+    let mut synced_abs = last_synced_abs;
+
+    let push_mouse_abs = |mapped: Option<(f32, f32, u16, u16)>,
+                          synced_abs: &mut Option<(u16, u16)>,
+                          actions: &mut [Option<PinchWireAction>; 3],
+                          count: &mut usize| {
+        if let Some((_, _, ax, ay)) = mapped
+            && *synced_abs != Some((ax, ay))
+        {
+            actions[*count] = Some(PinchWireAction::MouseAbs { ax, ay });
+            *count += 1;
+            *synced_abs = Some((ax, ay));
+        }
+    };
+
+    match input.phase {
+        GesturePhase::Began => {
+            if mapped.is_none() {
+                return PinchEncodeOutcome::Ignored;
+            }
+            push_mouse_abs(mapped, &mut synced_abs, &mut actions, &mut count);
+            actions[count] = Some(PinchWireAction::GesturePinch {
+                packed_code: ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+                scale_delta_q16: 0,
+            });
+            count += 1;
+            if scale_delta_q16 != 0 {
+                actions[count] = Some(PinchWireAction::GesturePinch {
+                    packed_code: ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+                    scale_delta_q16,
+                });
+                count += 1;
+            }
+            PinchEncodeOutcome::Handled {
+                actions,
+                count,
+                synced_abs,
+                next_pinch_active: true,
+            }
+        }
+        GesturePhase::Moved => {
+            if !pinch_active {
+                // Gate closed and reopened mid-gesture (or orphaned Moved):
+                // if outside the video rect, still consume with 0 actions so Rune keeps
+                // gesture ownership until the fingers re-enter the video rect or lift.
+                if mapped.is_none() {
+                    return PinchEncodeOutcome::Handled {
+                        actions,
+                        count: 0,
+                        synced_abs,
+                        next_pinch_active: false,
+                    };
+                }
+                push_mouse_abs(mapped, &mut synced_abs, &mut actions, &mut count);
+                actions[count] = Some(PinchWireAction::GesturePinch {
+                    packed_code: ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+                    scale_delta_q16: 0,
+                });
+                count += 1;
+                if scale_delta_q16 != 0 {
+                    actions[count] = Some(PinchWireAction::GesturePinch {
+                        packed_code: ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+                        scale_delta_q16,
+                    });
+                    count += 1;
+                }
+                return PinchEncodeOutcome::Handled {
+                    actions,
+                    count,
+                    synced_abs,
+                    next_pinch_active: true,
+                };
+            }
+            if mapped.is_none() {
+                // Keep Rune's gesture ownership alive across letterbox drift without emitting a
+                // cursor jump or stray delta.
+                return PinchEncodeOutcome::Handled {
+                    actions: [None; 3],
+                    count: 0,
+                    synced_abs: last_synced_abs,
+                    next_pinch_active: true,
+                };
+            }
+            if scale_delta_q16 == 0 {
+                return PinchEncodeOutcome::Handled {
+                    actions: [None; 3],
+                    count: 0,
+                    synced_abs: last_synced_abs,
+                    next_pinch_active: true,
+                };
+            }
+            push_mouse_abs(mapped, &mut synced_abs, &mut actions, &mut count);
+            actions[count] = Some(PinchWireAction::GesturePinch {
+                packed_code: ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+                scale_delta_q16,
+            });
+            count += 1;
+            PinchEncodeOutcome::Handled {
+                actions,
+                count,
+                synced_abs,
+                next_pinch_active: true,
+            }
+        }
+        GesturePhase::Ended => {
+            let scroll_phase = if input.cancelled {
+                ScrollPhase::Cancelled
+            } else {
+                ScrollPhase::Ended
+            };
+            push_mouse_abs(mapped, &mut synced_abs, &mut actions, &mut count);
+            actions[count] = Some(PinchWireAction::GesturePinch {
+                packed_code: ScrollPhase::pack(scroll_phase, ScrollPhase::None),
+                scale_delta_q16,
+            });
+            count += 1;
+            PinchEncodeOutcome::Handled {
+                actions,
+                count,
+                synced_abs,
+                next_pinch_active: false,
+            }
+        }
+    }
 }
 
 /// The edge's name as a sentence uses it.
@@ -5080,6 +5385,636 @@ mod tests {
                 "phase={phase:?} momentum={momentum} cancelled={cancelled}"
             );
         }
+    }
+
+    #[test]
+    fn pinch_sequence_encodes_phases_q16_deltas_and_skips_zero_moved() {
+        let (mut rt, cx, cy) = focused_viewer(ViewerState::scene_viewer_live());
+        rt.pointer_move(cx, cy);
+        let _ = rt.frame(2.0 / 60.0);
+        rt.state.wire_log.clear();
+
+        let rebuilds = rt.stats.rebuilds;
+        let sequence = [
+            MagnifyEvent::new(0.0).at(cx, cy).phase(GesturePhase::Began),
+            MagnifyEvent::new(0.25)
+                .at(cx, cy)
+                .phase(GesturePhase::Moved),
+            MagnifyEvent::new(0.0).at(cx, cy).phase(GesturePhase::Moved),
+            MagnifyEvent::new(-0.10)
+                .at(cx, cy)
+                .phase(GesturePhase::Moved),
+            MagnifyEvent::new(0.0).at(cx, cy).phase(GesturePhase::Ended),
+        ];
+        for (i, ev) in sequence.into_iter().enumerate() {
+            rt.magnify_event(ev);
+            let _ = rt.frame(1.0 / 60.0);
+            assert_eq!(
+                rt.stats.rebuilds, rebuilds,
+                "pinch event #{i} must stay live_only"
+            );
+        }
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+                    val_a: 0,
+                    val_b: 0,
+                },
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+                    val_a: 16_384,
+                    val_b: 0,
+                },
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+                    val_a: -6_554,
+                    val_b: 0,
+                },
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Ended, ScrollPhase::None),
+                    val_a: 0,
+                    val_b: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pinch_cancelled_and_non_finite_deltas_encode_safely() {
+        let (mut rt, cx, cy) = focused_viewer(ViewerState::scene_viewer_live());
+        rt.pointer_move(cx, cy);
+        let _ = rt.frame(2.0 / 60.0);
+        rt.state.wire_log.clear();
+
+        rt.magnify_event(
+            MagnifyEvent::new(f32::NAN)
+                .at(cx, cy)
+                .phase(GesturePhase::Began),
+        );
+        let _ = rt.frame(3.0 / 60.0);
+        rt.magnify_event(
+            MagnifyEvent::new(f32::INFINITY)
+                .at(cx, cy)
+                .phase(GesturePhase::Moved),
+        );
+        let _ = rt.frame(4.0 / 60.0);
+        rt.magnify_event(
+            MagnifyEvent::new(f32::NEG_INFINITY)
+                .at(cx, cy)
+                .phase(GesturePhase::Ended)
+                .cancelled(true),
+        );
+        let _ = rt.frame(5.0 / 60.0);
+
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+                    val_a: 0,
+                    val_b: 0,
+                },
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Cancelled, ScrollPhase::None),
+                    val_a: 0,
+                    val_b: 0,
+                },
+            ]
+        );
+
+        assert_eq!(encode_magnify_delta_q16(f32::NAN), 0);
+        assert_eq!(encode_magnify_delta_q16(f32::INFINITY), 0);
+        assert_eq!(encode_magnify_delta_q16(f32::NEG_INFINITY), 0);
+        assert_eq!(encode_magnify_delta_q16(0.25), 16_384);
+        assert_eq!(encode_magnify_delta_q16(-0.10), -6_554);
+        assert_eq!(encode_magnify_delta_q16(f32::MAX), i32::MAX);
+        assert_eq!(encode_magnify_delta_q16(f32::MIN), i32::MIN);
+    }
+
+    #[test]
+    fn pinch_began_with_nonzero_delta_emits_began_zero_then_changed() {
+        let (mut rt, cx, cy) = focused_viewer(ViewerState::scene_viewer_live());
+        rt.pointer_move(cx, cy);
+        let _ = rt.frame(2.0 / 60.0);
+        rt.state.wire_log.clear();
+
+        rt.magnify_event(
+            MagnifyEvent::new(0.25)
+                .at(cx, cy)
+                .phase(GesturePhase::Began),
+        );
+        let _ = rt.frame(3.0 / 60.0);
+        rt.magnify_event(MagnifyEvent::new(0.0).at(cx, cy).phase(GesturePhase::Ended));
+        let _ = rt.frame(4.0 / 60.0);
+
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+                    val_a: 0,
+                    val_b: 0,
+                },
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+                    val_a: 16_384,
+                    val_b: 0,
+                },
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Ended, ScrollPhase::None),
+                    val_a: 0,
+                    val_b: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pinch_wheel_true_routes_ctrl_wheel_to_scroll_and_emits_no_gesture_pinch() {
+        let outcome = encode_magnify_event(
+            MagnifyInput {
+                x: 640.0,
+                y: 360.0,
+                delta: 0.2,
+                phase: GesturePhase::Moved,
+                cancelled: false,
+                wheel: true,
+            },
+            1280.0,
+            720.0,
+            1920,
+            1080,
+            None,
+            false,
+        );
+        assert_eq!(outcome, PinchEncodeOutcome::Ignored);
+
+        // Notched mouse wheel Ctrl+wheel via TestRuntime::pinch_wheel -> ScrollDiscrete (120).
+        let (mut rt, cx, cy) = focused_viewer(ViewerState::scene_viewer_live());
+        rt.pointer_move(cx, cy);
+        let _ = rt.frame(2.0 / 60.0);
+        rt.state.wire_log.clear();
+
+        assert!(rt.pinch_wheel(cx, cy, 40.0, Some(1.0)));
+        let _ = rt.frame(3.0 / 60.0);
+
+        assert_eq!(
+            rt.state.wire_log,
+            [WireInput::Event {
+                kind: InputKind::ScrollDiscrete,
+                code: 0,
+                val_a: 0,
+                val_b: 120,
+            }],
+            "notched Ctrl+wheel must emit ScrollDiscrete and zero GesturePinch: {:?}",
+            rt.state.wire_log
+        );
+
+        // Pixel-precise Ctrl+trackpad scroll via TestRuntime::pinch_wheel -> ScrollContinuous.
+        rt.state.wire_log.clear();
+        assert!(rt.pinch_wheel(cx, cy, 25.0, None));
+        let _ = rt.frame(4.0 / 60.0);
+
+        assert_eq!(
+            rt.state.wire_log,
+            [WireInput::Event {
+                kind: InputKind::ScrollContinuous,
+                code: ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+                val_a: 0,
+                val_b: 25 * 256,
+            }],
+            "precise Ctrl+wheel must emit ScrollContinuous and zero GesturePinch: {:?}",
+            rt.state.wire_log
+        );
+    }
+
+    #[test]
+    fn pinch_blocked_and_view_only_emit_no_gesture_pinch() {
+        for (label, mutate) in [
+            (
+                "view-only",
+                Box::new(|s: &mut ViewerState| s.input_forwarding = false)
+                    as Box<dyn FnOnce(&mut ViewerState)>,
+            ),
+            (
+                "reconnecting",
+                Box::new(|s: &mut ViewerState| s.status = ConnectionStatus::Reconnecting),
+            ),
+            (
+                "disconnected",
+                Box::new(|s: &mut ViewerState| s.status = ConnectionStatus::Disconnected),
+            ),
+        ] {
+            let (mut rt, cx, cy) = focused_viewer(ViewerState::scene_viewer_live());
+            rt.update(move |s, _| mutate(s));
+            let _ = rt.frame(2.0 / 60.0);
+            rt.state.wire_log.clear();
+
+            rt.magnify_event(MagnifyEvent::new(0.0).at(cx, cy).phase(GesturePhase::Began));
+            let _ = rt.frame(3.0 / 60.0);
+            rt.magnify_event(
+                MagnifyEvent::new(0.25)
+                    .at(cx, cy)
+                    .phase(GesturePhase::Moved),
+            );
+            let _ = rt.frame(4.0 / 60.0);
+            rt.magnify_event(MagnifyEvent::new(0.0).at(cx, cy).phase(GesturePhase::Ended));
+            let _ = rt.frame(5.0 / 60.0);
+
+            assert!(
+                rt.state.wire_log.is_empty(),
+                "{label} must emit zero packets on pinch: {:?}",
+                rt.state.wire_log
+            );
+        }
+    }
+
+    #[test]
+    fn pinch_mouse_abs_presync_normal_vs_pointer_locked() {
+        let (mut rt, cx, cy) = focused_viewer(ViewerState::scene_viewer_live());
+        rt.state.last_synced_abs = None;
+        rt.state.wire_log.clear();
+
+        rt.magnify_event(
+            MagnifyEvent::new(0.25)
+                .at(cx, cy)
+                .phase(GesturePhase::Began),
+        );
+        let _ = rt.frame(2.0 / 60.0);
+        assert_eq!(rt.state.wire_log.len(), 3, "{:?}", rt.state.wire_log);
+        assert!(rt.state.wire_log[0].is_pointer_position());
+        assert_eq!(
+            rt.state.wire_log[1],
+            WireInput::Event {
+                kind: InputKind::GesturePinch,
+                code: ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+                val_a: 0,
+                val_b: 0,
+            }
+        );
+        assert_eq!(
+            rt.state.wire_log[2],
+            WireInput::Event {
+                kind: InputKind::GesturePinch,
+                code: ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+                val_a: 16_384,
+                val_b: 0,
+            }
+        );
+
+        // Under pointer lock, skip MouseAbs pre-sync while still forwarding GesturePinch.
+        rt.update(|s, tx| {
+            assert!(s.toggle_pointer_lock(tx, 1_000));
+        });
+        let _ = rt.frame(3.0 / 60.0);
+        assert!(rt.state.capture.is_pointer_locked());
+        rt.state.last_synced_abs = None;
+        rt.state.wire_log.clear();
+
+        rt.magnify_event(
+            MagnifyEvent::new(-0.10)
+                .at(cx, cy)
+                .phase(GesturePhase::Moved),
+        );
+        let _ = rt.frame(4.0 / 60.0);
+        assert_eq!(
+            rt.state.wire_log,
+            [WireInput::Event {
+                kind: InputKind::GesturePinch,
+                code: ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+                val_a: -6_554,
+                val_b: 0,
+            }]
+        );
+        assert_eq!(rt.state.last_synced_abs, None);
+    }
+
+    #[test]
+    fn pinch_ended_and_cancelled_forward_after_drift_into_letterbox() {
+        // Pure helper: wide 2000x1000 viewport showing 16:9 has pillarbox bars on left/right.
+        let began_outside = encode_magnify_event(
+            MagnifyInput {
+                x: 20.0,
+                y: 500.0,
+                delta: 0.0,
+                phase: GesturePhase::Began,
+                cancelled: false,
+                wheel: false,
+            },
+            2000.0,
+            1000.0,
+            1920,
+            1080,
+            None,
+            false,
+        );
+        assert_eq!(began_outside, PinchEncodeOutcome::Ignored);
+
+        let moved_outside_idle = encode_magnify_event(
+            MagnifyInput {
+                x: 20.0,
+                y: 500.0,
+                delta: 0.25,
+                phase: GesturePhase::Moved,
+                cancelled: false,
+                wheel: false,
+            },
+            2000.0,
+            1000.0,
+            1920,
+            1080,
+            Some((32_768, 32_768)),
+            false,
+        );
+        assert_eq!(
+            moved_outside_idle,
+            PinchEncodeOutcome::Handled {
+                actions: [None, None, None],
+                count: 0,
+                synced_abs: Some((32_768, 32_768)),
+                next_pinch_active: false,
+            }
+        );
+
+        // Active pinch drifting into letterbox stays consumed (count: 0) to keep gesture ownership.
+        let moved_outside_active = encode_magnify_event(
+            MagnifyInput {
+                x: 20.0,
+                y: 500.0,
+                delta: 0.25,
+                phase: GesturePhase::Moved,
+                cancelled: false,
+                wheel: false,
+            },
+            2000.0,
+            1000.0,
+            1920,
+            1080,
+            Some((32_768, 32_768)),
+            true,
+        );
+        assert_eq!(
+            moved_outside_active,
+            PinchEncodeOutcome::Handled {
+                actions: [None; 3],
+                count: 0,
+                synced_abs: Some((32_768, 32_768)),
+                next_pinch_active: true,
+            }
+        );
+
+        for (cancelled, expected_phase) in
+            [(false, ScrollPhase::Ended), (true, ScrollPhase::Cancelled)]
+        {
+            let closing_outside = encode_magnify_event(
+                MagnifyInput {
+                    x: 20.0,
+                    y: 500.0,
+                    delta: 0.0,
+                    phase: GesturePhase::Ended,
+                    cancelled,
+                    wheel: false,
+                },
+                2000.0,
+                1000.0,
+                1920,
+                1080,
+                Some((32_768, 32_768)),
+                true,
+            );
+            assert_eq!(
+                closing_outside,
+                PinchEncodeOutcome::Handled {
+                    actions: [
+                        Some(PinchWireAction::GesturePinch {
+                            packed_code: ScrollPhase::pack(expected_phase, ScrollPhase::None),
+                            scale_delta_q16: 0,
+                        }),
+                        None,
+                        None,
+                    ],
+                    count: 1,
+                    synced_abs: Some((32_768, 32_768)),
+                    next_pinch_active: false,
+                }
+            );
+        }
+
+        // End-to-end runtime check: Began(inside) -> Moved(outside) -> Moved(back inside) -> Ended(outside)
+        let mut s = ViewerState::scene_viewer_live();
+        s.telemetry.width = 1000;
+        s.telemetry.height = 1000;
+        let (mut rt, cx, cy) = focused_viewer(s);
+        let ([vx, vy, vw, vh], _) = rt.presented("viewer-capture").expect("viewer-capture rect");
+        let fitted = fit_rect(vw, vh, 1000, 1000);
+        assert!(fitted.x > 20.0, "expected pillarbox bar: {fitted:?}");
+        rt.pointer_move(cx, cy);
+        let _ = rt.frame(2.0 / 60.0);
+        rt.state.wire_log.clear();
+        // Disable debug periodic live_only re-check (0.25s) so rebuild count measures handler commits only.
+        rt.check_live_only(false);
+        let rebuilds = rt.stats.rebuilds;
+
+        rt.magnify_event(MagnifyEvent::new(0.0).at(cx, cy).phase(GesturePhase::Began));
+        let _ = rt.frame(3.0 / 60.0);
+        assert_eq!(rt.stats.rebuilds, rebuilds, "Began must stay live_only");
+        assert!(rt.state.pinch_active);
+        rt.magnify_event(
+            MagnifyEvent::new(0.15)
+                .at(vx + 5.0, vy + vh * 0.5)
+                .phase(GesturePhase::Moved),
+        );
+        let _ = rt.frame(4.0 / 60.0);
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds,
+            "Moved outside must stay live_only"
+        );
+        assert!(rt.state.pinch_active);
+        rt.magnify_event(
+            MagnifyEvent::new(0.25)
+                .at(cx, cy)
+                .phase(GesturePhase::Moved),
+        );
+        let _ = rt.frame(5.0 / 60.0);
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds,
+            "Moved inside must stay live_only"
+        );
+        rt.magnify_event(
+            MagnifyEvent::new(0.0)
+                .at(vx + 5.0, vy + vh * 0.5)
+                .phase(GesturePhase::Ended),
+        );
+        let _ = rt.frame(6.0 / 60.0);
+        assert!(!rt.state.pinch_active);
+        assert_eq!(
+            rt.stats.rebuilds, rebuilds,
+            "Ended outside must stay live_only"
+        );
+
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+                    val_a: 0,
+                    val_b: 0,
+                },
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+                    val_a: 16_384,
+                    val_b: 0,
+                },
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Ended, ScrollPhase::None),
+                    val_a: 0,
+                    val_b: 0,
+                },
+            ]
+        );
+
+        // Also verify Began(inside) -> Moved(outside) -> Cancelled(outside).
+        rt.state.wire_log.clear();
+        rt.magnify_event(MagnifyEvent::new(0.0).at(cx, cy).phase(GesturePhase::Began));
+        let _ = rt.frame(7.0 / 60.0);
+        rt.magnify_event(
+            MagnifyEvent::new(0.2)
+                .at(vx + 5.0, vy + vh * 0.5)
+                .phase(GesturePhase::Moved),
+        );
+        let _ = rt.frame(8.0 / 60.0);
+        rt.magnify_event(
+            MagnifyEvent::new(0.0)
+                .at(vx + 5.0, vy + vh * 0.5)
+                .phase(GesturePhase::Ended)
+                .cancelled(true),
+        );
+        let _ = rt.frame(9.0 / 60.0);
+        assert!(!rt.state.pinch_active);
+        assert_eq!(
+            rt.state.wire_log,
+            [
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+                    val_a: 0,
+                    val_b: 0,
+                },
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Cancelled, ScrollPhase::None),
+                    val_a: 0,
+                    val_b: 0,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn pinch_gate_close_and_reopen_starts_fresh_began_on_moved() {
+        let mut s = ViewerState::scene_viewer_live();
+        s.telemetry.width = 1000;
+        s.telemetry.height = 1000;
+        let (mut rt, cx, cy) = focused_viewer(s);
+        let ([vx, vy, vw, vh], _) = rt.presented("viewer-capture").expect("viewer-capture rect");
+        let fitted = fit_rect(vw, vh, 1000, 1000);
+        assert!(fitted.x > 20.0, "expected pillarbox bar: {fitted:?}");
+        rt.pointer_move(cx, cy);
+        let _ = rt.frame(2.0 / 60.0);
+        rt.state.wire_log.clear();
+
+        rt.magnify_event(MagnifyEvent::new(0.0).at(cx, cy).phase(GesturePhase::Began));
+        let _ = rt.frame(3.0 / 60.0);
+        assert!(rt.state.pinch_active);
+
+        // Close gate mid-gesture (view-only) and verify pinch_active clears.
+        rt.update(|s, _| s.set_input_forwarding(false));
+        let _ = rt.frame(4.0 / 60.0);
+        assert!(!rt.state.pinch_active);
+        rt.state.wire_log.clear();
+
+        rt.magnify_event(MagnifyEvent::new(0.1).at(cx, cy).phase(GesturePhase::Moved));
+        let _ = rt.frame(5.0 / 60.0);
+        assert!(rt.state.wire_log.is_empty());
+        assert!(!rt.state.pinch_active);
+
+        // Reopen gate while fingers are in pillarbox bar, then re-enter video rect:
+        // Rune must NOT decline gesture ownership on the outside Moved.
+        rt.state.wire_log.clear();
+        rt.update(|s, _| s.set_input_forwarding(true));
+        let _ = rt.frame(1.0 / 60.0);
+        rt.magnify_event(
+            MagnifyEvent::new(0.05)
+                .at(vx + 5.0, vy + vh * 0.5)
+                .phase(GesturePhase::Moved),
+        );
+        let _ = rt.frame(1.0 / 60.0);
+        assert!(rt.state.wire_log.is_empty());
+        assert!(!rt.state.pinch_active);
+
+        rt.magnify_event(MagnifyEvent::new(0.1).at(cx, cy).phase(GesturePhase::Moved));
+        let _ = rt.frame(1.0 / 60.0);
+        assert!(rt.state.pinch_active);
+
+        // Local shortcut ReleaseAll mid-pinch must clear pinch_active so the next Moved re-begins.
+        rt.update(|s, _| {
+            assert!(s.forward_key(0xE3, true));
+            assert!(s.release_for_local_shortcut());
+        });
+        assert!(!rt.state.pinch_active);
+        rt.state.wire_log.clear();
+        rt.magnify_event(MagnifyEvent::new(0.1).at(cx, cy).phase(GesturePhase::Moved));
+        let _ = rt.frame(1.0 / 60.0);
+        assert!(rt.state.pinch_active);
+
+        rt.magnify_event(MagnifyEvent::new(0.0).at(cx, cy).phase(GesturePhase::Ended));
+        let _ = rt.frame(1.0 / 60.0);
+        assert!(!rt.state.pinch_active);
+
+        let pinch_only: Vec<_> = rt
+            .state
+            .wire_log
+            .iter()
+            .copied()
+            .filter(|ev| !ev.is_pointer_position())
+            .collect();
+        assert_eq!(
+            pinch_only,
+            [
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Began, ScrollPhase::None),
+                    val_a: 0,
+                    val_b: 0,
+                },
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Changed, ScrollPhase::None),
+                    val_a: 6_554,
+                    val_b: 0,
+                },
+                WireInput::Event {
+                    kind: InputKind::GesturePinch,
+                    code: ScrollPhase::pack(ScrollPhase::Ended, ScrollPhase::None),
+                    val_a: 0,
+                    val_b: 0,
+                },
+            ]
+        );
     }
 
     #[test]

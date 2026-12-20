@@ -3692,6 +3692,10 @@ pub(crate) struct ViewerState {
     /// Last absolute pointer coordinates (`0..=65535`) forwarded to the host (used for pre-scroll
     /// `MouseAbs` sync in `plugged_in_desktop_surface::wheel::encode_wheel_event`).
     pub(crate) last_synced_abs: Option<(u16, u16)>,
+    /// `true` while a pinch gesture started in the viewer canvas is active on the host so
+    /// mid-gesture drift into letterbox bars keeps Rune's gesture ownership alive and gate
+    /// close/reopen starts cleanly with a fresh `Began`.
+    pub(crate) pinch_active: bool,
     /// Client-side stateful keyboard shortcut translator running before `forward_key`.
     pub(crate) key_translator: KeyTranslator,
     /// Three-tier input capture state machine (`Uncaptured`, `KeyboardCaptured`, `PointerLocked`).
@@ -3815,6 +3819,7 @@ impl Default for ViewerState {
             file_drop: FileDropState::default(),
             host_takeover: HostTakeoverDetector::new(),
             last_synced_abs: None,
+            pinch_active: false,
             key_translator: KeyTranslator::new(default_keyboard_profile()),
             capture: CaptureState::new(),
             auto_lock: AutoPointerLockDetector::new(),
@@ -3892,6 +3897,7 @@ impl ViewerState {
         self.key_translator.reset();
         self.exit_capture_without_release(CaptureExitReason::Disconnect);
         self.last_synced_abs = None;
+        self.pinch_active = false;
         self.pointer_in_video_rect = false;
         self.reset_file_drop_session();
         self.has_remote_cursor_sample = false;
@@ -4319,6 +4325,7 @@ impl ViewerState {
         self.status = ConnectionStatus::Disconnected;
         self.video_peer_connected = false;
         self.last_synced_abs = None;
+        self.pinch_active = false;
         self.pointer_in_video_rect = false;
         self.reset_file_drop_session();
         self.has_remote_cursor_sample = false;
@@ -4434,6 +4441,7 @@ impl ViewerState {
             return;
         };
         self.status = ConnectionStatus::Reconnecting;
+        self.pinch_active = false;
         sess.send(SessionCommand::ManualReconnect { request });
     }
 
@@ -5114,6 +5122,7 @@ impl ViewerState {
         }
         #[cfg(target_os = "macos")]
         self.mac_tap.disable(&self.rt_bridge);
+        self.pinch_active = false;
         self.rt_bridge.set_input_allowed(self.can_forward_input());
     }
 
@@ -5614,6 +5623,7 @@ impl ViewerState {
     /// Ungated redundant `ReleaseAll` burst. Callers go through [`Self::release_all_remote`]
     /// or [`Self::release_for_local_shortcut`] so [`RemoteHeld`] stays in step.
     fn send_release_all_ungated(&mut self) {
+        self.pinch_active = false;
         #[cfg(test)]
         self.wire_log.push(WireInput::ReleaseAll);
         if let Some(sess) = &self.session {
@@ -5632,6 +5642,7 @@ impl ViewerState {
         self.key_translator.reset();
         self.exit_capture_without_release(CaptureExitReason::Disconnect);
         self.last_synced_abs = None;
+        self.pinch_active = false;
         #[cfg(test)]
         self.wire_log.push(WireInput::ReleaseAll);
         if let Some(sess) = &self.session {
@@ -5646,6 +5657,7 @@ impl ViewerState {
         self.remote_held.clear();
         self.key_translator.reset();
         self.last_synced_abs = None;
+        self.pinch_active = false;
         self.send_release_all_ungated();
     }
 
@@ -5722,6 +5734,7 @@ impl ViewerState {
         #[cfg(target_os = "macos")]
         self.mac_tap.shutdown(&self.rt_bridge);
         self.last_synced_abs = None;
+        self.pinch_active = false;
         self.session.as_ref().and_then(SessionHandle::teardown)
     }
 
@@ -5730,6 +5743,7 @@ impl ViewerState {
         let was_enabled = self.input_forwarding;
         self.input_forwarding = enabled;
         if !enabled {
+            self.pinch_active = false;
             self.file_drop.clear_hover();
             if was_enabled {
                 self.release_all_remote();
