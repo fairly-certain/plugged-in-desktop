@@ -9,7 +9,7 @@ description = "Isolated zero-copy VideoFrame & plugged-in-wgpu::Nv12Renderer bri
 [dependencies]
 plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "de75b1f6a97e28fec89e4e8f9d9646100910f711" }
 plugged-in-wgpu = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "de75b1f6a97e28fec89e4e8f9d9646100910f711" }
-rune-media-surface = { git = "https://github.com/fairly-certain/rune.git", rev = "227a4294406c9ed2cfe0ad7431fe618dc04758aa", default-features = false, features = ["metal-backend"] }
+rune-media-surface = { git = "https://github.com/fairly-certain/rune.git", rev = "74553320438908d3983694841e008238b77042cc", default-features = false, features = ["metal-backend"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt"] }
