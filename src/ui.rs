@@ -1067,13 +1067,25 @@ fn capture_hud_pill(state: &ViewerState, p: Paint) -> Option<El> {
     )
 }
 
-/// Non-intrusive top-right status pill shown while Rung 2 on-demand `PIFS` shares are active.
-fn file_drop_lazy_mount_pill(state: &ViewerState, p: Paint) -> Option<El> {
+/// Label text for the active Rung 2 on-demand `PIFS` share pill, if any mount is active.
+fn file_drop_lazy_mount_pill_label(state: &ViewerState) -> Option<String> {
     let count = state.file_drop.active_lazy_mounts;
     if count == 0 {
         return None;
     }
-    let label = format!("Sharing {count} on demand");
+    let confirmed = state.file_drop.confirmed_lazy_mount_ids.len().min(count);
+    Some(if confirmed == 0 {
+        format!("Sharing {count} on demand")
+    } else if confirmed == count {
+        format!("Mounted {count}")
+    } else {
+        format!("Sharing {count} on demand ({confirmed} mounted)")
+    })
+}
+
+/// Non-intrusive top-right status pill shown while Rung 2 on-demand `PIFS` shares are active.
+fn file_drop_lazy_mount_pill(state: &ViewerState, p: Paint) -> Option<El> {
+    let label = file_drop_lazy_mount_pill_label(state)?;
     let accent = p.info();
     Some(
         row()
@@ -6286,11 +6298,17 @@ mod tests {
                     transfer_id: 7,
                     total_entries: 1,
                     total_bytes: 128,
+                    mount_confirmed: false,
+                    mount_label: None,
                 },
             ));
         });
         let _ = rt.frame(1.0 / 60.0);
         assert!(rt.find("viewer-lazy-mount-pill").is_some());
+        assert_eq!(
+            file_drop_lazy_mount_pill_label(&rt.state).as_deref(),
+            Some("Sharing 1 on demand")
+        );
         assert!(
             rt.state
                 .notice
@@ -6310,6 +6328,7 @@ mod tests {
         });
         let _ = rt.frame(2.0 / 60.0);
         assert!(rt.find("viewer-lazy-mount-pill").is_none());
+        assert_eq!(file_drop_lazy_mount_pill_label(&rt.state), None);
         assert!(
             rt.state
                 .notice
@@ -6317,7 +6336,7 @@ mod tests {
                 .is_some_and(|n| n.starts_with("Stopped sharing on demand with "))
         );
 
-        // Also ensure resetting the viewer clears any active lazy mount pill.
+        // Confirmed mount from a T1.2 host displays "Mounted" notice and pill text.
         rt.update(|s, _| {
             let drop_gen = s.viewer_generation;
             assert!(s.apply_file_drop_status(
@@ -6326,13 +6345,49 @@ mod tests {
                     transfer_id: 8,
                     total_entries: 2,
                     total_bytes: 256,
+                    mount_confirmed: true,
+                    mount_label: Some("Plugged-In Share".into()),
                 },
             ));
         });
         let _ = rt.frame(3.0 / 60.0);
         assert!(rt.find("viewer-lazy-mount-pill").is_some());
-        rt.update(|s, _| s.reset_viewer());
+        assert_eq!(
+            file_drop_lazy_mount_pill_label(&rt.state).as_deref(),
+            Some("Mounted 1")
+        );
+        assert!(
+            rt.state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("Mounted 2 files (256 B) on "))
+        );
+
+        // Mixed concurrent confirmed + unconfirmed mounts report both honestly.
+        rt.update(|s, _| {
+            let drop_gen = s.viewer_generation;
+            assert!(s.apply_file_drop_status(
+                drop_gen,
+                FileDropStatus::LazyMountActive {
+                    transfer_id: 9,
+                    total_entries: 1,
+                    total_bytes: 64,
+                    mount_confirmed: false,
+                    mount_label: None,
+                },
+            ));
+        });
         let _ = rt.frame(4.0 / 60.0);
+        assert_eq!(
+            file_drop_lazy_mount_pill_label(&rt.state).as_deref(),
+            Some("Sharing 2 on demand (1 mounted)")
+        );
+
+        // Also ensure resetting the viewer clears any active lazy mount pill.
+        rt.update(|s, _| s.reset_viewer());
+        let _ = rt.frame(5.0 / 60.0);
         assert!(rt.find("viewer-lazy-mount-pill").is_none());
+        assert_eq!(file_drop_lazy_mount_pill_label(&rt.state), None);
+        assert!(rt.state.file_drop.confirmed_lazy_mount_ids.is_empty());
     }
 }

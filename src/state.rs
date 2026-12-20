@@ -7,6 +7,7 @@
 //!   & Linux Wayland Portal Permissions Onboarding
 //! - Deterministic `--snap` headless scenes for every major view.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -3012,6 +3013,8 @@ pub(crate) enum FileDropStatus {
         transfer_id: u64,
         total_entries: usize,
         total_bytes: u64,
+        mount_confirmed: bool,
+        mount_label: Option<String>,
     },
     LazyMountClosed {
         transfer_id: u64,
@@ -3072,12 +3075,25 @@ impl FileDropStatus {
             Self::LazyMountActive {
                 total_entries,
                 total_bytes,
+                mount_confirmed,
+                mount_label,
                 ..
-            } => format!(
-                "Sharing {} ({}) on demand with {peer}",
-                format_entry_count(*total_entries),
-                format_byte_count(*total_bytes)
-            ),
+            } => {
+                let entries = format_entry_count(*total_entries);
+                let bytes = format_byte_count(*total_bytes);
+                if *mount_confirmed {
+                    let custom_label = mount_label
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty() && *l != "Plugged-In Share");
+                    match custom_label {
+                        Some(label) => format!("Mounted {entries} ({bytes}) on {peer} ({label})"),
+                        None => format!("Mounted {entries} ({bytes}) on {peer}"),
+                    }
+                } else {
+                    format!("Sharing {entries} ({bytes}) on demand with {peer}")
+                }
+            }
             Self::LazyMountClosed { closure, .. } => match closure {
                 LazyOfferClosure::HostClosed => {
                     format!("Stopped sharing on demand with {peer}")
@@ -3168,6 +3184,8 @@ pub(crate) fn make_pinned_viewer_file_drop_sink_with_callback(
                         transfer_id,
                         total_entries,
                         total_bytes,
+                        mount_confirmed,
+                        mount_label,
                         handle,
                     } => {
                         on_status(
@@ -3176,6 +3194,8 @@ pub(crate) fn make_pinned_viewer_file_drop_sink_with_callback(
                                 transfer_id,
                                 total_entries,
                                 total_bytes,
+                                mount_confirmed,
+                                mount_label,
                             },
                         );
                         let closure = match tokio::runtime::Builder::new_current_thread().build() {
@@ -3255,6 +3275,7 @@ pub(crate) struct FileDropState {
     pub(crate) last_decision: Option<FileDropDecision>,
     pub(crate) last_status: Option<FileDropStatus>,
     pub(crate) active_lazy_mounts: usize,
+    pub(crate) confirmed_lazy_mount_ids: BTreeSet<u64>,
     sink: Option<FileDropSink>,
     sink_generation: Option<u64>,
 }
@@ -3267,6 +3288,10 @@ impl fmt::Debug for FileDropState {
             .field("last_decision", &self.last_decision)
             .field("last_status", &self.last_status)
             .field("active_lazy_mounts", &self.active_lazy_mounts)
+            .field(
+                "confirmed_lazy_mounts",
+                &self.confirmed_lazy_mount_ids.len(),
+            )
             .field("has_sink", &self.sink.is_some())
             .field("sink_generation", &self.sink_generation)
             .finish()
@@ -3286,6 +3311,7 @@ impl FileDropState {
         self.last_decision = None;
         self.last_status = None;
         self.active_lazy_mounts = 0;
+        self.confirmed_lazy_mount_ids.clear();
         self.sink = None;
         self.sink_generation = None;
     }
@@ -4427,13 +4453,21 @@ impl ViewerState {
             return false;
         }
         match &status {
-            FileDropStatus::LazyMountActive { .. } => {
+            FileDropStatus::LazyMountActive {
+                transfer_id,
+                mount_confirmed,
+                ..
+            } => {
                 self.file_drop.active_lazy_mounts =
                     self.file_drop.active_lazy_mounts.saturating_add(1);
+                if *mount_confirmed {
+                    self.file_drop.confirmed_lazy_mount_ids.insert(*transfer_id);
+                }
             }
-            FileDropStatus::LazyMountClosed { .. } => {
+            FileDropStatus::LazyMountClosed { transfer_id, .. } => {
                 self.file_drop.active_lazy_mounts =
                     self.file_drop.active_lazy_mounts.saturating_sub(1);
+                self.file_drop.confirmed_lazy_mount_ids.remove(transfer_id);
             }
             _ => {}
         }
@@ -7560,6 +7594,8 @@ mod tests {
                 transfer_id: 2,
                 total_entries: 3,
                 total_bytes: 512,
+                mount_confirmed: false,
+                mount_label: None,
             },
         ));
         assert_eq!(
@@ -7567,6 +7603,7 @@ mod tests {
             Some(format!("Sharing 3 files (512 B) on demand with {peer}").as_str())
         );
         assert_eq!(s.file_drop.active_lazy_mounts, 1);
+        assert!(s.file_drop.confirmed_lazy_mount_ids.is_empty());
 
         assert!(s.apply_file_drop_status(
             drop_gen,
@@ -7589,6 +7626,63 @@ mod tests {
             "on-demand share closure must not be reported as transfer success"
         );
         assert_eq!(s.file_drop.active_lazy_mounts, 0);
+        assert!(s.file_drop.confirmed_lazy_mount_ids.is_empty());
+
+        assert!(s.apply_file_drop_status(
+            drop_gen,
+            FileDropStatus::LazyMountActive {
+                transfer_id: 3,
+                total_entries: 2,
+                total_bytes: 1024,
+                mount_confirmed: true,
+                mount_label: Some("Plugged-In Share".into()),
+            },
+        ));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(format!("Mounted 2 files (1.0 KB) on {peer}").as_str())
+        );
+        assert_eq!(s.file_drop.active_lazy_mounts, 1);
+        assert_eq!(s.file_drop.confirmed_lazy_mount_ids.len(), 1);
+
+        assert!(s.apply_file_drop_status(
+            drop_gen,
+            FileDropStatus::LazyMountActive {
+                transfer_id: 4,
+                total_entries: 1,
+                total_bytes: 256,
+                mount_confirmed: true,
+                mount_label: Some("Project Assets".into()),
+            },
+        ));
+        assert_eq!(
+            s.notice.as_deref(),
+            Some(format!("Mounted 1 file (256 B) on {peer} (Project Assets)").as_str())
+        );
+        assert_eq!(s.file_drop.active_lazy_mounts, 2);
+        assert_eq!(s.file_drop.confirmed_lazy_mount_ids.len(), 2);
+
+        assert!(s.apply_file_drop_status(
+            drop_gen,
+            FileDropStatus::LazyMountClosed {
+                transfer_id: 3,
+                closure: LazyOfferClosure::HostClosed,
+            },
+        ));
+        assert_eq!(s.file_drop.active_lazy_mounts, 1);
+        assert_eq!(s.file_drop.confirmed_lazy_mount_ids.len(), 1);
+        assert!(s.file_drop.confirmed_lazy_mount_ids.contains(&4));
+
+        assert!(s.apply_file_drop_status(
+            drop_gen,
+            FileDropStatus::LazyMountClosed {
+                transfer_id: 4,
+                closure: LazyOfferClosure::Revoked,
+            },
+        ));
+        assert_eq!(s.notice.as_deref(), Some("On-demand share revoked"));
+        assert_eq!(s.file_drop.active_lazy_mounts, 0);
+        assert!(s.file_drop.confirmed_lazy_mount_ids.is_empty());
 
         assert!(s.apply_file_drop_status(
             drop_gen,
