@@ -3436,7 +3436,7 @@ pub(crate) fn make_pinned_viewer_file_drop_sink_with_callbacks(
 
 /// Build a [`FileDropSink`] wired to a live [`PinnedViewerHandle`], forwarding async `PIFS`
 /// outcomes (and Rung 2 lazy mount closure reasons) through `on_status`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn make_pinned_viewer_file_drop_sink_with_callback(
     handle: Weak<PinnedViewerHandle>,
     on_status: FileDropStatusCallback,
