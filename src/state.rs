@@ -495,6 +495,7 @@ pub(crate) struct StreamTelemetry {
     pub(crate) rtt_ms: f64,
     pub(crate) decode_ms: f64,
     pub(crate) gpu_ms: f64,
+    pub(crate) present_ms: f64,
     pub(crate) zero_copy: bool,
     pub(crate) used_nv12_renderer: bool,
     pub(crate) frames_rendered: u64,
@@ -525,6 +526,7 @@ impl Default for StreamTelemetry {
             rtt_ms: 0.0,
             decode_ms: 0.0,
             gpu_ms: 0.0,
+            present_ms: 0.0,
             zero_copy: false,
             used_nv12_renderer: false,
             frames_rendered: 0,
@@ -5829,6 +5831,7 @@ impl ViewerState {
                 rtt_ms: 4.1,
                 decode_ms: 2.20,
                 gpu_ms: 0.34,
+                present_ms: 0.0,
                 zero_copy: true,
                 used_nv12_renderer: true,
                 frames_rendered: 4820,
@@ -6025,6 +6028,8 @@ impl ViewerState {
         if self.telemetry.has_stats {
             let gpu = self.telemetry.gpu_ms;
             snapshot.last_gpu_ms = (gpu.is_finite() && gpu > 0.0).then_some(gpu);
+            let present = self.telemetry.present_ms;
+            snapshot.last_present_ms = (present.is_finite() && present > 0.0).then_some(present);
             snapshot.recovery = Some((self.telemetry.fec_recovered, self.telemetry.needs_keyframe));
         }
         let bins = snapshot.waterfall.len();

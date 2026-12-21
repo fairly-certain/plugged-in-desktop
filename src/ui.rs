@@ -787,7 +787,11 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
         "Recovery unavailable".into()
     };
     let recovery_line = format!("Drop events {drops} · {recovery}");
-    let timing_line = format!("GPU {} · End-to-end latency unavailable", timing(t.gpu_ms));
+    let timing_line = format!(
+        "GPU {} · Present {} · End-to-end latency unavailable",
+        timing(t.gpu_ms),
+        timing(t.present_ms)
+    );
     fn sampled_ms(us: u32) -> f64 {
         if us == 0 {
             f64::NAN
@@ -981,13 +985,14 @@ fn floating_hud_overlay(state: &ViewerState, p: Paint) -> El {
 
     let metrics_line = if t.has_stats {
         format!(
-            "{}×{} · {:.0} fps · {:.2} Mbps · Decode {} · GPU {} · FEC recovered {} · Input events {}",
+            "{}×{} · {:.0} fps · {:.2} Mbps · Decode {} · GPU {} · Present {} · FEC recovered {} · Input events {}",
             t.width,
             t.height,
             t.fps,
             t.bitrate_mbps,
             timing(t.decode_ms),
             timing(t.gpu_ms),
+            timing(t.present_ms),
             t.fec_recovered,
             state.input_events_sent
         )

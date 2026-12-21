@@ -144,6 +144,7 @@ pub(crate) struct FlightBundleSnapshot {
     pub(crate) drop_events: Option<u64>,
     pub(crate) recovery: Option<(u64, bool)>,
     pub(crate) last_gpu_ms: Option<f64>,
+    pub(crate) last_present_ms: Option<f64>,
 }
 
 impl FlightBundleSnapshot {
@@ -194,6 +195,7 @@ impl FlightBundleSnapshot {
             metrics["idle_mbps"] = Value::Null;
         }
         metrics["last_gpu_ms"] = json!(self.last_gpu_ms);
+        metrics["last_present_ms"] = json!(self.last_present_ms);
         metrics["viewer_drop_events"] = json!(self.drop_events);
         metrics["fec_recovered_frames"] = json!(self.recovery.map(|r| r.0));
         metrics["needs_keyframe"] = json!(self.recovery.map(|r| r.1));
@@ -341,6 +343,7 @@ impl WaterfallHud {
             drop_events: None,
             recovery: None,
             last_gpu_ms: None,
+            last_present_ms: None,
         }
     }
 }

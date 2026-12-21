@@ -19,8 +19,8 @@ pub mod geometry;
 pub mod recovery;
 pub mod wheel;
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use plugged_in_media::{
@@ -30,7 +30,7 @@ use plugged_in_media::{
 use plugged_in_wgpu::{GpuRenderTiming, HeadlessVideoRenderer};
 use rune_media_surface::NativeSurface;
 use rune_media_surface::native_surface::{
-    ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Transfer,
+    ByteFrame, ColorGamut, ColorInfo, Format, Matrix, PlaneRecycler, Transfer,
 };
 
 pub use crate::recovery::{
@@ -560,6 +560,131 @@ fn renderer_is_dead(renderer: &HeadlessVideoRenderer) -> bool {
     renderer.is_retired() || renderer.is_device_lost()
 }
 
+/// Maximum number of reusable `[Y, UV]` buffer pairs held in [`Nv12PlanePool`].
+const NV12_PLANE_POOL_CAPACITY: usize = 6;
+
+/// Upper bound on total capacity (`y.capacity() + uv.capacity()`) for a single recycled NV12 pair.
+/// Covers 4K NV12 with generous stride padding (~12.4 MiB packed) while dropping 8K/16K spikes so a
+/// transient huge resize cannot pin large allocations forever.
+const NV12_PLANE_POOL_MAX_PAIR_BYTES: usize = 32 * 1024 * 1024;
+
+/// Minimum per-plane byte threshold below which an oversized recycled buffer is left intact to
+/// avoid churn during small resolutions or minor resizes.
+const NV12_PLANE_RETAIN_FLOOR_BYTES: usize = 256 * 1024;
+
+/// Bounded lock-free-outside-pop/push pool of reusable CPU NV12 `[Y, UV]` plane buffers returned by
+/// Rune via [`PlaneRecycler`].
+struct Nv12PlanePool {
+    max_slots: usize,
+    max_pair_bytes: usize,
+    free: Mutex<Vec<[Vec<u8>; 2]>>,
+}
+
+impl Nv12PlanePool {
+    fn new(max_slots: usize, max_pair_bytes: usize) -> Self {
+        Self {
+            max_slots,
+            max_pair_bytes,
+            free: Mutex::new(Vec::with_capacity(max_slots)),
+        }
+    }
+
+    fn take(&self, y_len: usize, uv_len: usize) -> [Vec<u8>; 2] {
+        let y_limit = y_len.saturating_mul(4).max(NV12_PLANE_RETAIN_FLOOR_BYTES);
+        let uv_limit = uv_len.saturating_mul(4).max(NV12_PLANE_RETAIN_FLOOR_BYTES);
+        let mut pruned = Vec::new();
+        let popped = {
+            let mut free = self
+                .free
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Prune oversized idle pairs after a large downward resize so multiple unused large
+            // frames cannot remain pinned in the pool; release them outside the mutex below.
+            let mut i = 0;
+            while i < free.len() {
+                if free[i][0].capacity() > y_limit || free[i][1].capacity() > uv_limit {
+                    pruned.push(free.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            // Prefer the most recently returned pair that already fits both planes so steady-state
+            // frames reuse hot allocations without reallocating.
+            let best_fit = free
+                .iter()
+                .rposition(|[y, uv]| y.capacity() >= y_len && uv.capacity() >= uv_len);
+            match best_fit {
+                Some(idx) => Some(free.swap_remove(idx)),
+                None => free.pop(),
+            }
+        };
+        drop(pruned);
+        let [mut y, mut uv] = popped.unwrap_or_else(|| [Vec::new(), Vec::new()]);
+        y.clear();
+        uv.clear();
+        if y.capacity() < y_len {
+            y.reserve_exact(y_len);
+        }
+        if uv.capacity() < uv_len {
+            uv.reserve_exact(uv_len);
+        }
+        [y, uv]
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[cfg(test)]
+    fn peek_all_ptrs_and_caps(&self) -> Vec<[(usize, usize); 2]> {
+        self.free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|[y, uv]| {
+                [
+                    (y.as_ptr() as usize, y.capacity()),
+                    (uv.as_ptr() as usize, uv.capacity()),
+                ]
+            })
+            .collect()
+    }
+}
+
+impl Default for Nv12PlanePool {
+    fn default() -> Self {
+        Self::new(NV12_PLANE_POOL_CAPACITY, NV12_PLANE_POOL_MAX_PAIR_BYTES)
+    }
+}
+
+impl PlaneRecycler for Nv12PlanePool {
+    fn recycle(&self, mut planes: [Vec<u8>; 2]) {
+        let pair_cap = planes[0].capacity().saturating_add(planes[1].capacity());
+        if pair_cap == 0 || pair_cap > self.max_pair_bytes {
+            return;
+        }
+        planes[0].clear();
+        planes[1].clear();
+        let excess = {
+            let mut free = self
+                .free
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if free.len() < self.max_slots {
+                free.push(planes);
+                None
+            } else {
+                Some(planes)
+            }
+        };
+        drop(excess);
+    }
+}
+
 /// Stateful presenter bridging `plugged-in-media` frames + `plugged-in-wgpu::Nv12Renderer`
 /// into a Rune [`NativeSurface`].
 pub struct RuneVideoBridge {
@@ -571,6 +696,8 @@ pub struct RuneVideoBridge {
     /// Viewer generation that owns the surface. Frames stamped with an older generation are
     /// refused by [`Self::push_frame_for_generation`].
     surface_generation: u64,
+    /// Bounded pool of reusable CPU NV12 `[Y, UV]` plane buffers recycled by Rune once frames drop.
+    nv12_pool: Arc<Nv12PlanePool>,
     /// Explicit DRM modifiers rejected asynchronously by Rune's Vulkan importer, scoped to the
     /// current surface generation / compositor and expiring after [`DMABUF_REJECT_TTL`].
     #[cfg(target_os = "linux")]
@@ -600,6 +727,7 @@ impl RuneVideoBridge {
             wgpu,
             renderer_init: init_bgra_renderer,
             surface_generation: 0,
+            nv12_pool: Arc::new(Nv12PlanePool::default()),
             #[cfg(target_os = "linux")]
             dmabuf_rejects: Arc::new(DmabufRejectTracker::default()),
             #[cfg(target_os = "linux")]
@@ -1081,13 +1209,19 @@ impl RuneVideoBridge {
             return Self::push_p422_10_cpu(surface, frame);
         }
 
-        // 3. Portable CPU NV12 path -> single upload into Rune's NV12 shader.
+        // 3. Portable CPU NV12 path -> single upload into Rune's NV12 shader using pooled buffers.
         let fmt = match frame.matrix {
             ColorMatrix::Bt709Full => Format::Nv12Full,
             ColorMatrix::Bt709Video => Format::Nv12Video,
         };
-        let (y_out, uv_out) = frame
-            .with_nv12_planes(|p| copy_nv12_planes(p, frame.width, frame.height))
+        let pool = Arc::clone(&self.nv12_pool);
+        let [y_out, uv_out] = frame
+            .with_nv12_planes(|p| {
+                let dims = validate_nv12_planes(p, frame.width, frame.height)?;
+                let [mut y_out, mut uv_out] = pool.take(dims.y_out_len, dims.uv_out_len);
+                write_nv12_planes_into(p, dims, &mut y_out, &mut uv_out);
+                Ok::<_, String>([y_out, uv_out])
+            })
             .map_err(|e| format!("extract NV12 planes: {e}"))??;
 
         let bf = ByteFrame {
@@ -1097,7 +1231,7 @@ impl RuneVideoBridge {
             color: color_info_for_frame(frame),
             planes: [y_out, uv_out],
         };
-        surface.push_bytes(bf, u64::from(frame.frame_id))?;
+        surface.push_bytes_with_recycler(bf, u64::from(frame.frame_id), pool)?;
         Ok(SurfacePushResult {
             used_zero_copy: false,
             used_nv12_renderer: false,
@@ -1144,14 +1278,23 @@ impl RuneVideoBridge {
     }
 }
 
-/// Validate and copy 8-bit 4:2:0 NV12 planes into tightly packed Y and interleaved UV buffers.
-/// Returns an explicit error instead of panicking on zero/odd dimensions, mismatched backing size,
-/// strides shorter than `width`, truncated planes, or arithmetic overflow.
-fn copy_nv12_planes(
+#[derive(Clone, Copy, Debug)]
+struct ValidatedNv12Copy {
+    w: usize,
+    h: usize,
+    uv_h: usize,
+    y_out_len: usize,
+    uv_out_len: usize,
+}
+
+/// Validate 8-bit 4:2:0 NV12 plane descriptors and output byte lengths before allocating or
+/// pulling pooled buffers. Returns an explicit error instead of panicking on zero/odd dimensions,
+/// mismatched backing size, strides shorter than `width`, truncated planes, or arithmetic overflow.
+fn validate_nv12_planes(
     p: Nv12PlanesRef<'_>,
     frame_width: u32,
     frame_height: u32,
-) -> Result<(Vec<u8>, Vec<u8>), String> {
+) -> Result<ValidatedNv12Copy, String> {
     if p.width != frame_width || p.height != frame_height {
         return Err(format!(
             "NV12 backing is {}x{} but the frame is {}x{}",
@@ -1201,27 +1344,60 @@ fn copy_nv12_planes(
             p.uv_plane.len()
         ));
     }
+    Ok(ValidatedNv12Copy {
+        w,
+        h,
+        uv_h,
+        y_out_len,
+        uv_out_len,
+    })
+}
 
-    let y_out = if p.y_stride == w {
-        p.y_plane[..y_out_len].to_vec()
+/// Copy validated 8-bit 4:2:0 NV12 planes into caller-supplied destination buffers without
+/// reallocating when their capacities already cover `y_out_len` and `uv_out_len`.
+fn write_nv12_planes_into(
+    p: Nv12PlanesRef<'_>,
+    dims: ValidatedNv12Copy,
+    y_out: &mut Vec<u8>,
+    uv_out: &mut Vec<u8>,
+) {
+    y_out.clear();
+    if y_out.capacity() < dims.y_out_len {
+        y_out.reserve_exact(dims.y_out_len);
+    }
+    if p.y_stride == dims.w {
+        y_out.extend_from_slice(&p.y_plane[..dims.y_out_len]);
     } else {
-        let mut out = Vec::with_capacity(y_out_len);
-        for row in 0..h {
+        for row in 0..dims.h {
             let start = row * p.y_stride;
-            out.extend_from_slice(&p.y_plane[start..start + w]);
+            y_out.extend_from_slice(&p.y_plane[start..start + dims.w]);
         }
-        out
-    };
-    let uv_out = if p.uv_stride == w {
-        p.uv_plane[..uv_out_len].to_vec()
+    }
+    uv_out.clear();
+    if uv_out.capacity() < dims.uv_out_len {
+        uv_out.reserve_exact(dims.uv_out_len);
+    }
+    if p.uv_stride == dims.w {
+        uv_out.extend_from_slice(&p.uv_plane[..dims.uv_out_len]);
     } else {
-        let mut out = Vec::with_capacity(uv_out_len);
-        for row in 0..uv_h {
+        for row in 0..dims.uv_h {
             let start = row * p.uv_stride;
-            out.extend_from_slice(&p.uv_plane[start..start + w]);
+            uv_out.extend_from_slice(&p.uv_plane[start..start + dims.w]);
         }
-        out
-    };
+    }
+}
+
+/// Validate and copy 8-bit 4:2:0 NV12 planes into tightly packed Y and interleaved UV buffers.
+#[cfg(test)]
+fn copy_nv12_planes(
+    p: Nv12PlanesRef<'_>,
+    frame_width: u32,
+    frame_height: u32,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let dims = validate_nv12_planes(p, frame_width, frame_height)?;
+    let mut y_out = Vec::with_capacity(dims.y_out_len);
+    let mut uv_out = Vec::with_capacity(dims.uv_out_len);
+    write_nv12_planes_into(p, dims, &mut y_out, &mut uv_out);
     Ok((y_out, uv_out))
 }
 
@@ -2561,5 +2737,124 @@ mod tests {
             Some(1),
             "bad NV12 frames must not present"
         );
+    }
+
+    #[test]
+    fn cpu_nv12_plane_pool_reuses_buffers_in_steady_state_and_handles_resizes() {
+        let make_frame = |id: u32, w: u32, h: u32| {
+            let (nv12, _) = generate_test_card_with_format(w, h, id, PixelFormat::Nv12);
+            VideoFrame {
+                frame_id: id,
+                width: w,
+                height: h,
+                pixel_format: PixelFormat::Nv12,
+                matrix: ColorMatrix::Bt709Full,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::CpuNv12(nv12),
+            }
+        };
+
+        let surface = NativeSurface::new();
+        let mut bridge = RuneVideoBridge::without_wgpu();
+        let y_small = 320 * 240;
+        let uv_small = 320 * 120;
+
+        // Warm-up: frame 1 allocates pair A, frame 2 allocates pair B and recycles pair A.
+        bridge
+            .push_frame(&surface, &make_frame(1, 320, 240))
+            .expect("frame 1");
+        assert_eq!(bridge.nv12_pool.len(), 0);
+        bridge
+            .push_frame(&surface, &make_frame(2, 320, 240))
+            .expect("frame 2");
+        assert_eq!(bridge.nv12_pool.len(), 1);
+        let pair_a = bridge.nv12_pool.peek_all_ptrs_and_caps()[0];
+        assert_eq!(pair_a[0].1, y_small);
+        assert_eq!(pair_a[1].1, uv_small);
+
+        // Frame 3 pops pair A and recycles pair B.
+        bridge
+            .push_frame(&surface, &make_frame(3, 320, 240))
+            .expect("frame 3");
+        assert_eq!(bridge.nv12_pool.len(), 1);
+        let pair_b = bridge.nv12_pool.peek_all_ptrs_and_caps()[0];
+        assert_eq!(pair_b[0].1, y_small);
+        assert_eq!(pair_b[1].1, uv_small);
+
+        // Steady state: pairs A and B alternate with exact same pointers and capacities.
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(pair_a);
+        seen.insert(pair_b);
+        for id in 4..=12 {
+            bridge
+                .push_frame(&surface, &make_frame(id, 320, 240))
+                .expect("steady frame");
+            assert_eq!(bridge.nv12_pool.len(), 1);
+            let recycled = bridge.nv12_pool.peek_all_ptrs_and_caps()[0];
+            assert!(
+                seen.contains(&recycled),
+                "steady-state frame {id} must reuse warmed buffer pointer (got {recycled:?}, known {seen:?})"
+            );
+            assert_eq!(recycled[0].1, y_small);
+            assert_eq!(recycled[1].1, uv_small);
+        }
+
+        // Grow to a larger resolution (1280x720): buffers grow cleanly and settle into reuse.
+        let y_hd = 1280 * 720;
+        let uv_hd = 1280 * 360;
+        bridge
+            .push_frame(&surface, &make_frame(13, 1280, 720))
+            .expect("hd frame 1");
+        bridge
+            .push_frame(&surface, &make_frame(14, 1280, 720))
+            .expect("hd frame 2");
+        let hd_pair = bridge.nv12_pool.peek_all_ptrs_and_caps()[0];
+        assert_eq!(hd_pair[0].1, y_hd);
+        assert_eq!(hd_pair[1].1, uv_hd);
+
+        // Shrink dramatically (320x240): oversized HD buffers are shed rather than retained forever.
+        bridge
+            .push_frame(&surface, &make_frame(15, 320, 240))
+            .expect("small frame 1");
+        bridge
+            .push_frame(&surface, &make_frame(16, 320, 240))
+            .expect("small frame 2");
+        let small_pair = bridge.nv12_pool.peek_all_ptrs_and_caps()[0];
+        assert_eq!(small_pair[0].1, y_small);
+        assert_eq!(small_pair[1].1, uv_small);
+
+        // Dropping the surface returns the final held pair into the pool cleanly.
+        drop(surface);
+        assert_eq!(bridge.nv12_pool.len(), 2);
+
+        // Oversized buffer above the byte cap is dropped immediately on recycle.
+        let pool = Nv12PlanePool::new(2, 1024);
+        pool.recycle([Vec::with_capacity(2048), Vec::with_capacity(64)]);
+        assert_eq!(pool.len(), 0, "oversized pair must not be retained");
+
+        // Pool stays bounded at max_slots.
+        for _ in 0..5 {
+            pool.recycle([Vec::with_capacity(256), Vec::with_capacity(128)]);
+        }
+        assert_eq!(pool.len(), 2, "pool must stay bounded at max_slots");
+
+        // Downsizing prunes ALL oversized idle pairs (not just the selected slot).
+        let multi_pool = Nv12PlanePool::new(6, 32 * 1024 * 1024);
+        let large_y = 3840 * 2160;
+        let large_uv = 3840 * 1080;
+        for _ in 0..5 {
+            multi_pool.recycle([Vec::with_capacity(large_y), Vec::with_capacity(large_uv)]);
+        }
+        assert_eq!(multi_pool.len(), 5);
+        let [small_y, small_uv] = multi_pool.take(320 * 240, 320 * 120);
+        assert_eq!(
+            multi_pool.len(),
+            0,
+            "all 5 oversized idle pairs must be pruned when downsizing"
+        );
+        assert_eq!(small_y.capacity(), 320 * 240);
+        assert_eq!(small_uv.capacity(), 320 * 120);
     }
 }

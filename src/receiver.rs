@@ -168,7 +168,7 @@ impl RuneScreenShareHost {
                 {
                     let lag = u64::try_from(done.elapsed().as_micros()).unwrap_or(0);
                     let at = plugged_in_media::now_monotonic_us().saturating_sub(lag);
-                    let confirm = host.frames().complete(id, timing.submitted_at, at);
+                    let confirm = host.frames().complete(id, timing.submitted_at, done, at);
                     if let Some(confirm) = confirm {
                         confirm.deliver();
                     }
@@ -503,10 +503,21 @@ fn stats_update_with_confirmations(
         if !scope.is_current() {
             return false;
         }
+        let prev_present = timing_bucket(st.telemetry.present_ms);
         st.telemetry.gpu_confirmed_frames = confirmations.session_completed;
         st.telemetry.recovery_epoch = confirmations.recovery_epoch;
         st.telemetry.recovery_confirmed_frames = confirmations.recovery_completed;
-        apply_stats_update_with_push_errors(st, &scope, stats, pending_rtt_ms, push_errors)
+        st.telemetry.present_ms = confirmations.last_present_us as f64 / 1000.0;
+        let changed =
+            apply_stats_update_with_push_errors(st, &scope, stats, pending_rtt_ms, push_errors);
+        let present_changed = prev_present != timing_bucket(st.telemetry.present_ms)
+            && st.tab == ShellTab::Viewer
+            && !matches!(
+                st.status,
+                ConnectionStatus::Waiting | ConnectionStatus::Disconnected
+            )
+            && (st.show_hud || st.waterfall.visible);
+        changed || present_changed
     }
 }
 
@@ -692,6 +703,7 @@ pub(crate) fn disconnect_update_with_confirmations(
             st.telemetry.gpu_confirmed_frames = c.session_completed;
             st.telemetry.recovery_epoch = c.recovery_epoch;
             st.telemetry.recovery_confirmed_frames = c.recovery_completed;
+            st.telemetry.present_ms = c.last_present_us as f64 / 1000.0;
         }
         let dismissed = st.reconnect.is_dismissed();
         let prev_peer = st.seat_viewer.as_ref().map(|v| v.host_label.clone());
@@ -773,6 +785,7 @@ pub(crate) fn peer_connected_update(
         st.telemetry.gpu_confirmed_frames = 0;
         st.telemetry.recovery_epoch = 0;
         st.telemetry.recovery_confirmed_frames = 0;
+        st.telemetry.present_ms = 0.0;
         st.last_disconnect_summary = None;
         st.note_connected_for_scope(&scope);
         true
