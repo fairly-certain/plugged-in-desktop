@@ -1,9 +1,11 @@
 //! CPU colour conversion for frames that have no GPU renderer available.
 //!
 //! [`p422_10_to_bgra`] converts 10-bit 4:2:2 biplanar `P422_10` (`'xf22'` / `P210`, 10 bits in
-//! the MSBs of each native-endian `u16`) into packed BGRA8 for `NativeSurface::push_bytes`. It
-//! mirrors `plugged_in_media::nv12_to_rgba_bt709`, validates every dimension, stride and plane
-//! length up front, and never indexes outside the planes.
+//! the MSBs of each native-endian `u16`), [`p010_to_bgra`] converts 10-bit 4:2:0 biplanar `P010`
+//! (`'xf20'` / `P010_10LE`, 10 bits in the MSBs of each native-endian `u16`), and
+//! [`p444_8_to_bgra`] converts 8-bit 4:4:4 biplanar `P444_8` (`'444f'`) into packed BGRA8 for
+//! `NativeSurface::push_bytes`. They mirror `plugged_in_media::nv12_to_rgba_bt709`, validate every
+//! dimension, stride and plane length up front, and never index outside the planes.
 
 use std::sync::{Mutex, OnceLock, mpsc};
 
@@ -72,7 +74,19 @@ struct PlaneLayout {
 #[derive(Clone, Copy)]
 enum StripeFormat {
     P422_10 { full: bool },
+    P010 { full: bool },
     P444_8 { full: bool },
+}
+
+impl StripeFormat {
+    /// Output luma rows sharing one chroma row (`2` for 4:2:0 `P010`, `1` for 4:2:2 and 4:4:4).
+    #[inline]
+    const fn rows_per_uv(self) -> usize {
+        match self {
+            Self::P010 { .. } => 2,
+            Self::P422_10 { .. } | Self::P444_8 { .. } => 1,
+        }
+    }
 }
 
 #[inline]
@@ -89,6 +103,12 @@ fn dispatch_stripe(
         }
         StripeFormat::P422_10 { full: false } => {
             convert_p422_10_stripe::<false>(layout, y_stripe, uv_stripe, out_stripe);
+        }
+        StripeFormat::P010 { full: true } => {
+            convert_p010_stripe::<true>(layout, y_stripe, uv_stripe, out_stripe);
+        }
+        StripeFormat::P010 { full: false } => {
+            convert_p010_stripe::<false>(layout, y_stripe, uv_stripe, out_stripe);
         }
         StripeFormat::P444_8 { full: true } => {
             convert_p444_8_stripe::<true>(layout, y_stripe, uv_stripe, out_stripe);
@@ -215,9 +235,10 @@ struct InFlightStripe<'a> {
 
 /// Run `format` across `height` output rows, splitting into horizontal stripes across a bounded
 /// reusable worker pool when the frame is large enough and more than one core is available.
-/// Falls back cleanly to single-threaded execution if thread creation failed, the pool is busy,
-/// or a worker channel disconnects. The caller has already validated that `y_plane` and
-/// `uv_plane` hold at least `height` rows at their respective strides.
+/// For 4:2:0 `P010`, stripe boundaries are aligned to even row counts so each chroma row stays
+/// paired with both of its luma rows. Falls back cleanly to single-threaded execution if thread
+/// creation failed, the pool is busy, or a worker channel disconnects. The caller has already
+/// validated that `y_plane` and `uv_plane` hold the required rows at their respective strides.
 fn run_row_stripes(
     format: StripeFormat,
     width: usize,
@@ -244,7 +265,11 @@ fn run_row_stripes(
     }
 
     let effective_threads = worker_count + 1;
-    let stripe_rows = height.div_ceil(effective_threads);
+    let rows_per_uv = format.rows_per_uv();
+    let stripe_rows = (height / rows_per_uv)
+        .div_ceil(effective_threads)
+        .max(1)
+        .saturating_mul(rows_per_uv);
     let mut y_rem = y_plane;
     let mut uv_rem = uv_plane;
     let mut out_rem = out;
@@ -268,7 +293,8 @@ fn run_row_stripes(
         let uv_stripe = if is_last {
             uv_rem
         } else {
-            let (head, tail) = uv_rem.split_at(rows_this * layout.uv_stride);
+            let uv_rows_this = rows_this / rows_per_uv;
+            let (head, tail) = uv_rem.split_at(uv_rows_this * layout.uv_stride);
             uv_rem = tail;
             head
         };
@@ -414,6 +440,125 @@ fn convert_p422_10_stripe<const FULL: bool>(
                     round_clamp_u8::<FIX_SHIFT>(y1 + blue, FIX_HALF),
                     round_clamp_u8::<FIX_SHIFT>(y1 + green, FIX_HALF),
                     round_clamp_u8::<FIX_SHIFT>(y1 + red, FIX_HALF),
+                    255,
+                ];
+            }
+        }
+    }
+}
+
+#[inline]
+fn convert_p010_stripe<const FULL: bool>(
+    layout: PlaneLayout,
+    y_stripe: &[u8],
+    uv_stripe: &[u8],
+    out_stripe: &mut [u8],
+) {
+    let mut y_rows = y_stripe.chunks(layout.y_stride);
+    let mut out_rows = out_stripe.chunks_exact_mut(layout.out_row_bytes);
+    for uv_row in uv_stripe.chunks(layout.uv_stride) {
+        let (Some(y_row0), Some(y_row1), Some(out_row0), Some(out_row1)) = (
+            y_rows.next(),
+            y_rows.next(),
+            out_rows.next(),
+            out_rows.next(),
+        ) else {
+            return;
+        };
+        let (Some(y_row0), Some(y_row1), Some(uv_row)) = (
+            y_row0.get(..layout.y_row_bytes),
+            y_row1.get(..layout.y_row_bytes),
+            uv_row.get(..layout.uv_row_bytes),
+        ) else {
+            return;
+        };
+        // One step is a 2x2 pixel block sharing one CbCr pair.
+        let blocks = y_row0
+            .as_chunks::<{ 2 * SAMPLE_BYTES }>()
+            .0
+            .iter()
+            .zip(y_row1.as_chunks::<{ 2 * SAMPLE_BYTES }>().0.iter())
+            .zip(uv_row.as_chunks::<{ 2 * SAMPLE_BYTES }>().0.iter())
+            .zip(
+                out_row0
+                    .as_chunks_mut::<{ 2 * BGRA_BYTES }>()
+                    .0
+                    .iter_mut()
+                    .zip(out_row1.as_chunks_mut::<{ 2 * BGRA_BYTES }>().0.iter_mut()),
+            );
+        if FULL {
+            for (
+                ((&[y00a, y00b, y10a, y10b], &[y01a, y01b, y11a, y11b]), &[ua, ub, va, vb]),
+                (out0, out1),
+            ) in blocks
+            {
+                let u = i32::from(u16::from_ne_bytes([ua, ub])) - 32_768;
+                let v = i32::from(u16::from_ne_bytes([va, vb])) - 32_768;
+                let red = P422_FULL_KRV * v;
+                let green = -P422_FULL_KGU * u - P422_FULL_KGV * v;
+                let blue = P422_FULL_KBU * u;
+                let y00 = i32::from(u16::from_ne_bytes([y00a, y00b])) * P422_FULL_KY;
+                let y10 = i32::from(u16::from_ne_bytes([y10a, y10b])) * P422_FULL_KY;
+                let y01 = i32::from(u16::from_ne_bytes([y01a, y01b])) * P422_FULL_KY;
+                let y11 = i32::from(u16::from_ne_bytes([y11a, y11b])) * P422_FULL_KY;
+                *out0 = [
+                    round_clamp_u8::<P422_FULL_SHIFT>(y00 + blue, P422_FULL_HALF),
+                    round_clamp_u8::<P422_FULL_SHIFT>(y00 + green, P422_FULL_HALF),
+                    round_clamp_u8::<P422_FULL_SHIFT>(y00 + red, P422_FULL_HALF),
+                    255,
+                    round_clamp_u8::<P422_FULL_SHIFT>(y10 + blue, P422_FULL_HALF),
+                    round_clamp_u8::<P422_FULL_SHIFT>(y10 + green, P422_FULL_HALF),
+                    round_clamp_u8::<P422_FULL_SHIFT>(y10 + red, P422_FULL_HALF),
+                    255,
+                ];
+                *out1 = [
+                    round_clamp_u8::<P422_FULL_SHIFT>(y01 + blue, P422_FULL_HALF),
+                    round_clamp_u8::<P422_FULL_SHIFT>(y01 + green, P422_FULL_HALF),
+                    round_clamp_u8::<P422_FULL_SHIFT>(y01 + red, P422_FULL_HALF),
+                    255,
+                    round_clamp_u8::<P422_FULL_SHIFT>(y11 + blue, P422_FULL_HALF),
+                    round_clamp_u8::<P422_FULL_SHIFT>(y11 + green, P422_FULL_HALF),
+                    round_clamp_u8::<P422_FULL_SHIFT>(y11 + red, P422_FULL_HALF),
+                    255,
+                ];
+            }
+        } else {
+            for (
+                ((&[y00a, y00b, y10a, y10b], &[y01a, y01b, y11a, y11b]), &[ua, ub, va, vb]),
+                (out0, out1),
+            ) in blocks
+            {
+                let u = i32::from(u16::from_ne_bytes([ua, ub]) >> 6) - 512;
+                let v = i32::from(u16::from_ne_bytes([va, vb]) >> 6) - 512;
+                let red = P422_VIDEO_KRV * v;
+                let green = -P422_VIDEO_KGU * u - P422_VIDEO_KGV * v;
+                let blue = P422_VIDEO_KBU * u;
+                let y00 = (i32::from(u16::from_ne_bytes([y00a, y00b]) >> 6) - 64).clamp(0, 876)
+                    * P422_VIDEO_KY;
+                let y10 = (i32::from(u16::from_ne_bytes([y10a, y10b]) >> 6) - 64).clamp(0, 876)
+                    * P422_VIDEO_KY;
+                let y01 = (i32::from(u16::from_ne_bytes([y01a, y01b]) >> 6) - 64).clamp(0, 876)
+                    * P422_VIDEO_KY;
+                let y11 = (i32::from(u16::from_ne_bytes([y11a, y11b]) >> 6) - 64).clamp(0, 876)
+                    * P422_VIDEO_KY;
+                *out0 = [
+                    round_clamp_u8::<FIX_SHIFT>(y00 + blue, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(y00 + green, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(y00 + red, FIX_HALF),
+                    255,
+                    round_clamp_u8::<FIX_SHIFT>(y10 + blue, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(y10 + green, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(y10 + red, FIX_HALF),
+                    255,
+                ];
+                *out1 = [
+                    round_clamp_u8::<FIX_SHIFT>(y01 + blue, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(y01 + green, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(y01 + red, FIX_HALF),
+                    255,
+                    round_clamp_u8::<FIX_SHIFT>(y11 + blue, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(y11 + green, FIX_HALF),
+                    round_clamp_u8::<FIX_SHIFT>(y11 + red, FIX_HALF),
                     255,
                 ];
             }
@@ -568,6 +713,93 @@ pub(crate) fn p422_10_to_bgra(planes: Nv12PlanesRef<'_>) -> Result<Vec<u8>, Stri
         &mut out,
     );
     Ok(out)
+}
+
+/// Convert 10-bit 4:2:0 biplanar `P010` (`'xf20'` / `P010_10LE`, 10 bits in the MSBs of each
+/// native-endian `u16`) planes into tightly packed BGRA8 (`width * height * 4` bytes, alpha 255)
+/// written into `out`, using the BT.709 full-range or video-range matrix in `planes.matrix`.
+///
+/// Returns an error without panicking or modifying `out` for a non-`P010` format, zero or odd
+/// dimensions, strides shorter than one row, or planes shorter than the dimensions require.
+pub(crate) fn p010_to_bgra(planes: Nv12PlanesRef<'_>, out: &mut Vec<u8>) -> Result<(), String> {
+    if planes.pixel_format != PixelFormat::P010 {
+        return Err(format!(
+            "P010 CPU conversion got {:?} planes",
+            planes.pixel_format
+        ));
+    }
+    let width = usize::try_from(planes.width)
+        .map_err(|_| format!("P010 width {} exceeds usize", planes.width))?;
+    let height = usize::try_from(planes.height)
+        .map_err(|_| format!("P010 height {} exceeds usize", planes.height))?;
+    if width == 0 || height == 0 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+        return Err(format!(
+            "P010 CPU conversion requires positive even dimensions, got {}x{}",
+            planes.width, planes.height
+        ));
+    }
+    // Y: `width` u16 samples per row. CbCr: `width / 2` interleaved pairs of u16 per row (`width * 2` bytes).
+    let row_bytes = width.checked_mul(SAMPLE_BYTES).ok_or_else(|| {
+        format!(
+            "P010 row size overflows for {}x{}",
+            planes.width, planes.height
+        )
+    })?;
+    let uv_height = height / 2;
+    if planes.y_stride < row_bytes || planes.uv_stride < row_bytes {
+        return Err(format!(
+            "P010 strides (Y {}, CbCr {}) are shorter than one {row_bytes}-byte row",
+            planes.y_stride, planes.uv_stride
+        ));
+    }
+    let y_needed = required_plane_len(height, planes.y_stride, row_bytes);
+    let uv_needed = required_plane_len(uv_height, planes.uv_stride, row_bytes);
+    let (Some(y_needed), Some(uv_needed)) = (y_needed, uv_needed) else {
+        return Err(format!(
+            "P010 plane size overflows for {}x{}",
+            planes.width, planes.height
+        ));
+    };
+    if planes.y_plane.len() < y_needed || planes.uv_plane.len() < uv_needed {
+        return Err(format!(
+            "P010 planes are truncated for {}x{}: Y {} of {y_needed} bytes, CbCr {} of {uv_needed} bytes",
+            planes.width,
+            planes.height,
+            planes.y_plane.len(),
+            planes.uv_plane.len()
+        ));
+    }
+    let out_row_bytes = width.checked_mul(BGRA_BYTES);
+    let out_len = out_row_bytes.and_then(|row| row.checked_mul(height));
+    let (Some(out_row_bytes), Some(out_len)) = (out_row_bytes, out_len) else {
+        return Err(format!(
+            "P010 BGRA output size overflows for {}x{}",
+            planes.width, planes.height
+        ));
+    };
+
+    out.clear();
+    out.resize(out_len, 0);
+    let layout = PlaneLayout {
+        y_stride: planes.y_stride,
+        uv_stride: planes.uv_stride,
+        y_row_bytes: row_bytes,
+        uv_row_bytes: row_bytes,
+        out_row_bytes,
+    };
+    let format = StripeFormat::P010 {
+        full: matches!(planes.matrix, ColorMatrix::Bt709Full),
+    };
+    run_row_stripes(
+        format,
+        width,
+        height,
+        layout,
+        planes.y_plane,
+        planes.uv_plane,
+        out,
+    );
+    Ok(())
 }
 
 /// Convert 8-bit 4:4:4 biplanar `P444_8` (`'444f'`) planes to tightly packed BGRA8
@@ -1239,5 +1471,364 @@ mod tests {
         assert_eq!(p422_10_to_bgra(narrow).expect("2x256").len(), 2 * 256 * 4);
         let after_narrow = lock_pool_for_test().dispatched_jobs;
         assert_eq!(after_narrow, after_second.1, "2x256 must run serially");
+    }
+
+    fn solid_p010(
+        width: u32,
+        height: u32,
+        matrix: ColorMatrix,
+        (y, cb, cr): (u16, u16, u16),
+    ) -> Nv12Buffer {
+        let mut buf = Nv12Buffer::with_format(width, height, PixelFormat::P010, matrix);
+        for sample in buf.y_plane.as_chunks_mut::<2>().0 {
+            *sample = (y << 6).to_ne_bytes();
+        }
+        for pair in buf.uv_plane.as_chunks_mut::<4>().0 {
+            pair[..2].copy_from_slice(&(cb << 6).to_ne_bytes());
+            pair[2..].copy_from_slice(&(cr << 6).to_ne_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn p010_full_and_video_range_endpoints_and_primaries_convert_accurately() {
+        let mut out = Vec::new();
+        let white = solid_p010(4, 4, ColorMatrix::Bt709Full, (1023, 512, 512));
+        p010_to_bgra(white.planes(), &mut out).expect("P010 full white");
+        assert_eq!(out.len(), 4 * 4 * 4);
+        assert_all_pixels(&out, [255, 255, 255, 255]);
+
+        let black = solid_p010(4, 4, ColorMatrix::Bt709Full, (0, 512, 512));
+        p010_to_bgra(black.planes(), &mut out).expect("P010 full black");
+        assert_all_pixels(&out, [0, 0, 0, 255]);
+
+        let grey = solid_p010(4, 4, ColorMatrix::Bt709Full, (512, 512, 512));
+        p010_to_bgra(grey.planes(), &mut out).expect("P010 full grey");
+        assert_all_pixels(&out, [128, 128, 128, 255]);
+
+        let vid_white = solid_p010(2, 2, ColorMatrix::Bt709Video, (940, 512, 512));
+        p010_to_bgra(vid_white.planes(), &mut out).expect("P010 video white");
+        assert_all_pixels(&out, [255, 255, 255, 255]);
+
+        let vid_black = solid_p010(2, 2, ColorMatrix::Bt709Video, (64, 512, 512));
+        p010_to_bgra(vid_black.planes(), &mut out).expect("P010 video black");
+        assert_all_pixels(&out, [0, 0, 0, 255]);
+
+        let sub_black = solid_p010(2, 2, ColorMatrix::Bt709Video, (0, 512, 512));
+        p010_to_bgra(sub_black.planes(), &mut out).expect("P010 video sub-black");
+        assert_all_pixels(&out, [0, 0, 0, 255]);
+
+        let super_white = solid_p010(2, 2, ColorMatrix::Bt709Video, (1023, 512, 512));
+        p010_to_bgra(super_white.planes(), &mut out).expect("P010 video super-white");
+        assert_all_pixels(&out, [255, 255, 255, 255]);
+
+        // Same 940 code read as full range is not white: matrix is honoured.
+        let full_940 = solid_p010(2, 2, ColorMatrix::Bt709Full, (940, 512, 512));
+        p010_to_bgra(full_940.planes(), &mut out).expect("P010 full 940");
+        assert_eq!(out[..4], [234u8, 234, 234, 255]);
+
+        // Verify BT.709 primaries land in B, G, R, A channel order.
+        for (rgb, name) in [
+            ([255u8, 0, 0], "red"),
+            ([0, 255, 0], "green"),
+            ([0, 0, 255], "blue"),
+        ] {
+            let rgba: Vec<u8> = (0..4 * 4)
+                .flat_map(|_| [rgb[0], rgb[1], rgb[2], 255])
+                .collect();
+            let buf = plugged_in_media::pattern::rgba_to_p010_bt709_full(&rgba, 4, 4);
+            p010_to_bgra(buf.planes(), &mut out).expect(name);
+            for &pixel in out.as_chunks::<4>().0 {
+                assert!(pixel[2].abs_diff(rgb[0]) <= 2, "{name} R {pixel:?}");
+                assert!(pixel[1].abs_diff(rgb[1]) <= 2, "{name} G {pixel:?}");
+                assert!(pixel[0].abs_diff(rgb[2]) <= 2, "{name} B {pixel:?}");
+                assert_eq!(pixel[3], 255);
+            }
+        }
+    }
+
+    #[test]
+    fn p010_matches_float_and_media_reference_across_odd_stripe_and_padded_layouts() {
+        let (card, _) = generate_test_card_with_format(320, 240, 9, PixelFormat::P010);
+        let mut tight = Vec::new();
+        for matrix in [ColorMatrix::Bt709Full, ColorMatrix::Bt709Video] {
+            let planes = Nv12PlanesRef {
+                matrix,
+                ..card.planes()
+            };
+            p010_to_bgra(planes, &mut tight).expect("P010 test card");
+            let reference = nv12_to_rgba_bt709(planes);
+            assert_eq!(tight.len(), reference.len());
+            for (&ours, &theirs) in tight
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(reference.as_chunks::<4>().0.iter())
+            {
+                assert!(ours[0].abs_diff(theirs[2]) <= 1, "B {ours:?} vs {theirs:?}");
+                assert!(ours[1].abs_diff(theirs[1]) <= 1, "G {ours:?} vs {theirs:?}");
+                assert!(ours[2].abs_diff(theirs[0]) <= 1, "R {ours:?} vs {theirs:?}");
+                assert_eq!(ours[3], 255);
+            }
+        }
+
+        // Re-pack with padded strides (different Y vs UV padding) and an exact unpadded final row.
+        p010_to_bgra(card.planes(), &mut tight).expect("tight P010");
+        let row_bytes = card.y_stride;
+        let repack = |plane: &[u8], pad: usize| {
+            let mut out = Vec::new();
+            let mut rows = plane.chunks_exact(row_bytes).peekable();
+            while let Some(row) = rows.next() {
+                out.extend_from_slice(row);
+                if rows.peek().is_some() {
+                    out.extend(std::iter::repeat_n(0xCD, pad));
+                }
+            }
+            out
+        };
+        let y_pad = 6usize;
+        let uv_pad = 10usize;
+        let y_padded = repack(&card.y_plane, y_pad);
+        let uv_padded = repack(&card.uv_plane, uv_pad);
+        let mut padded = Vec::new();
+        p010_to_bgra(
+            Nv12PlanesRef {
+                y_plane: &y_padded,
+                y_stride: row_bytes + y_pad,
+                uv_plane: &uv_padded,
+                uv_stride: row_bytes + uv_pad,
+                ..card.planes()
+            },
+            &mut padded,
+        )
+        .expect("padded P010");
+        assert_eq!(padded, tight);
+
+        // Compare against scalar float reference across small, odd-stripe-count, and parallel frames.
+        for (width, height) in [(2u32, 2u32), (6, 6), (320, 258), (512, 514)] {
+            let w = width as usize;
+            let h = height as usize;
+            let row_bytes = w * 2;
+            let uv_h = h / 2;
+            let mut y_plane = vec![0u8; row_bytes * h];
+            let mut uv_plane = vec![0u8; row_bytes * uv_h];
+            for row in 0..h {
+                for x in 0..w {
+                    let y10 = ((row * 37 + x * 19) % 1024) as u16;
+                    let idx = row * row_bytes + x * 2;
+                    y_plane[idx..idx + 2].copy_from_slice(&(y10 << 6).to_ne_bytes());
+                }
+            }
+            for cy in 0..uv_h {
+                for x in (0..w).step_by(2) {
+                    let u10 = ((cy * 53 + x * 29) % 1024) as u16;
+                    let v10 = ((cy * 41 + x * 67) % 1024) as u16;
+                    let idx = cy * row_bytes + x * 2;
+                    uv_plane[idx..idx + 2].copy_from_slice(&(u10 << 6).to_ne_bytes());
+                    uv_plane[idx + 2..idx + 4].copy_from_slice(&(v10 << 6).to_ne_bytes());
+                }
+            }
+            for matrix in [ColorMatrix::Bt709Full, ColorMatrix::Bt709Video] {
+                let planes = Nv12PlanesRef {
+                    width,
+                    height,
+                    y_plane: &y_plane,
+                    y_stride: row_bytes,
+                    uv_plane: &uv_plane,
+                    uv_stride: row_bytes,
+                    pixel_format: PixelFormat::P010,
+                    matrix,
+                };
+                let mut bgra = Vec::new();
+                p010_to_bgra(planes, &mut bgra).expect("P010 fixed-point");
+                assert_eq!(bgra.len(), w * h * 4);
+                let mut max_diff = 0u8;
+                for row in 0..h {
+                    let y_row = &y_plane[row * row_bytes..];
+                    let uv_row = &uv_plane[(row / 2) * row_bytes..];
+                    let out_row = &bgra[row * w * 4..];
+                    for x in (0..w).step_by(2) {
+                        let u = u16::from_ne_bytes([uv_row[x * 2], uv_row[x * 2 + 1]]);
+                        let v = u16::from_ne_bytes([uv_row[x * 2 + 2], uv_row[x * 2 + 3]]);
+                        for dx in 0..2 {
+                            let y =
+                                u16::from_ne_bytes([y_row[(x + dx) * 2], y_row[(x + dx) * 2 + 1]]);
+                            let expected = ref_p422_10_pixel(y, u, v, matrix);
+                            let px = &out_row[(x + dx) * 4..(x + dx) * 4 + 4];
+                            for c in 0..4 {
+                                max_diff = max_diff.max(px[c].abs_diff(expected[c]));
+                            }
+                            assert_eq!(px[3], 255);
+                        }
+                    }
+                }
+                assert!(
+                    max_diff <= 1,
+                    "P010 {matrix:?} {width}x{height} max diff {max_diff} > 1"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn p010_parallel_pool_matches_serial_with_even_chroma_stripe_splits() {
+        let width = 512u32;
+        let height = 514u32; // Not divisible by common thread counts, tests even-row split!
+        let w = width as usize;
+        let h = height as usize;
+        let row_bytes = w * 2;
+        let uv_h = h / 2;
+        let mut y_plane = vec![0u8; row_bytes * h];
+        let mut uv_plane = vec![0u8; row_bytes * uv_h];
+        for row in 0..h {
+            for x in 0..w {
+                let y10 = ((row * 29 + x * 13) % 1024) as u16;
+                let idx = row * row_bytes + x * 2;
+                y_plane[idx..idx + 2].copy_from_slice(&(y10 << 6).to_ne_bytes());
+            }
+        }
+        for cy in 0..uv_h {
+            for x in (0..w).step_by(2) {
+                let u10 = ((cy * 47 + x * 31) % 1024) as u16;
+                let v10 = ((cy * 61 + x * 73) % 1024) as u16;
+                let idx = cy * row_bytes + x * 2;
+                uv_plane[idx..idx + 2].copy_from_slice(&(u10 << 6).to_ne_bytes());
+                uv_plane[idx + 2..idx + 4].copy_from_slice(&(v10 << 6).to_ne_bytes());
+            }
+        }
+        let planes = Nv12PlanesRef {
+            width,
+            height,
+            y_plane: &y_plane,
+            y_stride: row_bytes,
+            uv_plane: &uv_plane,
+            uv_stride: row_bytes,
+            pixel_format: PixelFormat::P010,
+            matrix: ColorMatrix::Bt709Video,
+        };
+        let layout = PlaneLayout {
+            y_stride: row_bytes,
+            uv_stride: row_bytes,
+            y_row_bytes: row_bytes,
+            uv_row_bytes: row_bytes,
+            out_row_bytes: w * BGRA_BYTES,
+        };
+        let mut serial_out = vec![0u8; w * h * BGRA_BYTES];
+        convert_p010_stripe::<false>(layout, &y_plane, &uv_plane, &mut serial_out);
+
+        let before = {
+            let pool = lock_pool_for_test();
+            (pool.workers.len(), pool.dispatched_jobs)
+        };
+        let mut parallel_out = Vec::new();
+        p010_to_bgra(planes, &mut parallel_out).expect("parallel P010");
+        let after = {
+            let pool = lock_pool_for_test();
+            (pool.workers.len(), pool.dispatched_jobs)
+        };
+
+        assert_eq!(parallel_out, serial_out);
+        assert_eq!(after.0, before.0, "pool worker count stays fixed");
+        if before.0 > 0 {
+            assert!(
+                after.1 >= before.1 + before.0,
+                "large P010 frame dispatches stripes to pooled workers"
+            );
+        }
+    }
+
+    #[test]
+    fn p010_invalid_dimensions_strides_format_and_truncated_planes_error_without_modifying_out() {
+        let good = solid_p010(4, 4, ColorMatrix::Bt709Full, (512, 512, 512));
+        let planes = good.planes();
+        let sentinel = vec![0xEEu8; 7];
+
+        let reject = |bad: Nv12PlanesRef<'_>, why: &str| {
+            let mut out = sentinel.clone();
+            assert!(p010_to_bgra(bad, &mut out).is_err(), "{why} must fail");
+            assert_eq!(out, sentinel, "{why} must leave out untouched");
+        };
+
+        reject(
+            Nv12PlanesRef {
+                pixel_format: PixelFormat::P422_10,
+                ..planes
+            },
+            "P422_10 format mismatch",
+        );
+        reject(
+            Nv12PlanesRef {
+                pixel_format: PixelFormat::Nv12,
+                ..planes
+            },
+            "NV12 format mismatch",
+        );
+        reject(Nv12PlanesRef { width: 0, ..planes }, "zero width");
+        reject(
+            Nv12PlanesRef {
+                height: 0,
+                ..planes
+            },
+            "zero height",
+        );
+        reject(Nv12PlanesRef { width: 3, ..planes }, "odd width");
+        reject(
+            Nv12PlanesRef {
+                height: 3,
+                ..planes
+            },
+            "odd height",
+        );
+        reject(
+            Nv12PlanesRef {
+                y_stride: 7,
+                ..planes
+            },
+            "short Y stride",
+        );
+        reject(
+            Nv12PlanesRef {
+                uv_stride: 7,
+                ..planes
+            },
+            "short UV stride",
+        );
+        reject(
+            Nv12PlanesRef {
+                y_stride: usize::MAX,
+                ..planes
+            },
+            "overflowing Y stride",
+        );
+        reject(
+            Nv12PlanesRef {
+                y_plane: &planes.y_plane[..planes.y_plane.len() - 1],
+                ..planes
+            },
+            "truncated Y plane",
+        );
+        reject(
+            Nv12PlanesRef {
+                uv_plane: &planes.uv_plane[..planes.uv_plane.len() - 1],
+                ..planes
+            },
+            "truncated UV plane",
+        );
+        reject(
+            Nv12PlanesRef {
+                y_plane: &[],
+                uv_plane: &[],
+                ..planes
+            },
+            "empty planes",
+        );
+        let nv12 = Nv12Buffer::new(4, 4, ColorMatrix::Bt709Full);
+        reject(
+            Nv12PlanesRef {
+                pixel_format: PixelFormat::P010,
+                ..nv12.planes()
+            },
+            "NV12-sized planes labelled P010",
+        );
     }
 }

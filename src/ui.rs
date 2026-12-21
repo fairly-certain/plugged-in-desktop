@@ -21,7 +21,7 @@ use plugged_in_desktop_surface::wheel::{
 };
 use plugged_in_protocol::{
     CarrierTier, CursorShape, Edge, InputKind, KeyboardProfile, PermissionEntry, PermissionKind,
-    PermissionStatus, ScrollPhase, SeatReadiness, StressPreset,
+    PermissionStatus, QualityPreset, ScrollPhase, SeatReadiness, StressPreset,
 };
 use rune::{
     ColorScheme, Cursor, Cx, Drag, DropFeedback, El, GesturePhase, Key, KeyEvent, MagnifyEvent,
@@ -288,6 +288,16 @@ const fn canvas_cursor_to_rune(kind: CanvasCursorKind) -> Cursor {
     }
 }
 
+/// Compact button label for the active viewer [`QualityPreset`].
+#[must_use]
+const fn quality_preset_label(preset: QualityPreset) -> &'static str {
+    match preset {
+        QualityPreset::Auto => "Quality: Auto",
+        QualityPreset::CrispText => "Quality: Crisp text",
+        QualityPreset::LowLatencyMotion => "Quality: Low latency",
+    }
+}
+
 /// Compact button label for the active client-side [`KeyboardProfile`].
 #[must_use]
 const fn keyboard_profile_label(profile: KeyboardProfile) -> &'static str {
@@ -306,6 +316,8 @@ fn viewer_input_toolbar_controls(state: &ViewerState, p: Paint) -> Option<El> {
         return None;
     }
     let profile_label = keyboard_profile_label(state.keyboard_profile());
+    let quality_label = quality_preset_label(state.quality_preset());
+    let quality_supported = state.seat_viewer.is_some();
     let interactive = state.input_gate_open();
     let tier = state.capture.tier();
     let keyboard_captured = tier == CaptureTier::KeyboardCaptured;
@@ -343,6 +355,20 @@ fn viewer_input_toolbar_controls(state: &ViewerState, p: Paint) -> Option<El> {
                 .build(p.k)
                 .key("viewer-keyboard-profile")
                 .help("Cycle keyboard shortcut translation profile (Mac → Linux, Terminal ⌘C, 1:1 Gaming)"),
+        )
+        .child(
+            Button::new(quality_label)
+                .variant(ButtonVariant::Neutral)
+                .disabled(!quality_supported)
+                .on_press(|s: &mut ViewerState, tx: &mut Tx| {
+                    s.cycle_quality_preset();
+                    if s.capture.is_captured() {
+                        tx.focus("viewer-capture", false);
+                    }
+                })
+                .build(p.k)
+                .key("viewer-quality-preset")
+                .help("Cycle video quality preset (Auto, Crisp text, Low latency). Requires an authorized pinned seat session; ABR congestion limits still apply."),
         )
         .child(
             Button::new("Activities (Super)")
@@ -6298,6 +6324,27 @@ mod tests {
         assert_eq!(rt.state.keyboard_profile(), KeyboardProfile::Physical);
         click(&mut rt, "viewer-keyboard-profile");
         assert_eq!(rt.state.keyboard_profile(), KeyboardProfile::MacToLinux);
+
+        // Quality preset button is disabled in CLI harness mode (no pinned seat viewer).
+        assert_eq!(rt.state.quality_preset(), QualityPreset::Auto);
+        click(&mut rt, "viewer-quality-preset");
+        assert_eq!(rt.state.quality_preset(), QualityPreset::Auto);
+
+        // Once a pinned seat viewer is active, clicking cycles Auto -> CrispText -> LowLatencyMotion -> Auto.
+        rt.update(|s, _| {
+            s.seat_viewer = Some(crate::state::SeatViewerSummary {
+                session_id: "scr-ui-qp".into(),
+                host_label: "mac-host".into(),
+                interactive: true,
+            });
+        });
+        let _ = rt.frame(2.5 / 60.0);
+        click(&mut rt, "viewer-quality-preset");
+        assert_eq!(rt.state.quality_preset(), QualityPreset::CrispText);
+        click(&mut rt, "viewer-quality-preset");
+        assert_eq!(rt.state.quality_preset(), QualityPreset::LowLatencyMotion);
+        click(&mut rt, "viewer-quality-preset");
+        assert_eq!(rt.state.quality_preset(), QualityPreset::Auto);
 
         // Activities (Super) button sends LeftGui down+up when interactive.
         rt.state.wire_log.clear();

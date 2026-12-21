@@ -2042,6 +2042,9 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                 harness.send(plugged_in_session::SessionCommand::ForceKeyframe);
             }
         }
+        SessionCommand::SetQualityPreset(preset) => {
+            session.apply_quality_preset(preset);
+        }
         SessionCommand::StartHost { target, source } => {
             #[cfg(test)]
             session.note_dispatch(crate::state::DispatchNote::StartHost(target));
@@ -5519,6 +5522,110 @@ mod tests {
                         DispatchNote::ReleasedViewer(2)
                     ]
                 );
+
+                let _ = session.teardown().expect("first teardown");
+            });
+        }
+
+        #[test]
+        fn quality_preset_forwards_to_pinned_viewer_and_reapplies_on_reconnect() {
+            use plugged_in_protocol::QualityPreset;
+
+            with_session(|session| {
+                let agent = fake_client();
+                let (prep1, ans1) = prepare_and_answer(&agent, "scr-qp-1");
+                session
+                    .commit_viewer_with(&agent, prep1, ans1)
+                    .expect("viewer 1 starts");
+                let v1 = session
+                    .pinned_viewer
+                    .load_full()
+                    .expect("viewer 1 installed");
+                assert_eq!(v1.handle.quality_preset(), QualityPreset::Auto);
+
+                session.send(SessionCommand::SetQualityPreset(QualityPreset::CrispText));
+                assert_eq!(v1.handle.quality_preset(), QualityPreset::CrispText);
+
+                // Genuine manual reconnect inherits the active session's chosen preset on both
+                // the pinned engine and the UI state (even though `note_viewer_started` reset UI
+                // state to Auto while starting the replacement viewer).
+                let mut ui_state = ViewerState {
+                    session: Some(session.clone()),
+                    ..ViewerState::default()
+                };
+                ui_state.set_quality_preset(QualityPreset::CrispText);
+                ui_state.note_viewer_started();
+                assert_eq!(ui_state.quality_preset(), QualityPreset::Auto);
+
+                let req = lost_session_request();
+                let _window = session.open_reconnect_window(req.request_seq);
+                let (prep2, ans2) = prepare_and_answer(&agent, "scr-qp-2");
+                session
+                    .commit_reconnect_viewer_with(&agent, &req, prep2, ans2)
+                    .expect("reconnected viewer 2 starts");
+                let v2 = session
+                    .pinned_viewer
+                    .load_full()
+                    .expect("viewer 2 installed");
+                assert_eq!(
+                    v2.handle.quality_preset(),
+                    QualityPreset::CrispText,
+                    "reconnected viewer inherits the user's selected quality preset"
+                );
+                let reconnect_preset = QualityPreset::from_u8(
+                    session
+                        .quality_preset
+                        .load(std::sync::atomic::Ordering::Acquire),
+                );
+                ui_state.apply_pinned_viewer_installed(
+                    crate::state::SeatViewerSummary {
+                        session_id: "scr-qp-2".into(),
+                        host_label: "maybe".into(),
+                        interactive: true,
+                    },
+                    reconnect_preset,
+                );
+                assert_eq!(
+                    ui_state.quality_preset(),
+                    QualityPreset::CrispText,
+                    "UI restores displayed quality preset after reconnect"
+                );
+
+                // Next click advances CrispText -> LowLatencyMotion (not repeating CrispText).
+                ui_state.cycle_quality_preset();
+                assert_eq!(ui_state.quality_preset(), QualityPreset::LowLatencyMotion);
+                assert_eq!(v2.handle.quality_preset(), QualityPreset::LowLatencyMotion);
+
+                // Starting a fresh separate session resets both engine and UI preset back to Auto.
+                ui_state.note_viewer_started();
+                let (prep3, ans3) = prepare_and_answer(&agent, "scr-qp-3");
+                session
+                    .commit_viewer_with(&agent, prep3, ans3)
+                    .expect("fresh viewer 3 starts");
+                let v3 = session
+                    .pinned_viewer
+                    .load_full()
+                    .expect("viewer 3 installed");
+                assert_eq!(
+                    v3.handle.quality_preset(),
+                    QualityPreset::Auto,
+                    "fresh separate session resets quality preset to Auto"
+                );
+                let fresh_preset = QualityPreset::from_u8(
+                    session
+                        .quality_preset
+                        .load(std::sync::atomic::Ordering::Acquire),
+                );
+                assert_eq!(fresh_preset, QualityPreset::Auto);
+                ui_state.apply_pinned_viewer_installed(
+                    crate::state::SeatViewerSummary {
+                        session_id: "scr-qp-3".into(),
+                        host_label: "maybe".into(),
+                        interactive: true,
+                    },
+                    fresh_preset,
+                );
+                assert_eq!(ui_state.quality_preset(), QualityPreset::Auto);
 
                 let _ = session.teardown().expect("first teardown");
             });

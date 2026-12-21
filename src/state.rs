@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,7 +31,7 @@ use plugged_in_protocol::{
     ScreenDialDirection, ScreenPermission, ScreenShareAnswer, SeatDescriptor, SeatReadiness,
     SeatRole, ViewerSessionGrant, cursor_overlay_top_left_px, hid,
 };
-use plugged_in_protocol::{CarrierTier, NetworkPath, StressDirective, StressPreset};
+use plugged_in_protocol::{CarrierTier, NetworkPath, QualityPreset, StressDirective, StressPreset};
 use plugged_in_seat_client::{SeatClient, UnixSeatClient, default_seat_socket_path};
 pub(crate) use plugged_in_session::HostSourceMode;
 use plugged_in_session::{
@@ -954,6 +954,7 @@ pub(crate) enum SessionCommand {
     /// was replaced. It never reaches the replacement.
     ReleaseAllFor(Option<u64>),
     ForceKeyframe,
+    SetQualityPreset(QualityPreset),
     StartHost {
         target: SocketAddr,
         source: HostSourceMode,
@@ -1955,6 +1956,8 @@ pub(crate) enum DispatchNote {
     ReleasedViewer(u64),
     /// A `ReleaseAll` burst went to the CLI harness session.
     ReleasedHarness,
+    /// A live quality preset change reached the session dispatcher.
+    SetQualityPreset(QualityPreset),
 }
 
 /// One viewer start that exit has to account for. Held from before the start touches the
@@ -2001,6 +2004,8 @@ pub(crate) struct SessionHandle {
     /// Signalled when a viewer start in flight ends (see [`StartupGuard`]).
     startups_settled: Arc<Condvar>,
     viewer_generation: Arc<AtomicU64>,
+    /// Last quality preset chosen in the viewer UI, re-applied across reconnects.
+    pub(crate) quality_preset: Arc<AtomicU8>,
     pub(crate) seat_client: Option<UnixSeatClient>,
     lease_stopper: Option<ScreenLeaseStopper>,
     /// The signalling owner's reconnect entry point, shared by every clone of this handle.
@@ -2055,6 +2060,7 @@ impl SessionHandle {
             viewer_lifecycle: Arc::default(),
             startups_settled: Arc::default(),
             viewer_generation: Arc::default(),
+            quality_preset: Arc::default(),
             seat_client,
             lease_stopper,
             reconnect_handler: Arc::default(),
@@ -2631,6 +2637,19 @@ impl SessionHandle {
         })
     }
 
+    /// Update the live quality preset and forward it to any currently installed pinned viewer,
+    /// serialized under `viewer_lifecycle` so concurrent `install_pinned_viewer` can never
+    /// reapply a stale preset over a newer UI selection.
+    pub(crate) fn apply_quality_preset(&self, preset: QualityPreset) {
+        let _guard = lock_or_recover(&self.viewer_lifecycle);
+        self.quality_preset.store(preset as u8, Ordering::Release);
+        #[cfg(test)]
+        self.note_dispatch(DispatchNote::SetQualityPreset(preset));
+        if let Some(viewer) = self.active_pinned_viewer().as_deref() {
+            viewer.handle.set_quality_preset(preset);
+        }
+    }
+
     fn install_pinned_viewer(
         &self,
         grant: &ViewerSessionGrant,
@@ -2665,14 +2684,25 @@ impl SessionHandle {
                 reconnect.is_some_and(|request_seq| state.reconnect_request != Some(request_seq));
             let refused = !host.active() || state.exited || reconnect_obsolete;
             if !refused {
-                self.pinned_viewer.store(Some(Arc::clone(&active)));
-                self.pinned_viewer_handle
-                    .store(Some(Arc::clone(&active.handle)));
                 if reconnect.is_some() {
+                    // Genuine reconnect inherits the user's selected quality preset; apply before
+                    // publishing under `viewer_lifecycle` so concurrent UI updates cannot lose.
+                    let preset =
+                        QualityPreset::from_u8(self.quality_preset.load(Ordering::Acquire));
+                    if preset != QualityPreset::Auto {
+                        active.handle.set_quality_preset(preset);
+                    }
                     // One request attaches one viewer.
                     state.reconnect_request = None;
                     state.reconnect_viewer_generation = None;
+                } else {
+                    // Fresh session starts from the default Auto preset.
+                    self.quality_preset
+                        .store(QualityPreset::Auto as u8, Ordering::Release);
                 }
+                self.pinned_viewer.store(Some(Arc::clone(&active)));
+                self.pinned_viewer_handle
+                    .store(Some(Arc::clone(&active.handle)));
             } else if reconnect_obsolete && host.active() {
                 // Nothing replaced this viewer, so its callbacks still count as current.
                 // Fence them: nothing of a refused viewer may reach the UI.
@@ -2746,6 +2776,7 @@ impl SessionHandle {
         let unmount_fence = Arc::clone(&current);
         let incoming_handle_weak = Arc::downgrade(&active.handle);
         let incoming_app = self.app.clone();
+        let quality_preset = Arc::clone(&self.quality_preset);
         let summary = SeatViewerSummary {
             session_id: grant.session_id.clone(),
             host_label: grant.host_label.clone(),
@@ -2774,7 +2805,8 @@ impl SessionHandle {
                     summary.host_label
                 )
             });
-            st.seat_viewer = Some(summary);
+            let synced_preset = QualityPreset::from_u8(quality_preset.load(Ordering::Acquire));
+            st.apply_pinned_viewer_installed(summary, synced_preset);
             let ui_viewer_gen = st.viewer_generation;
             if let Some(mgr) = incoming_pifs {
                 let ev_app = incoming_app;
@@ -3742,6 +3774,7 @@ pub(crate) struct ViewerState {
     pub(crate) cursor_offset: Live<[f32; 2]>,
     pub(crate) viewport_size: [f32; 2],
     pub(crate) show_hud: bool,
+    pub(crate) quality_preset: QualityPreset,
     /// Toggleable 10 Hz waterfall diagnostics / stress HUD (ADR-006).
     pub(crate) waterfall: WaterfallHud,
     pub(crate) input_forwarding: bool,
@@ -3843,6 +3876,7 @@ impl Default for ViewerState {
             cursor_offset: Live::new([0.0, 0.0]),
             viewport_size: [1280.0, 720.0],
             show_hud: true,
+            quality_preset: QualityPreset::Auto,
             waterfall: WaterfallHud::default(),
             input_forwarding: true,
             input_events_sent: 0,
@@ -3906,6 +3940,7 @@ impl ViewerState {
         self.host_takeover.reset();
         self.cursor.clear_on_disconnect();
         self.seat_viewer = None;
+        self.quality_preset = QualityPreset::Auto;
         self.viewer_drops = None;
         self.viewer_telemetry = None;
         self.telemetry = StreamTelemetry {
@@ -3922,6 +3957,19 @@ impl ViewerState {
     pub(crate) fn note_viewer_started(&mut self) {
         self.reset_viewer();
         self.reconnect.dismissed = false;
+    }
+
+    /// Record a newly installed pinned seat viewer on the UI thread, reconciling the displayed
+    /// quality preset from `SessionHandle`'s authoritative atomic state so genuine reconnects
+    /// restore the active preset after [`Self::note_viewer_started`] reset the view, while fresh
+    /// sessions display `Auto`.
+    pub(crate) fn apply_pinned_viewer_installed(
+        &mut self,
+        summary: SeatViewerSummary,
+        quality_preset: QualityPreset,
+    ) {
+        self.quality_preset = quality_preset;
+        self.seat_viewer = Some(summary);
     }
 
     pub(crate) fn drop_events(&self) -> Option<u64> {
@@ -5390,6 +5438,31 @@ impl ViewerState {
         if let Some(sess) = &self.session {
             sess.send(SessionCommand::ForwardInput(ev));
         }
+    }
+
+    /// Return the currently active viewer [`QualityPreset`].
+    #[must_use]
+    pub(crate) const fn quality_preset(&self) -> QualityPreset {
+        self.quality_preset
+    }
+
+    /// Update the viewer [`QualityPreset`] (`Auto` / `CrispText` / `LowLatencyMotion`) and
+    /// forward it over the control plane to the active pinned viewer (if any).
+    pub(crate) fn set_quality_preset(&mut self, next: QualityPreset) {
+        self.quality_preset = next;
+        if let Some(sess) = &self.session {
+            sess.send(SessionCommand::SetQualityPreset(next));
+        }
+    }
+
+    /// Cycle through `Auto` -> `CrispText` -> `LowLatencyMotion` -> `Auto`.
+    pub(crate) fn cycle_quality_preset(&mut self) {
+        let next = match self.quality_preset {
+            QualityPreset::Auto => QualityPreset::CrispText,
+            QualityPreset::CrispText => QualityPreset::LowLatencyMotion,
+            QualityPreset::LowLatencyMotion => QualityPreset::Auto,
+        };
+        self.set_quality_preset(next);
     }
 
     /// Return the currently active client-side [`KeyboardProfile`].
@@ -7675,6 +7748,51 @@ mod tests {
         );
         assert_eq!(s.host_target.as_deref(), Some("10.0.0.9:24940"));
         assert!(s.host_streaming);
+        let _ = session.teardown();
+    }
+
+    #[test]
+    fn quality_preset_cycles_and_records_session_state() {
+        let session = test_session("quality-preset-cycle-test");
+        let mut s = ViewerState {
+            session: Some(session.clone()),
+            ..ViewerState::scene_viewer_live()
+        };
+        assert_eq!(s.quality_preset(), QualityPreset::Auto);
+        assert_eq!(
+            QualityPreset::from_u8(session.quality_preset.load(Ordering::Acquire)),
+            QualityPreset::Auto
+        );
+
+        s.cycle_quality_preset();
+        assert_eq!(s.quality_preset(), QualityPreset::CrispText);
+        assert_eq!(
+            QualityPreset::from_u8(session.quality_preset.load(Ordering::Acquire)),
+            QualityPreset::CrispText
+        );
+
+        s.cycle_quality_preset();
+        assert_eq!(s.quality_preset(), QualityPreset::LowLatencyMotion);
+        assert_eq!(
+            QualityPreset::from_u8(session.quality_preset.load(Ordering::Acquire)),
+            QualityPreset::LowLatencyMotion
+        );
+
+        s.cycle_quality_preset();
+        assert_eq!(s.quality_preset(), QualityPreset::Auto);
+        assert_eq!(
+            QualityPreset::from_u8(session.quality_preset.load(Ordering::Acquire)),
+            QualityPreset::Auto
+        );
+
+        assert_eq!(
+            session.dispatch_notes(),
+            [
+                DispatchNote::SetQualityPreset(QualityPreset::CrispText),
+                DispatchNote::SetQualityPreset(QualityPreset::LowLatencyMotion),
+                DispatchNote::SetQualityPreset(QualityPreset::Auto),
+            ]
+        );
         let _ = session.teardown();
     }
 

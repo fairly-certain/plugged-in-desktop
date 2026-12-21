@@ -4,7 +4,7 @@
 //! Keeping this bridge in its own tiny crate allows `plugged-in-desktop` itself to stay
 //! `#![forbid(unsafe_code)]` while still pushing zero-copy macOS `IOSurface` frames, zero-copy
 //! Linux Vulkan `DMA-BUF` NV12 frames, and GPU-rendered `plugged-in-wgpu::Nv12Renderer` fallback
-//! frames (10-bit `P422_10` / unsupported Linux `DMA-BUF` modifiers).
+//! frames (10-bit `P422_10` / `P010`, 8-bit `P444_8`, or unsupported Linux `DMA-BUF` modifiers).
 //!
 //! Self-healing (finding `F-17`, invariant `A07`): renderer init runs on a helper thread with a
 //! deadline, init failures cool down and retry, a lost GPU device is recreated inside a bounded
@@ -485,9 +485,9 @@ const BT709_SRGB: ColorInfo = ColorInfo {
     gamut: ColorGamut::Srgb,
 };
 
-/// Colour description for Apple VideoToolbox-decoded 10-bit `P422_10` frames, which are tagged
-/// with BT.709 transfer and converted YUV→BGRA by `plugged-in-wgpu::Nv12Renderer` without
-/// altering the transfer curve.
+/// Colour description for 10-bit `P422_10` / `P010` and 8-bit `P444_8` frames, which are tagged
+/// with BT.709 transfer and converted YUV→BGRA by `plugged-in-wgpu::Nv12Renderer` (or CPU fallback)
+/// without altering the transfer curve.
 const BT709_TRANSFER: ColorInfo = ColorInfo {
     matrix: Matrix::Bt709,
     transfer: Transfer::Bt709,
@@ -497,7 +497,7 @@ const BT709_TRANSFER: ColorInfo = ColorInfo {
 #[inline]
 const fn color_info_for_frame(frame: &VideoFrame) -> ColorInfo {
     match frame.pixel_format {
-        PixelFormat::P422_10 | PixelFormat::P444_8 => BT709_TRANSFER,
+        PixelFormat::P422_10 | PixelFormat::P444_8 | PixelFormat::P010 => BT709_TRANSFER,
         _ => BT709_SRGB,
     }
 }
@@ -988,8 +988,43 @@ impl RuneVideoBridge {
         surface: &NativeSurface,
         frame: &VideoFrame,
     ) -> Result<SurfacePushResult, String> {
+        Self::render_via_nv12_renderer_with(renderer, frame, |bytes, frame_id| {
+            surface.push_bytes(bytes, frame_id)
+        })
+    }
+
+    fn render_via_nv12_renderer_with<F>(
+        renderer: &mut HeadlessVideoRenderer,
+        frame: &VideoFrame,
+        upload: F,
+    ) -> Result<SurfacePushResult, String>
+    where
+        F: FnOnce(ByteFrame, u64) -> Result<(), String>,
+    {
+        // `plugged-in-wgpu` reads `planes.matrix` from `CpuNv12` rather than `frame.matrix`.
+        // Keep the GPU upload strictly aligned with `frame.matrix`, matching the CPU converter.
+        let aligned;
+        let render_frame = match &frame.backing {
+            FrameBacking::CpuNv12(buf) if buf.matrix != frame.matrix => {
+                let mut fixed_buf = buf.clone();
+                fixed_buf.matrix = frame.matrix;
+                aligned = VideoFrame {
+                    frame_id: frame.frame_id,
+                    width: frame.width,
+                    height: frame.height,
+                    pixel_format: frame.pixel_format,
+                    matrix: frame.matrix,
+                    is_keyframe: frame.is_keyframe,
+                    capture_ts_us: frame.capture_ts_us,
+                    decode_done_us: frame.decode_done_us,
+                    backing: FrameBacking::CpuNv12(fixed_buf),
+                };
+                &aligned
+            }
+            _ => frame,
+        };
         let timing = renderer
-            .render_frame(frame)
+            .render_frame(render_frame)
             .map_err(|e| format!("plugged-in-wgpu render_frame: {e}"))?;
         let bgra = renderer
             .readback_bytes()
@@ -1001,7 +1036,7 @@ impl RuneVideoBridge {
             color: color_info_for_frame(frame),
             planes: [bgra, Vec::new()],
         };
-        surface.push_bytes(bf, u64::from(frame.frame_id))?;
+        upload(bf, u64::from(frame.frame_id))?;
         Ok(SurfacePushResult {
             // Honest telemetry: GPU input may be zero-copy, but readback + push_bytes re-uploads to Rune.
             used_zero_copy: false,
@@ -1051,8 +1086,9 @@ impl RuneVideoBridge {
         ))
     }
 
-    /// CPU path for 10-bit `P422_10` when no `wgpu` renderer exists (`without_wgpu()`): convert
-    /// the CPU planes or the locked macOS `IOSurface` planes to BGRA8 and upload once.
+    /// CPU path for 10-bit `P422_10` / `P010` and 8-bit `P444_8` when no `wgpu` renderer exists
+    /// (`without_wgpu()`): convert the CPU planes or locked macOS `IOSurface` planes to BGRA8 and
+    /// upload once.
     fn push_p422_10_cpu(
         surface: &NativeSurface,
         frame: &VideoFrame,
@@ -1091,6 +1127,17 @@ impl RuneVideoBridge {
                         matrix: frame.matrix,
                         ..p
                     }),
+                    PixelFormat::P010 => {
+                        let mut out = Vec::new();
+                        convert::p010_to_bgra(
+                            Nv12PlanesRef {
+                                matrix: frame.matrix,
+                                ..p
+                            },
+                            &mut out,
+                        )?;
+                        Ok(out)
+                    }
                     PixelFormat::P444_8 => convert::p444_8_to_bgra(Nv12PlanesRef {
                         matrix: frame.matrix,
                         ..p
@@ -1196,12 +1243,13 @@ impl RuneVideoBridge {
             };
         }
 
-        // 2. 10-bit P422_10 and 8-bit P444_8: GPU shader path via `plugged-in-wgpu::Nv12Renderer`
-        //    when a renderer was supplied or requested (even while it heals), otherwise CPU
-        //    conversion to BGRA8 so 4:2:2 / 4:4:4 planes never fall into the 4:2:0 NV12 uploader.
+        // 2. 10-bit P422_10 / P010 and 8-bit P444_8: GPU shader path via
+        //    `plugged-in-wgpu::Nv12Renderer` when a renderer was supplied or requested (even while
+        //    it heals), otherwise CPU conversion to BGRA8 so 10-bit / 4:2:2 / 4:4:4 planes never
+        //    fall into the 8-bit 4:2:0 NV12 uploader.
         if matches!(
             frame.pixel_format,
-            PixelFormat::P422_10 | PixelFormat::P444_8
+            PixelFormat::P422_10 | PixelFormat::P444_8 | PixelFormat::P010
         ) {
             if self.wgpu.is_configured() {
                 return self.render_with_recovery(surface, frame, &clock);
@@ -1455,6 +1503,12 @@ mod tests {
 
         let mut p422_frame = nv12_frame;
         p422_frame.pixel_format = PixelFormat::P422_10;
+        assert_eq!(color_info_for_frame(&p422_frame), BT709_TRANSFER);
+
+        p422_frame.pixel_format = PixelFormat::P010;
+        assert_eq!(color_info_for_frame(&p422_frame), BT709_TRANSFER);
+
+        p422_frame.pixel_format = PixelFormat::P444_8;
         assert_eq!(color_info_for_frame(&p422_frame), BT709_TRANSFER);
     }
 
@@ -1803,6 +1857,170 @@ mod tests {
         assert!(bridge.push_frame(&surface, &odd).is_err());
 
         assert_eq!(latest_id(&surface), Some(1), "bad frames must not present");
+    }
+
+    #[test]
+    fn p010_without_wgpu_converts_on_cpu_and_rejects_bad_frames() {
+        let surface = NativeSurface::new();
+        let mut bridge = RuneVideoBridge::without_wgpu();
+        let (frame, reference_rgba) = cpu_frame(0xB010, PixelFormat::P010);
+
+        let res = bridge
+            .push_frame(&surface, &frame)
+            .expect("P010 presents without a wgpu renderer");
+        assert!(!res.used_zero_copy);
+        assert!(!res.used_nv12_renderer);
+        assert!(res.gpu_timing.is_none());
+        {
+            let latest = surface
+                .latest()
+                .expect("P010 frame present in NativeSurface");
+            assert_eq!(latest.id, 0xB010);
+            assert_eq!(latest.size, [640, 360]);
+            assert_eq!(latest.format, Format::Bgra);
+            assert_eq!(latest.color, BT709_TRANSFER);
+        }
+
+        let mut submitted: Option<(ByteFrame, u64)> = None;
+        RuneVideoBridge::push_p422_10_cpu_with(&frame, |bytes, frame_id| {
+            submitted = Some((bytes, frame_id));
+            Ok(())
+        })
+        .expect("P010 CPU conversion");
+        let (bytes, frame_id) = submitted.expect("upload sink called once");
+        assert_eq!(frame_id, 0xB010);
+        assert_eq!(bytes.format, Format::Bgra);
+        assert_eq!(bytes.color, BT709_TRANSFER);
+        assert!(bytes.planes[1].is_empty());
+        assert_submitted_bgra_matches_reference(&bytes.planes[0], &reference_rgba, 0xB010)
+            .expect("submitted P010 BGRA matches reference card");
+
+        // Video-range P010: construct a frame with video-range black (Y=64<<6) on the left and
+        // white (Y=940<<6) on the right, intentionally leaving `buf.matrix = Bt709Full` while
+        // setting `frame.matrix = Bt709Video` to verify BOTH CPU and GPU honor `frame.matrix`.
+        let mut vid_buf = plugged_in_media::Nv12Buffer::with_format(
+            64,
+            32,
+            PixelFormat::P010,
+            ColorMatrix::Bt709Full,
+        );
+        for row in 0..32usize {
+            let off = row * vid_buf.y_stride;
+            for x in 0..64usize {
+                let code10: u16 = if x < 32 { 64 } else { 940 };
+                vid_buf.y_plane[off + x * 2..off + x * 2 + 2]
+                    .copy_from_slice(&(code10 << 6).to_ne_bytes());
+            }
+        }
+        let video = VideoFrame {
+            frame_id: 0xB011,
+            width: 64,
+            height: 32,
+            pixel_format: PixelFormat::P010,
+            matrix: ColorMatrix::Bt709Video,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::CpuNv12(vid_buf),
+        };
+        bridge.push_frame(&surface, &video).expect("video P010");
+        assert_eq!(latest_id(&surface), Some(0xB011));
+        let mut cpu_video_bgra: Option<Vec<u8>> = None;
+        RuneVideoBridge::push_p422_10_cpu_with(&video, |bytes, _| {
+            let [bgra, _] = bytes.planes;
+            cpu_video_bgra = Some(bgra);
+            Ok(())
+        })
+        .expect("CPU video P010");
+        let cpu_video_bgra = cpu_video_bgra.expect("CPU video BGRA");
+        let left_cpu = &cpu_video_bgra[(16 * 64 + 8) * 4..(16 * 64 + 8) * 4 + 4];
+        let right_cpu = &cpu_video_bgra[(16 * 64 + 48) * 4..(16 * 64 + 48) * 4 + 4];
+        assert!(
+            left_cpu[0] <= 2 && left_cpu[1] <= 2 && left_cpu[2] <= 2,
+            "CPU video-range black must map near 0, got {left_cpu:?}"
+        );
+        assert!(
+            right_cpu[0] >= 253 && right_cpu[1] >= 253 && right_cpu[2] >= 253,
+            "CPU video-range white must map near 255, got {right_cpu:?}"
+        );
+
+        // Stale surface generation refuses P010 without touching the surface.
+        assert_eq!(bridge.advance_surface_generation(), 1);
+        assert!(
+            bridge
+                .push_frame_for_generation(&surface, &frame, 0)
+                .is_err()
+        );
+        assert_eq!(latest_id(&surface), Some(0xB011));
+
+        // Mislabelled NV12, truncated P010, and odd height are rejected without mutating surface.
+        let (mut mislabelled, _) = cpu_frame(0xB012, PixelFormat::Nv12);
+        mislabelled.pixel_format = PixelFormat::P010;
+        assert!(bridge.push_frame(&surface, &mislabelled).is_err());
+
+        let (mut truncated, _) = cpu_frame(0xB013, PixelFormat::P010);
+        if let FrameBacking::CpuNv12(buf) = &mut truncated.backing {
+            buf.uv_plane.truncate(buf.uv_plane.len() / 2);
+        }
+        assert!(bridge.push_frame(&surface, &truncated).is_err());
+
+        let (mut odd_h, _) = cpu_frame(0xB014, PixelFormat::P010);
+        odd_h.height = 359;
+        if let FrameBacking::CpuNv12(buf) = &mut odd_h.backing {
+            buf.height = 359;
+        }
+        assert!(bridge.push_frame(&surface, &odd_h).is_err());
+        assert_eq!(latest_id(&surface), Some(0xB011));
+
+        // Exercise the GPU HeadlessVideoRenderer path when an adapter is available and verify
+        // rendered BGRA pixels for BOTH full-range and video-range P010 match CPU levels.
+        let Some(mut gpu_bridge) =
+            gpu_bridge_or_skip("p010_without_wgpu_converts_on_cpu_and_rejects_bad_frames")
+        else {
+            return;
+        };
+        let gpu_res = gpu_bridge
+            .push_frame(&surface, &frame)
+            .expect("render P010 via HeadlessVideoRenderer into NativeSurface");
+        assert!(gpu_res.used_nv12_renderer);
+        assert!(gpu_res.gpu_timing.is_some());
+
+        let renderer = gpu_bridge
+            .wgpu
+            .ensure_with(&Instant::now, renderer_is_dead, gpu_bridge.renderer_init)
+            .expect("live wgpu renderer");
+        let mut gpu_full_bgra = None;
+        RuneVideoBridge::render_via_nv12_renderer_with(renderer, &frame, |bytes, _| {
+            let [bgra, _] = bytes.planes;
+            gpu_full_bgra = Some(bgra);
+            Ok(())
+        })
+        .expect("GPU full-range P010 readback");
+        assert_submitted_bgra_matches_reference(
+            gpu_full_bgra.as_ref().expect("GPU full BGRA"),
+            &reference_rgba,
+            0xB010,
+        )
+        .expect("GPU full-range P010 BGRA matches reference card");
+
+        let mut gpu_video_bgra = None;
+        RuneVideoBridge::render_via_nv12_renderer_with(renderer, &video, |bytes, _| {
+            let [bgra, _] = bytes.planes;
+            gpu_video_bgra = Some(bgra);
+            Ok(())
+        })
+        .expect("GPU video-range P010 readback");
+        let gpu_video_bgra = gpu_video_bgra.expect("GPU video BGRA");
+        let left_gpu = &gpu_video_bgra[(16 * 64 + 8) * 4..(16 * 64 + 8) * 4 + 4];
+        let right_gpu = &gpu_video_bgra[(16 * 64 + 48) * 4..(16 * 64 + 48) * 4 + 4];
+        assert!(
+            left_gpu[0] <= 2 && left_gpu[1] <= 2 && left_gpu[2] <= 2,
+            "GPU video-range P010 black must honor frame.matrix near 0, got {left_gpu:?}"
+        );
+        assert!(
+            right_gpu[0] >= 253 && right_gpu[1] >= 253 && right_gpu[2] >= 253,
+            "GPU video-range P010 white must honor frame.matrix near 255, got {right_gpu:?}"
+        );
     }
 
     static INJECTED_INIT_FAILURES: std::sync::atomic::AtomicUsize =
