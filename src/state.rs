@@ -6104,7 +6104,7 @@ impl ViewerState {
         }
         let input = self.redacted_attempt_summary_input();
         let summary = crate::link_hud::format_redacted_attempt_summary(&input);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         if !self.is_fixture_scene
             && self.status != ConnectionStatus::Disconnected
             && let Some(audio) =

@@ -1474,10 +1474,10 @@ pub(crate) fn spawn_seat_pinned_viewer(
     )?
     .with_power(PowerCoordinator::with_backend(native_power_backend()));
     cfg.telemetry = telemetry;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let track = plugged_in_session::audio::desktop_track(&cfg.session_binding_token);
-        Ok(match plugged_in_session::mac_audio::playback(track) {
+        Ok(match plugged_in_session::audio::desktop_playback(track) {
             Ok(audio) => {
                 plugged_in_session::spawn_pinned_viewer_with_audio(cfg, host, audio.wait_for_user())
             }
@@ -1487,7 +1487,7 @@ pub(crate) fn spawn_seat_pinned_viewer(
             }
         })
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     Ok(plugged_in_session::spawn_pinned_viewer(cfg, host))
 }
 
@@ -1788,7 +1788,7 @@ pub(crate) fn spawn_viewer_wan_hud_ticker(
         .name("plugged-in-wan-hud".into())
         .spawn(move || {
             let _exit_guard = ViewerWanHudExitGuard(Arc::clone(&thread_stop));
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             let mut last_sound = None;
             while !thread_stop.is_stopped() && !app_shutdown.load(Ordering::Relaxed) {
                 if thread_stop.wait_timeout(WAN_HUD_TICK) || app_shutdown.load(Ordering::Relaxed) {
@@ -1803,12 +1803,12 @@ pub(crate) fn spawn_viewer_wan_hud_ticker(
                     break;
                 };
                 let link = (active.handle.carrier_tier(), active.handle.network_path());
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
                 let sound_changed = {
                     let sound = active.handle.sound_state();
                     std::mem::replace(&mut last_sound, sound) != sound
                 };
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                 let sound_changed = false;
                 drop(active);
                 let now_us = plugged_in_media::now_monotonic_us();

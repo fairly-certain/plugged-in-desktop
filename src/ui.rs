@@ -209,7 +209,7 @@ fn timing(ms: f64) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn sound_handle(
     state: &ViewerState,
 ) -> Option<std::sync::Arc<plugged_in_session::PinnedViewerHandle>> {
@@ -221,7 +221,7 @@ pub(crate) fn sound_handle(
         .map(|viewer| viewer.handle.clone())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn sound_controls(state: &ViewerState, p: Paint) -> Option<(Option<El>, Option<El>)> {
     let handle = sound_handle(state)?;
     let sound = handle.sound_state()?;
@@ -461,7 +461,7 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let (sound_button, sound_hint) = sound_controls(state, p).unwrap_or_default();
     // Two groups that wrap as a whole: navigation on the left, link status on the right.
     // A narrow window moves the status group under the tabs instead of squeezing both.
@@ -489,11 +489,7 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
                 .key("focus-badge")
                 .label(focus_a11y),
         );
-    let sound_el: Option<El> = {
-        #[cfg(target_os = "macos")]
-        {
-            sound_button
-        }
+    let host_sound_el: Option<El> = {
         #[cfg(target_os = "linux")]
         {
             state.seat_agent_connected.then(|| {
@@ -510,13 +506,23 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
                     .key("host-share-sound")
             })
         }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None::<El>
+        }
+    };
+    let sound_el: Option<El> = {
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            sound_button
+        }
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             None::<El>
         }
     };
     let input_toolbar = viewer_input_toolbar_controls(state, p);
-    let has_controls_row = input_toolbar.is_some() || sound_el.is_some();
+    let has_controls_row = input_toolbar.is_some() || sound_el.is_some() || host_sound_el.is_some();
     // Keep navigation and link status pills on a wrapping row, and place viewer
     // input/sound controls in a second compact wrapping row so narrow windows
     // (`800×600`, `840×520`, `1024×700`) never clip pills off the right edge.
@@ -557,10 +563,11 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
                 .min_w(0.0)
                 .gap(METRICS.gap_xs)
                 .children(input_toolbar)
-                .children(sound_el),
+                .children(sound_el)
+                .children(host_sound_el),
         );
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(hint) = sound_hint {
         return col().w_full().gap(METRICS.gap_xs).child(bar).child(hint);
     }
