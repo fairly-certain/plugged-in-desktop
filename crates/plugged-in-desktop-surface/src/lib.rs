@@ -685,6 +685,111 @@ impl PlaneRecycler for Nv12PlanePool {
     }
 }
 
+/// Maximum number of reusable packed BGRA8 buffers held in [`BgraPlanePool`] for CPU `P010`.
+const P010_BGRA_POOL_CAPACITY: usize = 4;
+
+/// Upper bound on capacity for a single recycled CPU `P010` BGRA8 buffer (40 MiB).
+/// Covers both UHD 4K (`3840x2160x4` = ~31.6 MiB) and DCI 4K (`4096x2160x4` = ~33.8 MiB) while
+/// shedding 5K/8K spikes so a transient huge resize cannot pin large allocations forever.
+const P010_BGRA_POOL_MAX_BYTES: usize = 40 * 1024 * 1024;
+
+/// Bounded pool of reusable packed BGRA8 buffers returned by Rune via [`PlaneRecycler`].
+/// Preserves `Vec::len()` across recycles so steady-state CPU `P010` conversions avoid both
+/// per-frame heap allocation and redundant zero-fill `memset`s before overwriting every pixel.
+struct BgraPlanePool {
+    max_slots: usize,
+    max_bytes: usize,
+    free: Mutex<Vec<Vec<u8>>>,
+}
+
+impl BgraPlanePool {
+    fn new(max_slots: usize, max_bytes: usize) -> Self {
+        Self {
+            max_slots,
+            max_bytes,
+            free: Mutex::new(Vec::with_capacity(max_slots)),
+        }
+    }
+
+    fn take(&self, out_len: usize) -> Vec<u8> {
+        let limit = out_len.saturating_mul(4).max(NV12_PLANE_RETAIN_FLOOR_BYTES);
+        let mut pruned = Vec::new();
+        let popped = {
+            let mut free = self
+                .free
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut i = 0;
+            while i < free.len() {
+                if free[i].capacity() > limit {
+                    pruned.push(free.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            let best_fit = free.iter().rposition(|buf| buf.capacity() >= out_len);
+            match best_fit {
+                Some(idx) => Some(free.swap_remove(idx)),
+                None => free.pop(),
+            }
+        };
+        drop(pruned);
+        let mut buf = popped.unwrap_or_default();
+        if buf.capacity() < out_len {
+            buf.clear();
+            buf.reserve_exact(out_len);
+        }
+        buf
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[cfg(test)]
+    fn peek_all_ptrs_and_caps(&self) -> Vec<(usize, usize)> {
+        self.free
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|buf| (buf.as_ptr() as usize, buf.capacity()))
+            .collect()
+    }
+}
+
+impl Default for BgraPlanePool {
+    fn default() -> Self {
+        Self::new(P010_BGRA_POOL_CAPACITY, P010_BGRA_POOL_MAX_BYTES)
+    }
+}
+
+impl PlaneRecycler for BgraPlanePool {
+    fn recycle(&self, planes: [Vec<u8>; 2]) {
+        let [buf, _unused] = planes;
+        let cap = buf.capacity();
+        if cap == 0 || cap > self.max_bytes {
+            return;
+        }
+        let excess = {
+            let mut free = self
+                .free
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if free.len() < self.max_slots {
+                free.push(buf);
+                None
+            } else {
+                Some(buf)
+            }
+        };
+        drop(excess);
+    }
+}
+
 /// Stateful presenter bridging `plugged-in-media` frames + `plugged-in-wgpu::Nv12Renderer`
 /// into a Rune [`NativeSurface`].
 pub struct RuneVideoBridge {
@@ -698,6 +803,9 @@ pub struct RuneVideoBridge {
     surface_generation: u64,
     /// Bounded pool of reusable CPU NV12 `[Y, UV]` plane buffers recycled by Rune once frames drop.
     nv12_pool: Arc<Nv12PlanePool>,
+    /// Bounded pool of reusable packed BGRA8 buffers for CPU `P010` conversion, recycled by Rune
+    /// once frames drop so steady-state 4K `P010` avoids per-frame heap allocation and memset.
+    p010_bgra_pool: Arc<BgraPlanePool>,
     /// Explicit DRM modifiers rejected asynchronously by Rune's Vulkan importer, scoped to the
     /// current surface generation / compositor and expiring after [`DMABUF_REJECT_TTL`].
     #[cfg(target_os = "linux")]
@@ -728,6 +836,7 @@ impl RuneVideoBridge {
             renderer_init: init_bgra_renderer,
             surface_generation: 0,
             nv12_pool: Arc::new(Nv12PlanePool::default()),
+            p010_bgra_pool: Arc::new(BgraPlanePool::default()),
             #[cfg(target_os = "linux")]
             dmabuf_rejects: Arc::new(DmabufRejectTracker::default()),
             #[cfg(target_os = "linux")]
@@ -1090,9 +1199,49 @@ impl RuneVideoBridge {
     /// (`without_wgpu()`): convert the CPU planes or locked macOS `IOSurface` planes to BGRA8 and
     /// upload once.
     fn push_p422_10_cpu(
+        &self,
         surface: &NativeSurface,
         frame: &VideoFrame,
     ) -> Result<SurfacePushResult, String> {
+        if frame.pixel_format == PixelFormat::P010 {
+            let pool = Arc::clone(&self.p010_bgra_pool);
+            let bgra = frame
+                .with_nv12_planes(|p| {
+                    if p.width != frame.width || p.height != frame.height {
+                        return Err(format!(
+                            "{:?} backing is {}x{} but the frame is {}x{}",
+                            frame.pixel_format, p.width, p.height, frame.width, frame.height
+                        ));
+                    }
+                    let planes = Nv12PlanesRef {
+                        matrix: frame.matrix,
+                        ..p
+                    };
+                    let out_len = convert::p010_output_len(planes)?;
+                    let mut out = pool.take(out_len);
+                    match convert::p010_to_bgra_into(planes, &mut out) {
+                        Ok(()) => Ok(out),
+                        Err(err) => {
+                            pool.recycle([out, Vec::new()]);
+                            Err(err)
+                        }
+                    }
+                })
+                .map_err(|e| format!("extract {:?} planes: {e}", frame.pixel_format))??;
+            let bf = ByteFrame {
+                width: frame.width,
+                height: frame.height,
+                format: Format::Bgra,
+                color: color_info_for_frame(frame),
+                planes: [bgra, Vec::new()],
+            };
+            surface.push_bytes_with_recycler(bf, u64::from(frame.frame_id), pool)?;
+            return Ok(SurfacePushResult {
+                used_zero_copy: false,
+                used_nv12_renderer: false,
+                gpu_timing: None,
+            });
+        }
         Self::push_p422_10_cpu_with(frame, |bytes, frame_id| surface.push_bytes(bytes, frame_id))
     }
 
@@ -1129,7 +1278,7 @@ impl RuneVideoBridge {
                     }),
                     PixelFormat::P010 => {
                         let mut out = Vec::new();
-                        convert::p010_to_bgra(
+                        convert::p010_to_bgra_into(
                             Nv12PlanesRef {
                                 matrix: frame.matrix,
                                 ..p
@@ -1254,7 +1403,7 @@ impl RuneVideoBridge {
             if self.wgpu.is_configured() {
                 return self.render_with_recovery(surface, frame, &clock);
             }
-            return Self::push_p422_10_cpu(surface, frame);
+            return self.push_p422_10_cpu(surface, frame);
         }
 
         // 3. Portable CPU NV12 path -> single upload into Rune's NV12 shader using pooled buffers.
@@ -3074,5 +3223,105 @@ mod tests {
         );
         assert_eq!(small_y.capacity(), 320 * 240);
         assert_eq!(small_uv.capacity(), 320 * 120);
+    }
+
+    #[test]
+    fn cpu_p010_bgra_pool_reuses_buffers_in_steady_state_and_handles_resizes() {
+        let make_frame = |id: u32, w: u32, h: u32, matrix: ColorMatrix| {
+            let (p010, _) = generate_test_card_with_format(w, h, id, PixelFormat::P010);
+            VideoFrame {
+                frame_id: id,
+                width: w,
+                height: h,
+                pixel_format: PixelFormat::P010,
+                matrix,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::CpuNv12(p010),
+            }
+        };
+
+        let surface = NativeSurface::new();
+        let mut bridge = RuneVideoBridge::without_wgpu();
+        let bgra_small = 320 * 240 * 4;
+
+        // Warm-up: frame 1 allocates buffer A, frame 2 allocates buffer B and recycles buffer A.
+        bridge
+            .push_frame(&surface, &make_frame(1, 320, 240, ColorMatrix::Bt709Full))
+            .expect("p010 frame 1");
+        assert_eq!(bridge.p010_bgra_pool.len(), 0);
+        bridge
+            .push_frame(&surface, &make_frame(2, 320, 240, ColorMatrix::Bt709Video))
+            .expect("p010 frame 2");
+        assert_eq!(bridge.p010_bgra_pool.len(), 1);
+        let buf_a = bridge.p010_bgra_pool.peek_all_ptrs_and_caps()[0];
+        assert_eq!(buf_a.1, bgra_small);
+
+        // Frame 3 pops buffer A and recycles buffer B.
+        bridge
+            .push_frame(&surface, &make_frame(3, 320, 240, ColorMatrix::Bt709Full))
+            .expect("p010 frame 3");
+        assert_eq!(bridge.p010_bgra_pool.len(), 1);
+        let buf_b = bridge.p010_bgra_pool.peek_all_ptrs_and_caps()[0];
+        assert_eq!(buf_b.1, bgra_small);
+
+        // Steady state alternates A and B with zero reallocations for both Full and Video ranges.
+        let mut seen = std::collections::HashSet::new();
+        seen.insert(buf_a);
+        seen.insert(buf_b);
+        for id in 4..=12 {
+            let matrix = if id % 2 == 0 {
+                ColorMatrix::Bt709Full
+            } else {
+                ColorMatrix::Bt709Video
+            };
+            bridge
+                .push_frame(&surface, &make_frame(id, 320, 240, matrix))
+                .expect("steady p010 frame");
+            assert_eq!(bridge.p010_bgra_pool.len(), 1);
+            let recycled = bridge.p010_bgra_pool.peek_all_ptrs_and_caps()[0];
+            assert!(
+                seen.contains(&recycled),
+                "steady-state P010 frame {id} must reuse warmed buffer pointer (got {recycled:?}, known {seen:?})"
+            );
+            assert_eq!(recycled.1, bgra_small);
+        }
+
+        // Grow to 640x480 and then shrink back down to 320x240.
+        let bgra_med = 640 * 480 * 4;
+        bridge
+            .push_frame(&surface, &make_frame(13, 640, 480, ColorMatrix::Bt709Full))
+            .expect("med frame 1");
+        bridge
+            .push_frame(&surface, &make_frame(14, 640, 480, ColorMatrix::Bt709Video))
+            .expect("med frame 2");
+        assert_eq!(
+            bridge.p010_bgra_pool.peek_all_ptrs_and_caps()[0].1,
+            bgra_med
+        );
+
+        // Oversized buffer above cap is dropped on recycle; pool stays bounded at max_slots.
+        let pool = BgraPlanePool::new(2, 1024);
+        pool.recycle([Vec::with_capacity(2048), Vec::new()]);
+        assert_eq!(pool.len(), 0);
+        for _ in 0..5 {
+            pool.recycle([Vec::with_capacity(256), Vec::new()]);
+        }
+        assert_eq!(pool.len(), 2);
+
+        // Downsizing prunes all oversized idle buffers.
+        let multi_pool = BgraPlanePool::new(4, P010_BGRA_POOL_MAX_BYTES);
+        let large_4k = 3840 * 2160 * 4;
+        for _ in 0..4 {
+            multi_pool.recycle([Vec::with_capacity(large_4k), Vec::new()]);
+        }
+        assert_eq!(multi_pool.len(), 4);
+        let small = multi_pool.take(bgra_small);
+        assert_eq!(multi_pool.len(), 0);
+        assert_eq!(small.capacity(), bgra_small);
+
+        drop(surface);
+        assert_eq!(bridge.p010_bgra_pool.len(), 2);
     }
 }

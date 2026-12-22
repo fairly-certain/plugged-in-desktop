@@ -715,13 +715,16 @@ pub(crate) fn p422_10_to_bgra(planes: Nv12PlanesRef<'_>) -> Result<Vec<u8>, Stri
     Ok(out)
 }
 
-/// Convert 10-bit 4:2:0 biplanar `P010` (`'xf20'` / `P010_10LE`, 10 bits in the MSBs of each
-/// native-endian `u16`) planes into tightly packed BGRA8 (`width * height * 4` bytes, alpha 255)
-/// written into `out`, using the BT.709 full-range or video-range matrix in `planes.matrix`.
-///
-/// Returns an error without panicking or modifying `out` for a non-`P010` format, zero or odd
-/// dimensions, strides shorter than one row, or planes shorter than the dimensions require.
-pub(crate) fn p010_to_bgra(planes: Nv12PlanesRef<'_>, out: &mut Vec<u8>) -> Result<(), String> {
+/// Validated geometry and output size for a `P010` CPU conversion.
+struct ValidatedP010 {
+    width: usize,
+    height: usize,
+    layout: PlaneLayout,
+    out_len: usize,
+    full: bool,
+}
+
+fn validate_p010(planes: Nv12PlanesRef<'_>) -> Result<ValidatedP010, String> {
     if planes.pixel_format != PixelFormat::P010 {
         return Err(format!(
             "P010 CPU conversion got {:?} planes",
@@ -778,28 +781,64 @@ pub(crate) fn p010_to_bgra(planes: Nv12PlanesRef<'_>, out: &mut Vec<u8>) -> Resu
         ));
     };
 
-    out.clear();
-    out.resize(out_len, 0);
-    let layout = PlaneLayout {
-        y_stride: planes.y_stride,
-        uv_stride: planes.uv_stride,
-        y_row_bytes: row_bytes,
-        uv_row_bytes: row_bytes,
-        out_row_bytes,
-    };
-    let format = StripeFormat::P010 {
+    Ok(ValidatedP010 {
+        width,
+        height,
+        layout: PlaneLayout {
+            y_stride: planes.y_stride,
+            uv_stride: planes.uv_stride,
+            y_row_bytes: row_bytes,
+            uv_row_bytes: row_bytes,
+            out_row_bytes,
+        },
+        out_len,
         full: matches!(planes.matrix, ColorMatrix::Bt709Full),
+    })
+}
+
+/// Validate `P010` planes and return the required tightly packed BGRA8 byte length.
+pub(crate) fn p010_output_len(planes: Nv12PlanesRef<'_>) -> Result<usize, String> {
+    validate_p010(planes).map(|validated| validated.out_len)
+}
+
+/// Convert 10-bit 4:2:0 biplanar `P010` (`'xf20'` / `P010_10LE`, 10 bits in the MSBs of each
+/// native-endian `u16`) planes into tightly packed BGRA8 (`width * height * 4` bytes, alpha 255)
+/// written directly into `dst`, using the BT.709 full-range or video-range matrix in
+/// `planes.matrix`.
+///
+/// Reuses `dst`'s existing allocation without reallocating (or zero-filling when `dst.len()`
+/// already equals `width * height * 4`). Returns an error without panicking or modifying `dst`
+/// for a non-`P010` format, zero or odd dimensions, strides shorter than one row, or planes
+/// shorter than the dimensions require.
+pub(crate) fn p010_to_bgra_into(
+    planes: Nv12PlanesRef<'_>,
+    dst: &mut Vec<u8>,
+) -> Result<(), String> {
+    let validated = validate_p010(planes)?;
+    if dst.len() != validated.out_len {
+        dst.clear();
+        dst.resize(validated.out_len, 0);
+    }
+    let format = StripeFormat::P010 {
+        full: validated.full,
     };
     run_row_stripes(
         format,
-        width,
-        height,
-        layout,
+        validated.width,
+        validated.height,
+        validated.layout,
         planes.y_plane,
         planes.uv_plane,
-        out,
+        dst,
     );
     Ok(())
+}
+
+/// Convert 10-bit 4:2:0 biplanar `P010` planes into tightly packed BGRA8 written into `out`.
+/// Thin wrapper around [`p010_to_bgra_into`] retained for tests.
+#[cfg(test)]
+pub(crate) fn p010_to_bgra(planes: Nv12PlanesRef<'_>, out: &mut Vec<u8>) -> Result<(), String> {
+    p010_to_bgra_into(planes, out)
 }
 
 /// Convert 8-bit 4:4:4 biplanar `P444_8` (`'444f'`) planes to tightly packed BGRA8
@@ -1830,5 +1869,54 @@ mod tests {
             },
             "NV12-sized planes labelled P010",
         );
+    }
+
+    #[test]
+    fn p010_to_bgra_into_reuses_buffer_and_matches_p010_to_bgra_for_full_and_video() {
+        let width = 320u32;
+        let height = 240u32;
+        let expected_len = (width as usize) * (height as usize) * BGRA_BYTES;
+
+        let mut dst = Vec::new();
+        let (first, _) = generate_test_card_with_format(width, height, 1, PixelFormat::P010);
+        p010_to_bgra_into(first.planes(), &mut dst).expect("warm P010 full");
+        let warm_ptr = dst.as_ptr() as usize;
+        let warm_cap = dst.capacity();
+        assert_eq!(dst.len(), expected_len);
+
+        // Overwrite with a non-zero sentinel to confirm same-length reuse overwrites every byte.
+        dst.fill(0x5A);
+
+        for (frame_id, matrix) in [
+            (2, ColorMatrix::Bt709Full),
+            (3, ColorMatrix::Bt709Video),
+            (4, ColorMatrix::Bt709Full),
+            (5, ColorMatrix::Bt709Video),
+        ] {
+            let (card, _) =
+                generate_test_card_with_format(width, height, frame_id, PixelFormat::P010);
+            let planes = Nv12PlanesRef {
+                matrix,
+                ..card.planes()
+            };
+            let mut reference = Vec::new();
+            p010_to_bgra(planes, &mut reference).expect("reference p010_to_bgra");
+
+            p010_to_bgra_into(planes, &mut dst).expect("reused p010_to_bgra_into");
+            assert_eq!(
+                dst.as_ptr() as usize,
+                warm_ptr,
+                "frame {frame_id} ({matrix:?}) must reuse buffer pointer"
+            );
+            assert_eq!(
+                dst.capacity(),
+                warm_cap,
+                "frame {frame_id} ({matrix:?}) must keep buffer capacity"
+            );
+            assert_eq!(
+                dst, reference,
+                "frame {frame_id} ({matrix:?}) must be bit-identical to p010_to_bgra"
+            );
+        }
     }
 }
