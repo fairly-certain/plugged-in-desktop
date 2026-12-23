@@ -38,11 +38,11 @@ macos-fast-udp = ["plugged-in-session/macos-fast-udp"]
 arc-swap = "1"
 serde_json = "1"
 plugged-in-desktop-surface = { path = "crates/plugged-in-desktop-surface" }
-plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47" }
-plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47" }
-plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47" }
-plugged-in-seat-client = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47" }
-plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47" }
+plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736" }
+plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736" }
+plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736" }
+plugged-in-seat-client = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736" }
+plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736" }
 rune = { git = "https://github.com/fairly-certain/rune.git", rev = "74553320438908d3983694841e008238b77042cc", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "metal-backend", "native-surface", "svg", "tooling", "wayland-csd-title", "x11"] }
 rune-kit = { git = "https://github.com/fairly-certain/rune.git", rev = "74553320438908d3983694841e008238b77042cc", default-features = false }
 rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev = "74553320438908d3983694841e008238b77042cc" }
@@ -60,8 +60,8 @@ undocumented_unsafe_blocks = "deny"
 await_holding_lock = "deny"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-plugged-in-transport = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47" }
-plugged-in-wgpu = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47" }
-plugged-in-seat = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "cfd18653fad87ef6c681036c1c451722b91c5d47" }
+plugged-in-transport = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736" }
+plugged-in-wgpu = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736" }
+plugged-in-seat = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "7c1870fe9697863e779868077661b0ce07441736" }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
