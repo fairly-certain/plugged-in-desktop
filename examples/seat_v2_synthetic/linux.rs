@@ -203,6 +203,9 @@ async fn negotiate(
         control_candidates: vec![],
         media_candidates: vec![],
         max_fps: None,
+        requested_width: None,
+        requested_height: None,
+        video_chroma: None,
     };
     let SeatResponse::ScreenOffer { offer } = viewer.handle_request(prepare).await else {
         return Err("prepare failed".into());

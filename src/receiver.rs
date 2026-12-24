@@ -1418,6 +1418,9 @@ pub(crate) fn prepare_seat_screen_viewer<C: SeatClient>(
             control_candidates,
             media_candidates,
             max_fps: Some(120),
+            requested_width: None,
+            requested_height: None,
+            video_chroma: None,
         })
         .map_err(|e| format!("plugged-in-agent refused PrepareScreenViewer: {e}"))?;
     if offer.session_id != session_id {
