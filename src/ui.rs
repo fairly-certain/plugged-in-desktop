@@ -3438,76 +3438,82 @@ fn peers_view(state: &ViewerState, p: Paint) -> El {
         }
     }
 
-    view_col.child(
-        col()
-            .w_full()
-            .fill(p.bg_panel())
-            .border(1.0, p.border())
-            .radius(METRICS.radius)
-            .padding(METRICS.pad_card)
-            .gap(METRICS.gap_sm)
-            .child(
-                text("Video link and remote input")
-                    .font(p.title())
-                    .color(p.text()),
-            )
-            .child(
-                text(format!(
-                    "Peer {} · {} · round trip {} · input events sent {}{host_abr}",
-                    t.peer_label,
-                    t.transport_label,
-                    timing(t.rtt_ms),
-                    state.input_events_sent
-                ))
-                .font(p.mono_metric())
-                .color(p.muted())
-                .wrap()
-                .w_full(),
-            )
-            .child(
-                row()
-                    .gap(METRICS.gap_sm)
-                    .flex_wrap()
-                    .child(
-                        Button::new(if state.input_forwarding {
-                            "Remote input: on"
-                        } else {
-                            "Remote input: off"
-                        })
-                        .variant(ButtonVariant::Neutral)
-                        .disabled(!has_live_session || !state.video_peer_connected)
-                        .on_press(|s: &mut ViewerState, tx: &mut Tx| {
-                            let next = !s.input_forwarding;
-                            s.set_input_forwarding(next);
-                            s.flush_pointer_mode(tx);
-                        })
-                        .build(p.k)
-                        .key("peers-toggle-input")
-                        .help(if has_video_session {
-                            "Send this computer's keyboard and mouse to the remote screen over the video link"
-                        } else {
-                            "Connect to a video peer to toggle remote input"
-                        }),
-                    )
-                    .child(
-                        Button::new("Request keyframe")
+    view_col
+        .child(
+            col()
+                .w_full()
+                .fill(p.bg_panel())
+                .border(1.0, p.border())
+                .radius(METRICS.radius)
+                .padding(METRICS.pad_card)
+                .gap(METRICS.gap_sm)
+                .child(
+                    text("Video link and remote input")
+                        .font(p.title())
+                        .color(p.text()),
+                )
+                .child(
+                    text(format!(
+                        "Peer {} · {} · round trip {} · input events sent {}{host_abr}",
+                        t.peer_label,
+                        t.transport_label,
+                        timing(t.rtt_ms),
+                        state.input_events_sent
+                    ))
+                    .font(p.mono_metric())
+                    .color(p.muted())
+                    .wrap()
+                    .w_full(),
+                )
+                .child(
+                    row()
+                        .gap(METRICS.gap_sm)
+                        .flex_wrap()
+                        .child(
+                            Button::new(if state.input_forwarding {
+                                "Remote input: on"
+                            } else {
+                                "Remote input: off"
+                            })
                             .variant(ButtonVariant::Neutral)
-                            .disabled(!has_video_session)
-                            .on_press(|s: &mut ViewerState| {
-                                if let Some(sess) = &s.session {
-                                    sess.send(SessionCommand::ForceKeyframe);
-                                }
+                            .disabled(!has_live_session || !state.video_peer_connected)
+                            .on_press(|s: &mut ViewerState, tx: &mut Tx| {
+                                let next = !s.input_forwarding;
+                                s.set_input_forwarding(next);
+                                s.flush_pointer_mode(tx);
                             })
                             .build(p.k)
-                            .key("peers-force-idr")
+                            .key("peers-toggle-input")
                             .help(if has_video_session {
-                                "Ask the host for a full keyframe to repair a broken picture"
+                                "Send this computer's keyboard and mouse to the remote screen over the video link"
                             } else {
-                                "Connect to a video peer to request a keyframe"
+                                "Connect to a video peer to toggle remote input"
                             }),
-                    ),
-            ),
-    )
+                        )
+                        .child(
+                            Button::new("Request keyframe")
+                                .variant(ButtonVariant::Neutral)
+                                .disabled(!has_video_session)
+                                .on_press(|s: &mut ViewerState| {
+                                    if let Some(sess) = &s.session {
+                                        sess.send(SessionCommand::ForceKeyframe);
+                                    }
+                                })
+                                .build(p.k)
+                                .key("peers-force-idr")
+                                .help(if has_video_session {
+                                    "Ask the host for a full keyframe to repair a broken picture"
+                                } else {
+                                    "Connect to a video peer to request a keyframe"
+                                }),
+                        ),
+                ),
+        )
+        .child(plugged_in_desktop_io_fabric::io_routing_panel(
+            &state.io_fabric,
+            p.dark,
+            |s: &mut ViewerState, act| s.dispatch_io_fabric_action(act),
+        ))
 }
 
 fn permission_entry_row(entry: &PermissionEntry, settings_supported: bool, p: Paint) -> El {

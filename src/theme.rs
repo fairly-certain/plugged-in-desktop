@@ -28,7 +28,7 @@ pub(crate) const METRICS: Metrics = Metrics {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Paint {
-    dark: bool,
+    pub(crate) dark: bool,
     pub(crate) k: &'static Kit,
 }
 

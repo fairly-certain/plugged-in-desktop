@@ -24,6 +24,7 @@
 
 mod capture;
 mod host_timings;
+mod io_fabric_worker;
 mod keymap;
 mod link_hud;
 mod receiver;
@@ -541,6 +542,7 @@ fn main() {
         .map_or(HostSourceMode::Display, |c| c.initial_host_source);
     let flight_out = cli.flight_out.clone();
     let session = receiver::spawn_session(cli.session, surface.clone(), handle.clone());
+    let io_worker = io_fabric_worker::spawn(handle.clone());
 
     spawn_bench_harness(
         cli.bench_duration,
@@ -560,6 +562,7 @@ fn main() {
             flight_out,
             session,
         )
+        .with_io_fabric_worker(io_worker)
         .with_show_hud(show_hud)
     })
     .run();

@@ -14,7 +14,11 @@ import tomllib
 from urllib.parse import parse_qs, urlparse
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-MANIFESTS = (ROOT / "Cargo.toml", ROOT / "crates/plugged-in-desktop-surface/Cargo.toml")
+MANIFESTS = (
+    ROOT / "Cargo.toml",
+    ROOT / "crates/plugged-in-desktop-surface/Cargo.toml",
+    ROOT / "crates/plugged-in-desktop-io-fabric/Cargo.toml",
+)
 REPOS = {
     "plugged-in": "https://github.com/fairly-certain/plugged-in.git",
     "rune": "https://github.com/fairly-certain/rune.git",
@@ -225,7 +229,11 @@ def verify_workspace(root: pathlib.Path) -> tuple[list[str], dict[str, str], int
     pins: dict[str, set[str]] = {name: set() for name in REPOS}
     urls_seen: dict[str, set[str]] = {name: set() for name in REPOS}
 
-    manifests = (root / "Cargo.toml", root / "crates/plugged-in-desktop-surface/Cargo.toml")
+    manifests = (
+        root / "Cargo.toml",
+        root / "crates/plugged-in-desktop-surface/Cargo.toml",
+        root / "crates/plugged-in-desktop-io-fabric/Cargo.toml",
+    )
     root_data = tomllib.loads(manifests[0].read_text(encoding="utf-8"))
     check_profiles(root_data, errors)
 

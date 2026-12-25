@@ -1,0 +1,25 @@
+[package]
+name = "plugged-in-desktop-io-fabric"
+version = "0.2.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Shared zero-unsafe Rune I/O Routing panel backed by io-fabric-client for plugged-in-desktop and somewhere-desktop."
+
+[dependencies]
+io-fabric-client = { git = "https://github.com/fairly-certain/io-fabric.git", rev = "729d3a71c7fd79ce630000a60b58d14c64364a95" }
+io-fabric-protocol = { git = "https://github.com/fairly-certain/io-fabric.git", rev = "729d3a71c7fd79ce630000a60b58d14c64364a95" }
+rune = { git = "https://github.com/fairly-certain/rune.git", rev = "968adec00a36a934288e23beab679680ed643423", default-features = false }
+rune-kit = { git = "https://github.com/fairly-certain/rune.git", rev = "968adec00a36a934288e23beab679680ed643423", default-features = false }
+rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev = "968adec00a36a934288e23beab679680ed643423" }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"

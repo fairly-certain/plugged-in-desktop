@@ -51,11 +51,13 @@ use crate::capture::{
     CAPTURE_HUD_TTL_US, HUD_INPUT_RELEASED, RelativeMouseAccumulator, RtTapBridge,
     WAKE_KEY_AUTO_LOCK, WAKE_KEY_CAPTURE_HUD, pointer_button_to_wire,
 };
+use crate::io_fabric_worker::IoFabricWorkerHandle;
 use crate::link_hud::{FlightBundleSnapshot, LinkRoute, WaterfallHud};
 use crate::receiver::{
     EXIT_TEARDOWN_BUDGET, ExitStep, ExitTeardown, PreparedSeatScreenViewer, RuneScreenShareHost,
     ViewerExit, ViewerScope, run_exit_teardown,
 };
+use plugged_in_desktop_io_fabric::{IoFabricAction, IoFabricPanelState};
 use plugged_in_desktop_surface::geometry::{fit_rect, local_to_stream_norm};
 
 /// Top-level workspace tab in `plugged-in-desktop`.
@@ -3822,6 +3824,8 @@ pub(crate) struct ViewerState {
     pub(crate) last_disconnect_summary: Option<crate::link_hud::RedactedAttemptInput>,
     pub(crate) notice: Option<String>,
     pub(crate) session: Option<SessionHandle>,
+    pub(crate) io_fabric: IoFabricPanelState,
+    pub(crate) io_fabric_worker: Option<IoFabricWorkerHandle>,
 }
 
 impl Default for ViewerState {
@@ -3910,6 +3914,8 @@ impl Default for ViewerState {
             last_disconnect_summary: None,
             notice: None,
             session: None,
+            io_fabric: IoFabricPanelState::default(),
+            io_fabric_worker: None,
         };
         state.sync_cursor_offset();
         state
@@ -5800,7 +5806,25 @@ impl ViewerState {
 
     /// Window close or app quit. Runs the session's bounded exit teardown. Both hooks call
     /// this and the second call does nothing (`None`).
+    pub(crate) fn with_io_fabric_worker(mut self, worker: IoFabricWorkerHandle) -> Self {
+        self.io_fabric.socket_label = worker.socket_label().to_owned();
+        self.io_fabric_worker = Some(worker);
+        self
+    }
+
+    pub(crate) fn dispatch_io_fabric_action(&mut self, action: IoFabricAction) {
+        if let Some(worker) = &self.io_fabric_worker {
+            self.io_fabric.busy = true;
+            worker.send(action);
+        } else {
+            self.io_fabric.apply_preview_action(&action);
+        }
+    }
+
     pub(crate) fn teardown_for_exit(&mut self) -> Option<ExitTeardown> {
+        if let Some(worker) = &self.io_fabric_worker {
+            worker.stop();
+        }
         self.consumed_keys.clear();
         self.remote_held.clear();
         self.key_translator.reset();
@@ -6206,6 +6230,7 @@ impl ViewerState {
         s.tab = ShellTab::Peers;
         s.host_streaming = true;
         s.host_target = Some("192.168.0.65:24940".into());
+        s.io_fabric = IoFabricPanelState::sample_desk();
         s
     }
 

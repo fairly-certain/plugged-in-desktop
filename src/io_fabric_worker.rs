@@ -1,0 +1,148 @@
+//! Background Unix-socket worker for `io-fabric-client` inside `plugged-in-desktop`.
+//!
+//! Keeps all blocking socket RPCs off the Rune UI thread and pushes snapshots via
+//! `AppHandle::update_if` only when daemon state actually changes.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use plugged_in_desktop_io_fabric::{
+    FabricClient, IoFabricAction, UnixFabricClient, default_socket_path, execute_action,
+};
+use rune::AppHandle;
+
+use crate::state::ViewerState;
+
+const POLL_INTERVAL: Duration = Duration::from_millis(1500);
+
+/// Cloneable handle owned by `ViewerState` to dispatch actions and stop the worker cleanly.
+#[derive(Clone, Debug)]
+pub(crate) struct IoFabricWorkerHandle {
+    tx: mpsc::Sender<IoFabricAction>,
+    stop: Arc<AtomicBool>,
+    socket_label: String,
+}
+
+impl IoFabricWorkerHandle {
+    pub(crate) fn send(&self, action: IoFabricAction) {
+        let _ = self.tx.send(action);
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn socket_label(&self) -> &str {
+        &self.socket_label
+    }
+}
+
+/// Spawn one dedicated background thread polling `io-fabric.sock` and executing UI actions.
+pub(crate) fn spawn(handle: AppHandle<ViewerState>) -> IoFabricWorkerHandle {
+    let socket_label = default_socket_path()
+        .map_or_else(|| "io-fabric.sock".to_owned(), |p| p.display().to_string());
+    let (tx, rx) = mpsc::channel::<IoFabricAction>();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let label_bg = socket_label.clone();
+
+    let _ = std::thread::Builder::new()
+        .name("plugged-in-io-fabric".into())
+        .spawn(move || {
+            let client = UnixFabricClient::default_user()
+                .map(|c| c.with_timeout(Duration::from_millis(1200)));
+            let mut initialized = false;
+
+            while !stop_bg.load(Ordering::Acquire) {
+                let pending = if initialized {
+                    rx.recv_timeout(POLL_INTERVAL).ok()
+                } else {
+                    initialized = true;
+                    None
+                };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+
+                let Some(client) = &client else {
+                    let label = label_bg.clone();
+                    handle.update_if(move |s, _| {
+                        let msg = "Unable to resolve user socket path (HOME unset).".to_owned();
+                        if s.io_fabric.error.as_deref() == Some(msg.as_str()) {
+                            return false;
+                        }
+                        s.io_fabric.socket_label = label;
+                        s.io_fabric.status = None;
+                        s.io_fabric.error = Some(msg);
+                        s.io_fabric.busy = false;
+                        true
+                    });
+                    continue;
+                };
+
+                if let Some(action) = pending {
+                    let result = execute_action(client, &action);
+                    let label = label_bg.clone();
+                    handle.update_if(move |s, _| {
+                        s.io_fabric.socket_label = label;
+                        s.io_fabric.busy = false;
+                        match result {
+                            Ok((status, note)) => {
+                                s.io_fabric.status = Some(status);
+                                s.io_fabric.error = None;
+                                s.io_fabric.last_action = note;
+                            }
+                            Err(err) => {
+                                s.io_fabric.error = Some(err);
+                            }
+                        }
+                        true
+                    });
+                    continue;
+                }
+
+                // Periodic poll: update UI only if status or error actually changed.
+                match client.status() {
+                    Ok(status) => {
+                        let label = label_bg.clone();
+                        handle.update_if(move |s, _| {
+                            if s.io_fabric.status.as_ref() == Some(&status)
+                                && s.io_fabric.error.is_none()
+                            {
+                                return false;
+                            }
+                            s.io_fabric.socket_label = label;
+                            s.io_fabric.status = Some(status);
+                            s.io_fabric.error = None;
+                            s.io_fabric.busy = false;
+                            true
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let label = label_bg.clone();
+                        handle.update_if(move |s, _| {
+                            if s.io_fabric.status.is_none()
+                                && s.io_fabric.error.as_deref() == Some(msg.as_str())
+                            {
+                                return false;
+                            }
+                            s.io_fabric.socket_label = label;
+                            s.io_fabric.status = None;
+                            s.io_fabric.error = Some(msg);
+                            s.io_fabric.busy = false;
+                            true
+                        });
+                    }
+                }
+            }
+        });
+
+    IoFabricWorkerHandle {
+        tx,
+        stop,
+        socket_label,
+    }
+}

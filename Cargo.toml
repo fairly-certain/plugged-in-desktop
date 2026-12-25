@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     ".",
     "crates/plugged-in-desktop-surface",
+    "crates/plugged-in-desktop-io-fabric",
 ]
 
 [package]
@@ -78,6 +79,7 @@ macos-fast-udp = ["plugged-in-session/macos-fast-udp"]
 arc-swap = "1"
 serde_json = "1"
 plugged-in-desktop-surface = { path = "crates/plugged-in-desktop-surface" }
+plugged-in-desktop-io-fabric = { path = "crates/plugged-in-desktop-io-fabric" }
 plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "b34e2ae1dd333f8d5a6b8fec08bca4feb52511c8" }
 plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "b34e2ae1dd333f8d5a6b8fec08bca4feb52511c8" }
 plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "b34e2ae1dd333f8d5a6b8fec08bca4feb52511c8" }
