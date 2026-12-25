@@ -12,6 +12,7 @@
 - Never hard-clamp negotiated receiver `max_fps` to `60` on seat offers or harness paths (`1..=120` is supported; `120` is advertised for seat offers).
 - Preserve zero-copy GPU presentation and `CAFrameRateRange` 120 Hz ProMotion cadence on macOS (`present_call_to_vsync max <= 8.5 ms` on 120 Hz displays).
 - Keep cross-platform compilation warning-free on both Linux and macOS (`RUSTUP_TOOLCHAIN=ohm make check` locally; see `../AGENTS.md` and `Makefile` for Ohm build-dir and stock-cargo release/CI rules). Gate macOS-only RT tap helpers cleanly instead of leaving Linux `dead_code` warnings.
+- Pass `--rune-trace-out <path.json>` (zero cost when omitted) to dump live Rune UI/GPU/`PresentWorker` spans on exit, then merge with `plugged-in-bench analyze-trace <host.trace.jsonl> <viewer.trace.jsonl> --perfetto-out <merged.json> --rune-trace <path.json>`.
 
 ## Installs, Hooks & Signing
 - **macOS:** Install `/Applications/Plugged-In.app` via `scripts/install-macos.sh` (`CODESIGN_IDENTITY` is auto-detected; override with `CODESIGN_IDENTITY="$(../somewhere/tools/scripts/detect-codesign-identity.sh)"` or `CODESIGN_IDENTITY="Apple Development: <your-signing-identity>"`), then verify with `codesign --verify --deep --strict --verbose=2 /Applications/Plugged-In.app` and `../plugged-in/scripts/check-macos-codesign-contract.py --verify-installed`.

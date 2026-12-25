@@ -28,6 +28,7 @@ mod io_fabric_worker;
 mod keymap;
 mod link_hud;
 mod receiver;
+mod rune_trace;
 #[cfg(target_os = "linux")]
 mod share_sound;
 mod state;
@@ -72,6 +73,7 @@ struct CliConfig {
     /// Explicit CLI harness session; `None` (production seat mode) binds no UDP sockets.
     session: Option<SessionConfig>,
     flight_out: Option<PathBuf>,
+    rune_trace_out: Option<PathBuf>,
     bench_duration: Option<Duration>,
     drive_input: Option<DriveWorkload>,
     no_hud: bool,
@@ -84,7 +86,7 @@ const HARNESS_DEFAULT_LISTEN: SocketAddr =
 const USAGE: &str = "Usage: plugged-in-desktop \
 [--listen <ip:port> [--media-listen <ip:port>]] [--host <ip:port> [--host-media <ip:port>]] \
 [--source display|virtual|synthetic] [--max-fps <1..=120>] \
-[--trace-out <path.jsonl>] [--flight-out <path.jsonl>] \
+[--trace-out <path.jsonl>] [--flight-out <path.jsonl>] [--rune-trace-out <path.json>] \
 [--bench-duration <secs>] [--drive-input rapid_mouse_sweep|burst_scroll_and_type] \
 [--noop-injector] [--no-hud]";
 
@@ -145,6 +147,7 @@ fn parse_cli_from(args: &[String]) -> Result<CliConfig, String> {
     let mut max_fps: Option<u32> = None;
     let mut trace_out: Option<PathBuf> = None;
     let mut flight_out: Option<PathBuf> = None;
+    let mut rune_trace_out: Option<PathBuf> = None;
     let mut bench_duration: Option<Duration> = None;
     let mut drive_input: Option<DriveWorkload> = None;
     let mut use_noop_injector = false;
@@ -202,6 +205,11 @@ fn parse_cli_from(args: &[String]) -> Result<CliConfig, String> {
             "--flight-out" => {
                 let path = next_flag_value(args, i, "--flight-out")?;
                 flight_out = Some(PathBuf::from(path));
+                i += 2;
+            }
+            "--rune-trace-out" => {
+                let path = next_flag_value(args, i, "--rune-trace-out")?;
+                rune_trace_out = Some(PathBuf::from(path));
                 i += 2;
             }
             "--bench-duration" => {
@@ -268,6 +276,7 @@ fn parse_cli_from(args: &[String]) -> Result<CliConfig, String> {
     Ok(CliConfig {
         session,
         flight_out,
+        rune_trace_out,
         bench_duration,
         drive_input,
         no_hud,
@@ -528,6 +537,15 @@ fn main() {
         .on_quit(|s, _| {
             let _ = s.teardown_for_exit();
         });
+    let rune_trace = cli
+        .rune_trace_out
+        .map(|path| rune_trace::RuneTraceHandle::new(path, "plugged-in-desktop"));
+    let app = if let Some(ref trace) = rune_trace {
+        let obs = trace.clone();
+        app.on_frame_observation_when(trace.gate(), move |event| obs.observe(event))
+    } else {
+        app
+    };
     let handle = app.handle();
     let surface = NativeSurface::new();
     let listen_label = cli.session.as_ref().map(|c| c.listen_addr.to_string());
@@ -553,6 +571,7 @@ fn main() {
     );
 
     let show_hud = !cli.no_hud;
+    let init_trace = rune_trace.clone();
     app.init(move || {
         ViewerState::live(
             surface,
@@ -564,8 +583,12 @@ fn main() {
         )
         .with_io_fabric_worker(io_worker)
         .with_show_hud(show_hud)
+        .with_rune_trace(init_trace)
     })
     .run();
+    if let Some(trace) = rune_trace {
+        trace.flush_to_stderr();
+    }
 }
 
 #[cfg(test)]
@@ -589,6 +612,8 @@ mod tests {
             "/tmp/viewer.trace.jsonl",
             "--flight-out",
             "/tmp/viewer.flight.jsonl",
+            "--rune-trace-out",
+            "/tmp/viewer.rune.json",
             "--bench-duration",
             "12.5",
             "--drive-input",
@@ -621,6 +646,10 @@ mod tests {
             cli.flight_out.as_deref(),
             Some(std::path::Path::new("/tmp/viewer.flight.jsonl"))
         );
+        assert_eq!(
+            cli.rune_trace_out.as_deref(),
+            Some(std::path::Path::new("/tmp/viewer.rune.json"))
+        );
         assert_eq!(cli.bench_duration, Some(Duration::from_millis(12_500)));
         assert_eq!(cli.drive_input, Some(DriveWorkload::RapidMouseSweep));
     }
@@ -632,6 +661,7 @@ mod tests {
         assert!(parse_cli_from(&s(&["--bench-duration", "-5"])).is_err());
         assert!(parse_cli_from(&s(&["--trace-out"])).is_err());
         assert!(parse_cli_from(&s(&["--flight-out"])).is_err());
+        assert!(parse_cli_from(&s(&["--rune-trace-out"])).is_err());
         assert!(parse_cli_from(&s(&["--listen", "127.0.0.1:0"])).is_err());
         assert!(parse_cli_from(&s(&["--host", "127.0.0.1:0"])).is_err());
         assert!(parse_cli_from(&s(&["--listen", "not-an-addr"])).is_err());
@@ -652,6 +682,12 @@ mod tests {
         assert!(cli.session.is_none());
         let cli = parse_cli_from(&s(&["--flight-out", "/tmp/f.jsonl"])).expect("flight-out");
         assert!(cli.session.is_none());
+        let cli = parse_cli_from(&s(&["--rune-trace-out", "/tmp/r.json"])).expect("rune-trace-out");
+        assert!(cli.session.is_none());
+        assert_eq!(
+            cli.rune_trace_out.as_deref(),
+            Some(std::path::Path::new("/tmp/r.json"))
+        );
     }
 
     #[test]

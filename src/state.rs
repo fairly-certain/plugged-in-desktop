@@ -3827,6 +3827,7 @@ pub(crate) struct ViewerState {
     pub(crate) io_fabric: IoFabricPanelState,
     pub(crate) io_fabric_worker: Option<IoFabricWorkerHandle>,
     pub(crate) io_fabric_last_synced_focus: Option<(bool, String)>,
+    pub(crate) rune_trace: Option<crate::rune_trace::RuneTraceHandle>,
 }
 
 impl Default for ViewerState {
@@ -3918,6 +3919,7 @@ impl Default for ViewerState {
             io_fabric: IoFabricPanelState::default(),
             io_fabric_worker: None,
             io_fabric_last_synced_focus: None,
+            rune_trace: None,
         };
         state.sync_cursor_offset();
         state
@@ -5885,7 +5887,19 @@ impl ViewerState {
         }
     }
 
+    #[must_use]
+    pub(crate) fn with_rune_trace(
+        mut self,
+        rune_trace: Option<crate::rune_trace::RuneTraceHandle>,
+    ) -> Self {
+        self.rune_trace = rune_trace;
+        self
+    }
+
     pub(crate) fn teardown_for_exit(&mut self) -> Option<ExitTeardown> {
+        if let Some(trace) = self.rune_trace.take() {
+            trace.flush_to_stderr();
+        }
         if let Some(worker) = &self.io_fabric_worker {
             worker.stop();
         }
