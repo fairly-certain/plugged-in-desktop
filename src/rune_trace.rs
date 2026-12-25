@@ -111,7 +111,8 @@ impl RuneTraceHandle {
         recorder.set_recording(false);
         let export = recorder
             .snapshot()
-            .with_process_name(self.inner.process_name);
+            .with_process_name(self.inner.process_name)
+            .with_counters(true);
         Some(write_chrome_trace_export(&self.inner.path, &export))
     }
 
