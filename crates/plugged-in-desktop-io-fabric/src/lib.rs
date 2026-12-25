@@ -3,6 +3,10 @@
 
 #![forbid(unsafe_code)]
 
+mod focus;
+mod peer_card;
+
+pub use focus::resolve_focus_peer_id;
 pub use io_fabric_client::{
     ClientError, FabricClient, FakeFabricClient, UnixFabricClient, default_socket_path,
 };
@@ -11,17 +15,47 @@ pub use io_fabric_protocol::{
     PeerLinkSnapshot, PeerLinkSpec, PeerLinkState, TrustedPeerRecord,
 };
 
-use rune::{Color, El, LiveRegion, TextStyle, col, row, text};
-use rune_kit::{Button, ButtonVariant, Kit, StateColors};
+use peer_card::{
+    body_font, endpoint_row, endpoint_row_with_action, mono_font, peer_card, pill, section_font,
+    status_colors, title_font,
+};
+use rune::{El, LiveRegion, col, row, text};
+use rune_kit::{Button, ButtonVariant, Kit};
 
 /// Pure UI state snapshot for the shared I/O Routing panel.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IoFabricPanelState {
     pub status: Option<DaemonStatus>,
     pub error: Option<String>,
     pub busy: bool,
     pub last_action: Option<String>,
     pub socket_label: String,
+    pub preferred_out_device: Option<String>,
+    pub preferred_mic_device: Option<String>,
+    pub preferred_system_audio_target: Option<String>,
+    pub bidirectional: bool,
+    pub adaptive: bool,
+    pub fec: bool,
+    pub follow_mouse_focus: bool,
+}
+
+impl Default for IoFabricPanelState {
+    fn default() -> Self {
+        Self {
+            status: None,
+            error: None,
+            busy: false,
+            last_action: None,
+            socket_label: String::new(),
+            preferred_out_device: None,
+            preferred_mic_device: None,
+            preferred_system_audio_target: None,
+            bidirectional: false,
+            adaptive: true,
+            fec: false,
+            follow_mouse_focus: false,
+        }
+    }
 }
 
 impl IoFabricPanelState {
@@ -31,15 +65,82 @@ impl IoFabricPanelState {
         let client = FakeFabricClient::sample_desk();
         Self {
             status: client.status().ok(),
-            error: None,
-            busy: false,
-            last_action: None,
             socket_label: "fixture://io-fabric.sock".to_owned(),
+            ..Self::default()
+        }
+    }
+
+    /// Apply a pure local UI action without contacting the daemon.
+    ///
+    /// Returns `true` when `action` was handled locally, or `false` when it requires a daemon RPC.
+    pub fn apply_local_ui_action(&mut self, action: &IoFabricAction) -> bool {
+        match action {
+            IoFabricAction::SelectLocalEndpoint { kind, label } => {
+                match kind {
+                    EndpointKind::AudioOut => {
+                        if self.preferred_out_device.as_deref() == Some(label.as_str()) {
+                            self.preferred_out_device = None;
+                            self.last_action = Some(format!("Cleared preferred output: {label}"));
+                        } else {
+                            self.preferred_out_device = Some(label.clone());
+                            self.last_action = Some(format!("Preferred output: {label}"));
+                        }
+                    }
+                    EndpointKind::AudioIn => {
+                        if self.preferred_mic_device.as_deref() == Some(label.as_str()) {
+                            self.preferred_mic_device = None;
+                            self.last_action = Some(format!("Cleared preferred mic: {label}"));
+                        } else {
+                            self.preferred_mic_device = Some(label.clone());
+                            self.last_action = Some(format!("Preferred mic: {label}"));
+                        }
+                    }
+                    _ => {}
+                }
+                true
+            }
+            IoFabricAction::ToggleBidirectional => {
+                self.bidirectional = !self.bidirectional;
+                self.last_action = Some(format!(
+                    "Bidirectional {}",
+                    if self.bidirectional { "on" } else { "off" }
+                ));
+                true
+            }
+            IoFabricAction::ToggleAdaptive => {
+                self.adaptive = !self.adaptive;
+                self.last_action = Some(format!(
+                    "Adaptive {}",
+                    if self.adaptive { "on" } else { "off" }
+                ));
+                true
+            }
+            IoFabricAction::ToggleFec => {
+                self.fec = !self.fec;
+                self.last_action = Some(format!("FEC {}", if self.fec { "on" } else { "off" }));
+                true
+            }
+            IoFabricAction::ToggleFollowMouseFocus => {
+                self.follow_mouse_focus = !self.follow_mouse_focus;
+                self.last_action = Some(format!(
+                    "Follow mouse focus {}",
+                    if self.follow_mouse_focus { "on" } else { "off" }
+                ));
+                true
+            }
+            IoFabricAction::RefreshDevices
+            | IoFabricAction::FocusPeer(_)
+            | IoFabricAction::SetTrackGain { .. }
+            | IoFabricAction::DisconnectPeer(_)
+            | IoFabricAction::ConnectTrusted { .. } => false,
         }
     }
 
     /// Apply an in-memory action against a [`FakeFabricClient`] (used in headless preview scenes).
     pub fn apply_preview_action(&mut self, action: &IoFabricAction) {
+        if self.apply_local_ui_action(action) {
+            return;
+        }
         let Some(current) = self.status.clone() else {
             return;
         };
@@ -72,7 +173,21 @@ pub enum IoFabricAction {
         label: String,
         addr: String,
         fingerprint: String,
+        out_device: Option<String>,
+        mic_device: Option<String>,
+        system_audio_target: Option<String>,
+        bidirectional: bool,
+        adaptive: bool,
+        fec: bool,
     },
+    SelectLocalEndpoint {
+        kind: EndpointKind,
+        label: String,
+    },
+    ToggleBidirectional,
+    ToggleAdaptive,
+    ToggleFec,
+    ToggleFollowMouseFocus,
 }
 
 /// Execute an [`IoFabricAction`] against any [`FabricClient`] and return the refreshed [`DaemonStatus`].
@@ -113,24 +228,42 @@ pub fn execute_action(
             label,
             addr,
             fingerprint,
+            out_device,
+            mic_device,
+            system_audio_target,
+            bidirectional,
+            adaptive,
+            fec,
         } => {
             let peer_id = PeerId::new(label.clone()).map_err(|e| e.to_string())?;
             let spec = PeerLinkSpec {
                 peer_id,
                 addr: addr.clone(),
                 pin: Some(fingerprint.clone()),
-                capture_system_audio: cfg!(target_os = "linux"),
-                system_audio_target: None,
-                send_mic: cfg!(target_os = "macos"),
-                mic_device: None,
-                play_remote_audio: cfg!(target_os = "macos"),
-                out_device: None,
-                virtual_mic: cfg!(target_os = "linux"),
+                capture_system_audio: *bidirectional || cfg!(target_os = "linux"),
+                system_audio_target: system_audio_target.clone(),
+                send_mic: *bidirectional || cfg!(target_os = "macos"),
+                mic_device: mic_device.clone(),
+                play_remote_audio: *bidirectional || cfg!(target_os = "macos"),
+                out_device: out_device.clone(),
+                virtual_mic: *bidirectional || cfg!(target_os = "linux"),
                 gain_tenths_db: 0,
+                dtx: true,
+                codec: None,
+                fec: *fec,
+                adaptive: *adaptive,
             };
             let msg = client.connect_peer(spec).map_err(|e| e.to_string())?;
             let status = client.status().map_err(|e| e.to_string())?;
             Ok((status, Some(msg)))
+        }
+        IoFabricAction::SelectLocalEndpoint { .. }
+        | IoFabricAction::ToggleBidirectional
+        | IoFabricAction::ToggleAdaptive
+        | IoFabricAction::ToggleFec
+        | IoFabricAction::ToggleFollowMouseFocus => {
+            let status = client.status().map_err(|e| e.to_string())?;
+            Ok((status, None))
         }
     }
 }
@@ -180,100 +313,27 @@ pub fn format_endpoint_summary(ep: &EndpointDescriptor) -> String {
     parts.join(" · ")
 }
 
-fn status_colors(dark: bool, mut colors: StateColors) -> StateColors {
-    let luminance = colors.fg.luminance();
-    let max_lum = 0.09;
-    if !dark && luminance > max_lum {
-        colors.fg = colors.fg.mix(Color::BLACK, 1.0 - max_lum / luminance);
-    }
-    colors
-}
-
-fn neutral_colors(k: &'static Kit) -> StateColors {
-    StateColors {
-        bg: k.c.layer_01,
-        fg: k.c.text_muted,
-        border: k.c.border_muted,
-        icon: k.c.text_muted,
-    }
-}
-
-fn title_font(k: &'static Kit) -> TextStyle {
-    TextStyle {
-        size: 16.0,
-        tracking: -0.2,
-        ..k.ty.body_medium
-    }
-    .lh(22.0)
-}
-
-fn section_font(k: &'static Kit) -> TextStyle {
-    k.ty.body_medium.lh(20.0)
-}
-
-fn body_font(k: &'static Kit) -> TextStyle {
-    k.ty.body.lh(20.0)
-}
-
-fn mono_font(k: &'static Kit) -> TextStyle {
-    k.ty.small_medium.lh(16.0)
-}
-
-fn pill(label: impl Into<String>, fg: Color, bg: Color, k: &'static Kit) -> El {
-    row()
-        .fill(bg)
-        .radius(4.0)
-        .px(6.0)
-        .py(2.0)
-        .items_center()
-        .child(text(label.into()).font(mono_font(k)).color(fg))
-}
-
-fn endpoint_row(ep: &EndpointDescriptor, dark: bool, k: &'static Kit) -> El {
-    let mut header = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .flex_wrap()
-        .gap(6.0)
-        .child(
-            text(ep.label.clone())
-                .font(section_font(k))
-                .color(k.c.text_base),
-        );
-    let mut badges = row().gap(4.0).items_center().flex_wrap();
-    let neutral = status_colors(dark, neutral_colors(k));
-    badges = badges.child(pill(
-        endpoint_kind_label(&ep.kind),
-        neutral.fg,
-        neutral.bg,
-        k,
-    ));
-    if ep.supports_virtual_injection {
-        let info = status_colors(dark, k.c.info);
-        badges = badges.child(pill("Virtual", info.fg, info.bg, k));
-    }
-    if ep.is_default {
-        let ok = status_colors(dark, k.c.success);
-        badges = badges.child(pill("Default", ok.fg, ok.bg, k));
-    }
-    header = header.child(badges);
-
-    col()
-        .w_full()
-        .fill(k.c.layer_01)
-        .radius(6.0)
-        .px(8.0)
-        .py(6.0)
-        .gap(2.0)
-        .child(header)
-        .child(
-            text(format_endpoint_summary(ep))
-                .font(mono_font(k))
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
-        )
+fn toggle_button<S, F>(
+    label: &'static str,
+    active: bool,
+    key: &'static str,
+    action: IoFabricAction,
+    k: &'static Kit,
+    on_action: F,
+) -> El
+where
+    S: 'static,
+    F: Fn(&mut S, IoFabricAction) + Clone + 'static,
+{
+    Button::new(label)
+        .variant(if active {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Neutral
+        })
+        .on_press(move |s: &mut S| on_action(s, action.clone()))
+        .build(k)
+        .key(key)
 }
 
 /// Render the shared non-dogmatic **I/O Routing** Rune card for any host app state `S`.
@@ -396,6 +456,30 @@ where
         return card;
     };
 
+    if !status.active_call_clients.is_empty() {
+        let warn = status_colors(dark, k.c.warning);
+        card = card.child(
+            col()
+                .key("io-fabric-active-call-banner")
+                .w_full()
+                .fill(warn.bg)
+                .radius(6.0)
+                .padding(8.0)
+                .child(
+                    text(format!(
+                        "Active call pinned: {}",
+                        status.active_call_clients.join(", ")
+                    ))
+                    .font(body_font)
+                    .color(warn.fg)
+                    .role("status")
+                    .live_region(LiveRegion::Polite)
+                    .wrap()
+                    .w_full(),
+                ),
+        );
+    }
+
     let fp_short = &status.local_fingerprint[..status.local_fingerprint.len().min(16)];
     card = card.child(
         text(format!(
@@ -411,6 +495,45 @@ where
         .wrap()
         .w_full(),
     );
+
+    let toggles = row()
+        .key("io-fabric-link-toggles")
+        .w_full()
+        .gap(6.0)
+        .flex_wrap()
+        .child(toggle_button(
+            "Follow mouse focus",
+            state.follow_mouse_focus,
+            "io-fabric-toggle-follow-focus",
+            IoFabricAction::ToggleFollowMouseFocus,
+            k,
+            on_action.clone(),
+        ))
+        .child(toggle_button(
+            "Bidirectional",
+            state.bidirectional,
+            "io-fabric-toggle-bidirectional",
+            IoFabricAction::ToggleBidirectional,
+            k,
+            on_action.clone(),
+        ))
+        .child(toggle_button(
+            "Adaptive",
+            state.adaptive,
+            "io-fabric-toggle-adaptive",
+            IoFabricAction::ToggleAdaptive,
+            k,
+            on_action.clone(),
+        ))
+        .child(toggle_button(
+            "FEC",
+            state.fec,
+            "io-fabric-toggle-fec",
+            IoFabricAction::ToggleFec,
+            k,
+            on_action.clone(),
+        ));
+    card = card.child(toggles);
 
     // Local devices list (arbitrary count & kinds).
     let mut local_col = col().w_full().gap(6.0).child(
@@ -434,7 +557,48 @@ where
         );
     } else {
         for ep in &status.local_manifest.endpoints {
-            local_col = local_col.child(endpoint_row(ep, dark, k));
+            let picker = match &ep.kind {
+                EndpointKind::AudioOut | EndpointKind::AudioIn => {
+                    let selected = match &ep.kind {
+                        EndpointKind::AudioOut => {
+                            state.preferred_out_device.as_deref() == Some(ep.label.as_str())
+                        }
+                        EndpointKind::AudioIn => {
+                            state.preferred_mic_device.as_deref() == Some(ep.label.as_str())
+                        }
+                        _ => false,
+                    };
+                    let on_select = on_action.clone();
+                    let kind = ep.kind.clone();
+                    let label = ep.label.clone();
+                    let key = format!("io-fabric-select-{}", ep.id);
+                    Some(
+                        Button::new(if selected { "Preferred" } else { "Use" })
+                            .variant(if selected {
+                                ButtonVariant::Contrast
+                            } else {
+                                ButtonVariant::Neutral
+                            })
+                            .on_press(move |s: &mut S| {
+                                on_select(
+                                    s,
+                                    IoFabricAction::SelectLocalEndpoint {
+                                        kind: kind.clone(),
+                                        label: label.clone(),
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key(key),
+                    )
+                }
+                _ => None,
+            };
+            local_col = local_col.child(if picker.is_some() {
+                endpoint_row_with_action(ep, dark, k, picker)
+            } else {
+                endpoint_row(ep, dark, k)
+            });
         }
     }
     card = card.child(local_col);
@@ -503,6 +667,12 @@ where
                 let label = tp.label.clone();
                 let addr_c = addr.clone();
                 let fp = tp.fingerprint.clone();
+                let out_device = state.preferred_out_device.clone();
+                let mic_device = state.preferred_mic_device.clone();
+                let system_audio_target = state.preferred_system_audio_target.clone();
+                let bidirectional = state.bidirectional;
+                let adaptive = state.adaptive;
+                let fec = state.fec;
                 let key = format!("io-fabric-connect-{}", tp.label);
                 r = r.child(
                     Button::new("Connect")
@@ -514,6 +684,12 @@ where
                                     label: label.clone(),
                                     addr: addr_c.clone(),
                                     fingerprint: fp.clone(),
+                                    out_device: out_device.clone(),
+                                    mic_device: mic_device.clone(),
+                                    system_audio_target: system_audio_target.clone(),
+                                    bidirectional,
+                                    adaptive,
+                                    fec,
                                 },
                             );
                         })
@@ -529,173 +705,58 @@ where
     card
 }
 
-fn peer_card<S, F>(
-    peer: &PeerLinkSnapshot,
-    status: &DaemonStatus,
-    dark: bool,
-    k: &'static Kit,
-    on_action: F,
-) -> El
-where
-    S: 'static,
-    F: Fn(&mut S, IoFabricAction) + Clone + 'static,
-{
-    let mono_font = mono_font(k);
-    let (state_text, state_colors) = match &peer.state {
-        PeerLinkState::Connected => ("Connected".to_owned(), status_colors(dark, k.c.success)),
-        PeerLinkState::Connecting => ("Connecting".to_owned(), status_colors(dark, k.c.info)),
-        PeerLinkState::Reconnecting { attempt, .. } => (
-            format!("Reconnecting #{attempt}"),
-            status_colors(dark, k.c.warning),
-        ),
-        PeerLinkState::Disconnected => (
-            "Disconnected".to_owned(),
-            status_colors(dark, neutral_colors(k)),
-        ),
-    };
-
-    let mut badges = row().gap(4.0).items_center().flex_wrap().child(pill(
-        state_text,
-        state_colors.fg,
-        state_colors.bg,
-        k,
-    ));
-
-    if status.focused_peer == peer.peer_id {
-        let info = status_colors(dark, k.c.info);
-        badges = badges.child(pill("Focused", info.fg, info.bg, k));
-    }
-    if status.pinned_rules.values().any(|p| p == &peer.peer_id) {
-        let warn = status_colors(dark, k.c.warning);
-        badges = badges.child(pill("Call pinned", warn.fg, warn.bg, k));
-    }
-
-    let rtt = peer
-        .rtt_ms
-        .map_or_else(|| "—".to_owned(), |ms| format!("{ms} ms"));
-    let gain_db = f32::from(peer.gain_tenths_db) / 10.0;
-    let metrics_line = format!(
-        "{} · RTT {rtt} · tx {} / rx {} · underruns a:{}/m:{} · gain {gain_db:+.1} dB",
-        peer.remote_addr,
-        peer.tx_packets,
-        peer.rx_packets,
-        peer.audio_underruns,
-        peer.mic_underruns,
-    );
-
-    let pid_duck = peer.peer_id.clone();
-    let on_duck = on_action.clone();
-    let pid_unity = peer.peer_id.clone();
-    let on_unity = on_action.clone();
-    let pid_focus = peer.peer_id.clone();
-    let on_focus = on_action.clone();
-    let pid_disc = peer.peer_id.clone();
-    let on_disc = on_action;
-
-    let controls = row()
-        .w_full()
-        .gap(6.0)
-        .flex_wrap()
-        .child(
-            Button::new("Duck -6 dB")
-                .variant(ButtonVariant::Neutral)
-                .on_press(move |s: &mut S| {
-                    on_duck(
-                        s,
-                        IoFabricAction::SetTrackGain {
-                            peer_id: pid_duck.clone(),
-                            gain_tenths_db: -60,
-                        },
-                    );
-                })
-                .build(k)
-                .key(format!("io-fabric-duck-{}", peer.peer_id)),
-        )
-        .child(
-            Button::new("0 dB")
-                .variant(ButtonVariant::Neutral)
-                .on_press(move |s: &mut S| {
-                    on_unity(
-                        s,
-                        IoFabricAction::SetTrackGain {
-                            peer_id: pid_unity.clone(),
-                            gain_tenths_db: 0,
-                        },
-                    );
-                })
-                .build(k)
-                .key(format!("io-fabric-unity-{}", peer.peer_id)),
-        )
-        .child(
-            Button::new("Focus")
-                .variant(ButtonVariant::Neutral)
-                .on_press(move |s: &mut S| {
-                    on_focus(s, IoFabricAction::FocusPeer(pid_focus.clone()))
-                })
-                .build(k)
-                .key(format!("io-fabric-focus-{}", peer.peer_id)),
-        )
-        .child(
-            Button::new("Disconnect")
-                .variant(ButtonVariant::Neutral)
-                .on_press(move |s: &mut S| {
-                    on_disc(s, IoFabricAction::DisconnectPeer(pid_disc.clone()));
-                })
-                .build(k)
-                .key(format!("io-fabric-disconnect-{}", peer.peer_id)),
-        );
-
-    let mut box_col = col()
-        .key(format!("io-fabric-peer-{}", peer.peer_id))
-        .w_full()
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_muted)
-        .radius(6.0)
-        .padding(10.0)
-        .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(6.0)
-                .child(
-                    text(peer.peer_id.as_str().to_owned())
-                        .font(section_font(k))
-                        .color(k.c.text_base),
-                )
-                .child(badges),
-        )
-        .child(
-            text(metrics_line)
-                .font(mono_font)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
-        )
-        .child(controls);
-
-    if let Some(manifest) = &peer.remote_manifest {
-        for ep in &manifest.endpoints {
-            box_col = box_col.child(endpoint_row(ep, dark, k));
-        }
-    }
-    box_col
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use io_fabric_protocol::{DaemonRequest, DaemonResponse};
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingClient {
+        inner: FakeFabricClient,
+        requests: Arc<Mutex<Vec<DaemonRequest>>>,
+    }
+
+    impl RecordingClient {
+        fn new(status: DaemonStatus) -> Self {
+            Self {
+                inner: FakeFabricClient::new(status),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn recorded(&self) -> Vec<DaemonRequest> {
+            self.requests
+                .lock()
+                .expect("recording mutex poisoned")
+                .clone()
+        }
+    }
+
+    impl FabricClient for RecordingClient {
+        fn call(&self, req: &DaemonRequest) -> Result<DaemonResponse, ClientError> {
+            self.requests
+                .lock()
+                .expect("recording mutex poisoned")
+                .push(req.clone());
+            self.inner.call(req)
+        }
+    }
 
     #[test]
     fn sample_desk_and_custom_endpoint_labels_render_cleanly() {
         let mut state = IoFabricPanelState::sample_desk();
         assert!(state.status.is_some());
-        let el = io_routing_panel::<IoFabricPanelState, _>(&state, true, |s, act| {
+        assert!(state.adaptive);
+        assert!(!state.bidirectional);
+        assert!(!state.fec);
+        assert!(!state.follow_mouse_focus);
+
+        let _ = io_routing_panel::<IoFabricPanelState, _>(&state, true, |s, act| {
             s.apply_preview_action(&act);
         });
-        let _ = el;
+        let _ = io_routing_panel::<IoFabricPanelState, _>(&state, false, |s, act| {
+            s.apply_preview_action(&act);
+        });
 
         let custom = EndpointDescriptor {
             id: EndpointId::new("foot-pedal-1").expect("valid id"),
@@ -714,10 +775,180 @@ mod tests {
 
         let mac = PeerId::new("mac").expect("valid peer");
         state.apply_preview_action(&IoFabricAction::SetTrackGain {
-            peer_id: mac.clone(),
+            peer_id: mac,
             gain_tenths_db: -60,
         });
         let status = state.status.as_ref().expect("status present");
         assert_eq!(status.peers[0].gain_tenths_db, -60);
+    }
+
+    #[test]
+    fn apply_local_ui_action_handles_preferences_toggles_and_rpc_actions() {
+        let mut state = IoFabricPanelState::default();
+        assert!(state.adaptive);
+
+        // Select and clear preferred output.
+        assert!(
+            state.apply_local_ui_action(&IoFabricAction::SelectLocalEndpoint {
+                kind: EndpointKind::AudioOut,
+                label: "Desk Speakers".to_owned(),
+            })
+        );
+        assert_eq!(state.preferred_out_device.as_deref(), Some("Desk Speakers"));
+        assert!(
+            state.apply_local_ui_action(&IoFabricAction::SelectLocalEndpoint {
+                kind: EndpointKind::AudioOut,
+                label: "Desk Speakers".to_owned(),
+            })
+        );
+        assert_eq!(state.preferred_out_device, None);
+
+        // Select and clear preferred mic.
+        assert!(
+            state.apply_local_ui_action(&IoFabricAction::SelectLocalEndpoint {
+                kind: EndpointKind::AudioIn,
+                label: "Studio Mic".to_owned(),
+            })
+        );
+        assert_eq!(state.preferred_mic_device.as_deref(), Some("Studio Mic"));
+        assert!(
+            state.apply_local_ui_action(&IoFabricAction::SelectLocalEndpoint {
+                kind: EndpointKind::AudioIn,
+                label: "Studio Mic".to_owned(),
+            })
+        );
+        assert_eq!(state.preferred_mic_device, None);
+
+        // Non-audio endpoint kind is a no-op but returns true.
+        let before = state.clone();
+        assert!(
+            state.apply_local_ui_action(&IoFabricAction::SelectLocalEndpoint {
+                kind: EndpointKind::Camera,
+                label: "FaceTime HD".to_owned(),
+            })
+        );
+        assert_eq!(state.preferred_out_device, before.preferred_out_device);
+        assert_eq!(state.preferred_mic_device, before.preferred_mic_device);
+        assert_eq!(
+            state.preferred_system_audio_target,
+            before.preferred_system_audio_target
+        );
+
+        // Toggle flags.
+        assert!(state.apply_local_ui_action(&IoFabricAction::ToggleBidirectional));
+        assert!(state.bidirectional);
+        assert!(state.apply_local_ui_action(&IoFabricAction::ToggleAdaptive));
+        assert!(!state.adaptive);
+        assert!(state.apply_local_ui_action(&IoFabricAction::ToggleFec));
+        assert!(state.fec);
+        assert!(state.apply_local_ui_action(&IoFabricAction::ToggleFollowMouseFocus));
+        assert!(state.follow_mouse_focus);
+
+        // Daemon RPC actions return false.
+        let mac = PeerId::new("mac").expect("valid peer");
+        assert!(!state.apply_local_ui_action(&IoFabricAction::RefreshDevices));
+        assert!(!state.apply_local_ui_action(&IoFabricAction::FocusPeer(mac.clone())));
+        assert!(!state.apply_local_ui_action(&IoFabricAction::SetTrackGain {
+            peer_id: mac.clone(),
+            gain_tenths_db: -30,
+        }));
+        assert!(!state.apply_local_ui_action(&IoFabricAction::DisconnectPeer(mac)));
+        assert!(
+            !state.apply_local_ui_action(&IoFabricAction::ConnectTrusted {
+                label: "mac".to_owned(),
+                addr: "192.168.0.12:45454".to_owned(),
+                fingerprint: "1".repeat(64),
+                out_device: None,
+                mic_device: None,
+                system_audio_target: None,
+                bidirectional: false,
+                adaptive: true,
+                fec: false,
+            })
+        );
+    }
+
+    #[test]
+    fn execute_action_connect_trusted_forwards_spec_fields() {
+        let initial = FakeFabricClient::sample_desk()
+            .status()
+            .expect("sample desk status");
+        let client = RecordingClient::new(initial);
+
+        let action = IoFabricAction::ConnectTrusted {
+            label: "mac".to_owned(),
+            addr: "192.168.0.12:45454".to_owned(),
+            fingerprint: "a".repeat(64),
+            out_device: Some("WH-1000XM4".to_owned()),
+            mic_device: Some("MacBook Pro Microphone".to_owned()),
+            system_audio_target: Some("app.spotify".to_owned()),
+            bidirectional: true,
+            adaptive: false,
+            fec: true,
+        };
+        let (status, note) = execute_action(&client, &action).expect("connect trusted ok");
+        assert!(note.is_some());
+        assert_eq!(status.peers.len(), 1);
+        assert!(status.peers[0].fec_enabled);
+
+        let recorded = client.recorded();
+        let spec = recorded
+            .iter()
+            .find_map(|req| match req {
+                DaemonRequest::ConnectPeer { spec } => Some(spec),
+                _ => None,
+            })
+            .expect("ConnectPeer request recorded");
+        assert_eq!(spec.peer_id.as_str(), "mac");
+        assert_eq!(spec.addr, "192.168.0.12:45454");
+        assert_eq!(spec.pin.as_deref(), Some("a".repeat(64).as_str()));
+        assert_eq!(spec.out_device.as_deref(), Some("WH-1000XM4"));
+        assert_eq!(spec.mic_device.as_deref(), Some("MacBook Pro Microphone"));
+        assert_eq!(spec.system_audio_target.as_deref(), Some("app.spotify"));
+        assert!(spec.capture_system_audio);
+        assert!(spec.send_mic);
+        assert!(spec.play_remote_audio);
+        assert!(spec.virtual_mic);
+        assert_eq!(spec.gain_tenths_db, 0);
+        assert!(spec.dtx);
+        assert_eq!(spec.codec, None);
+        assert!(spec.fec);
+        assert!(!spec.adaptive);
+    }
+
+    #[test]
+    fn render_active_call_banner_telemetry_and_preferred_pickers_in_both_themes() {
+        let mut state = IoFabricPanelState::sample_desk();
+        let status = state.status.as_mut().expect("sample status present");
+        status.active_call_clients = vec!["Zoom".to_owned(), "Google Meet".to_owned()];
+        status.peers[0].active_profile = "Wi-Fi FEC".to_owned();
+        status.peers[0].fec_enabled = true;
+        status.peers[0].reordered_recovered = 7;
+        status.peers[0].fec_recovered = 5;
+        status.peers[0].plc_concealed = 2;
+        status.peers[0].dtx_suppressed_frames = 3210;
+        status.local_manifest.endpoints.push(EndpointDescriptor {
+            id: EndpointId::new("usb-cam-0").expect("valid id"),
+            label: "Desk Camera".to_owned(),
+            kind: EndpointKind::Camera,
+            direction: EndpointDirection::Source,
+            supports_virtual_injection: false,
+            audio_format: None,
+            bluetooth_mac: None,
+            tags: vec!["1080p".to_owned()],
+            is_default: false,
+        });
+
+        state.preferred_out_device = Some("Ryzen HD Audio Analog Stereo".to_owned());
+        state.preferred_mic_device = Some("IO Fabric Microphone".to_owned());
+        state.bidirectional = true;
+        state.fec = true;
+        state.follow_mouse_focus = true;
+
+        for dark in [true, false] {
+            let _ = io_routing_panel::<IoFabricPanelState, _>(&state, dark, |s, act| {
+                s.apply_preview_action(&act);
+            });
+        }
     }
 }

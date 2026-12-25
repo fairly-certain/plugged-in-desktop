@@ -1408,7 +1408,7 @@ dependencies = [
 [[package]]
 name = "io-fabric-client"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/io-fabric.git?rev=729d3a71c7fd79ce630000a60b58d14c64364a95#729d3a71c7fd79ce630000a60b58d14c64364a95"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev=8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a#8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a"
 dependencies = [
  "io-fabric-protocol",
  "serde",
@@ -1419,7 +1419,7 @@ dependencies = [
 [[package]]
 name = "io-fabric-protocol"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/io-fabric.git?rev=729d3a71c7fd79ce630000a60b58d14c64364a95#729d3a71c7fd79ce630000a60b58d14c64364a95"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev=8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a#8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a"
 dependencies = [
  "serde",
  "sha2 0.11.1",

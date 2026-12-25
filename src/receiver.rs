@@ -1267,6 +1267,7 @@ pub(crate) fn apply_seat_descriptor(st: &mut ViewerState, desc: SeatDescriptor) 
             desc.protocol_version, SEAT_KVM_MIN_PROTOCOL_VERSION, SEAT_PROTOCOL_VERSION
         ));
         st.seat_descriptor = None;
+        st.io_fabric_last_synced_focus = None;
         return;
     }
     st.seat_agent_connected = true;
@@ -1285,6 +1286,7 @@ pub(crate) fn apply_seat_descriptor(st: &mut ViewerState, desc: SeatDescriptor) 
         st.topology.seam_edge = active.edge;
     }
     st.seat_descriptor = Some(desc);
+    st.sync_io_fabric_focus_from_seat(false);
 }
 
 /// Viewer endpoints bound and advertised to `plugged-in-agent` (`PrepareScreenViewer`), waiting

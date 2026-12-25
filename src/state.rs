@@ -57,7 +57,7 @@ use crate::receiver::{
     EXIT_TEARDOWN_BUDGET, ExitStep, ExitTeardown, PreparedSeatScreenViewer, RuneScreenShareHost,
     ViewerExit, ViewerScope, run_exit_teardown,
 };
-use plugged_in_desktop_io_fabric::{IoFabricAction, IoFabricPanelState};
+use plugged_in_desktop_io_fabric::{IoFabricAction, IoFabricPanelState, resolve_focus_peer_id};
 use plugged_in_desktop_surface::geometry::{fit_rect, local_to_stream_norm};
 
 /// Top-level workspace tab in `plugged-in-desktop`.
@@ -3826,6 +3826,7 @@ pub(crate) struct ViewerState {
     pub(crate) session: Option<SessionHandle>,
     pub(crate) io_fabric: IoFabricPanelState,
     pub(crate) io_fabric_worker: Option<IoFabricWorkerHandle>,
+    pub(crate) io_fabric_last_synced_focus: Option<(bool, String)>,
 }
 
 impl Default for ViewerState {
@@ -3916,6 +3917,7 @@ impl Default for ViewerState {
             session: None,
             io_fabric: IoFabricPanelState::default(),
             io_fabric_worker: None,
+            io_fabric_last_synced_focus: None,
         };
         state.sync_cursor_offset();
         state
@@ -4330,6 +4332,7 @@ impl ViewerState {
                 "Focus returned to local seat (fixture mode)".into()
             });
         }
+        self.sync_io_fabric_focus_target(next_remote, false);
     }
 
     /// Stop the active KVM session owned by `plugged-in-agent` via `seat.sock`.
@@ -5812,7 +5815,68 @@ impl ViewerState {
         self
     }
 
+    /// Synchronise `io-fabric` focus with the active KVM seat focus target when
+    /// `follow_mouse_focus` is enabled. Non-blocking and deduplicated via
+    /// `io_fabric_last_synced_focus` unless `force` is `true`.
+    pub(crate) fn sync_io_fabric_focus_target(&mut self, focus_remote: bool, force: bool) {
+        if !self.io_fabric.follow_mouse_focus {
+            self.io_fabric_last_synced_focus = None;
+            return;
+        }
+        let Some(active) = self.active_seat_session() else {
+            self.io_fabric_last_synced_focus = None;
+            return;
+        };
+        let peer_label = active.peer_label.clone();
+        let peer_daemon_id = active.peer_daemon_id.clone();
+        let peer_key = peer_daemon_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| peer_label.clone(), str::to_owned);
+        let transition = (focus_remote, peer_key);
+        if !force && self.io_fabric_last_synced_focus.as_ref() == Some(&transition) {
+            return;
+        }
+        let Some(status) = self.io_fabric.status.as_ref() else {
+            return;
+        };
+        let Some(peer_id) = resolve_focus_peer_id(
+            status,
+            focus_remote,
+            Some(peer_label.as_str()),
+            peer_daemon_id.as_deref(),
+        ) else {
+            return;
+        };
+        self.io_fabric_last_synced_focus = Some(transition);
+        if let Some(worker) = &self.io_fabric_worker {
+            worker.send(IoFabricAction::FocusPeer(peer_id));
+        } else {
+            self.io_fabric
+                .apply_preview_action(&IoFabricAction::FocusPeer(peer_id));
+        }
+    }
+
+    pub(crate) fn sync_io_fabric_focus_from_seat(&mut self, force: bool) {
+        let Some(focus_remote) = self.active_seat_session().map(|s| s.focus_remote) else {
+            self.io_fabric_last_synced_focus = None;
+            return;
+        };
+        self.sync_io_fabric_focus_target(focus_remote, force);
+    }
+
     pub(crate) fn dispatch_io_fabric_action(&mut self, action: IoFabricAction) {
+        if self.io_fabric.apply_local_ui_action(&action) {
+            if matches!(action, IoFabricAction::ToggleFollowMouseFocus) {
+                if self.io_fabric.follow_mouse_focus {
+                    self.sync_io_fabric_focus_from_seat(true);
+                } else {
+                    self.io_fabric_last_synced_focus = None;
+                }
+            }
+            return;
+        }
         if let Some(worker) = &self.io_fabric_worker {
             self.io_fabric.busy = true;
             worker.send(action);
@@ -8609,5 +8673,172 @@ mod tests {
         let _ = stop_tx.send(true);
         viewer_handle.shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(2), acceptor).await;
+    }
+
+    fn io_fabric_test_state(
+        focus_remote: bool,
+    ) -> (
+        ViewerState,
+        plugged_in_desktop_io_fabric::PeerId,
+        plugged_in_desktop_io_fabric::PeerId,
+    ) {
+        let mut s = ViewerState {
+            io_fabric: IoFabricPanelState::sample_desk(),
+            ..ViewerState::default()
+        };
+        let status = s.io_fabric.status.as_ref().expect("sample desk status");
+        let local_id = status.local_manifest.peer_id.clone();
+        let remote_id = status
+            .peers
+            .first()
+            .expect("sample desk remote peer")
+            .peer_id
+            .clone();
+        let permissions = fixture_permission_report(
+            PermissionStatus::Granted,
+            PermissionStatus::Granted,
+            PermissionStatus::Granted,
+        );
+        let active = ActiveSeatSession {
+            session_id: "sess-io-fabric-test".into(),
+            peer_daemon_id: Some(remote_id.as_str().to_owned()),
+            peer_label: remote_id.as_str().to_owned(),
+            role: "sender".into(),
+            edge: Edge::Right,
+            local_addr: "192.168.0.12:51842".into(),
+            peer_addr: Some("192.168.0.65:49210".into()),
+            connected: true,
+            focus_remote,
+            events_forwarded: 0,
+            events_injected: 0,
+            clipboard_offers: 0,
+            wakeup_send_p50_us: 0,
+            wakeup_send_p99_us: 0,
+            return_dead_p50_us: 0,
+        };
+        s.seat_descriptor = Some(fixture_seat_descriptor(permissions, Some(active)));
+        s.io_fabric
+            .apply_preview_action(&IoFabricAction::FocusPeer(local_id.clone()));
+        (s, local_id, remote_id)
+    }
+
+    #[test]
+    fn dispatch_io_fabric_local_toggle_does_not_set_busy_and_syncs_focus() {
+        let (mut s, local_id, remote_id) = io_fabric_test_state(true);
+        assert!(!s.io_fabric.follow_mouse_focus);
+        assert_eq!(
+            s.io_fabric.status.as_ref().expect("status").focused_peer,
+            local_id
+        );
+
+        s.dispatch_io_fabric_action(IoFabricAction::ToggleFollowMouseFocus);
+        assert!(s.io_fabric.follow_mouse_focus);
+        assert!(!s.io_fabric.busy);
+        assert_eq!(
+            s.io_fabric.status.as_ref().expect("status").focused_peer,
+            remote_id
+        );
+        assert_eq!(
+            s.io_fabric_last_synced_focus,
+            Some((true, remote_id.as_str().to_owned()))
+        );
+
+        s.dispatch_io_fabric_action(IoFabricAction::ToggleFollowMouseFocus);
+        assert!(!s.io_fabric.follow_mouse_focus);
+        assert!(!s.io_fabric.busy);
+        assert_eq!(s.io_fabric_last_synced_focus, None);
+    }
+
+    #[test]
+    fn toggle_seat_focus_syncs_only_when_follow_mouse_focus_enabled() {
+        let (mut s, local_id, remote_id) = io_fabric_test_state(false);
+
+        // With follow_mouse_focus OFF, seat focus toggles do not propagate.
+        s.toggle_seat_focus();
+        assert!(s.focus_is_remote());
+        assert_eq!(
+            s.io_fabric.status.as_ref().expect("status").focused_peer,
+            local_id
+        );
+        assert_eq!(s.io_fabric_last_synced_focus, None);
+
+        // Enabling follow_mouse_focus immediately syncs to the active remote seat target.
+        s.dispatch_io_fabric_action(IoFabricAction::ToggleFollowMouseFocus);
+        assert_eq!(
+            s.io_fabric.status.as_ref().expect("status").focused_peer,
+            remote_id
+        );
+
+        // Toggling focus back to local and then remote propagates both transitions.
+        s.toggle_seat_focus();
+        assert!(!s.focus_is_remote());
+        assert_eq!(
+            s.io_fabric.status.as_ref().expect("status").focused_peer,
+            local_id
+        );
+        assert_eq!(
+            s.io_fabric_last_synced_focus,
+            Some((false, remote_id.as_str().to_owned()))
+        );
+
+        s.toggle_seat_focus();
+        assert!(s.focus_is_remote());
+        assert_eq!(
+            s.io_fabric.status.as_ref().expect("status").focused_peer,
+            remote_id
+        );
+        assert_eq!(
+            s.io_fabric_last_synced_focus,
+            Some((true, remote_id.as_str().to_owned()))
+        );
+    }
+
+    #[test]
+    fn apply_seat_descriptor_syncs_and_deduplicates_io_fabric_focus() {
+        let (mut s, local_id, remote_id) = io_fabric_test_state(true);
+        s.io_fabric.follow_mouse_focus = true;
+        let mut desc = s.seat_descriptor.clone().expect("seat descriptor");
+
+        crate::receiver::apply_seat_descriptor(&mut s, desc.clone());
+        assert_eq!(
+            s.io_fabric.status.as_ref().expect("status").focused_peer,
+            remote_id
+        );
+        assert_eq!(
+            s.io_fabric_last_synced_focus,
+            Some((true, remote_id.as_str().to_owned()))
+        );
+
+        // Override focused peer in preview state; re-applying the identical descriptor
+        // must be deduplicated and leave focused_peer untouched.
+        s.io_fabric
+            .apply_preview_action(&IoFabricAction::FocusPeer(local_id.clone()));
+        crate::receiver::apply_seat_descriptor(&mut s, desc.clone());
+        assert_eq!(
+            s.io_fabric.status.as_ref().expect("status").focused_peer,
+            local_id
+        );
+
+        // A changed focus target propagates through deduplication.
+        s.io_fabric
+            .apply_preview_action(&IoFabricAction::FocusPeer(remote_id.clone()));
+        desc.active_session
+            .as_mut()
+            .expect("active session")
+            .focus_remote = false;
+        crate::receiver::apply_seat_descriptor(&mut s, desc.clone());
+        assert_eq!(
+            s.io_fabric.status.as_ref().expect("status").focused_peer,
+            local_id
+        );
+        assert_eq!(
+            s.io_fabric_last_synced_focus,
+            Some((false, remote_id.as_str().to_owned()))
+        );
+
+        // Incompatible protocol version clears the cached focus transition.
+        desc.protocol_version = 0;
+        crate::receiver::apply_seat_descriptor(&mut s, desc);
+        assert_eq!(s.io_fabric_last_synced_focus, None);
     }
 }
