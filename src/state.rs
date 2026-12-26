@@ -57,7 +57,9 @@ use crate::receiver::{
     EXIT_TEARDOWN_BUDGET, ExitStep, ExitTeardown, PreparedSeatScreenViewer, RuneScreenShareHost,
     ViewerExit, ViewerScope, run_exit_teardown,
 };
-use plugged_in_desktop_io_fabric::{IoFabricAction, IoFabricPanelState, resolve_focus_peer_id};
+use plugged_in_desktop_io_fabric::{
+    IoFabricAction, IoFabricPanelState, ScreenShareAudioCoordinator, resolve_focus_peer_id,
+};
 use plugged_in_desktop_surface::geometry::{fit_rect, local_to_stream_norm};
 
 /// Top-level workspace tab in `plugged-in-desktop`.
@@ -1823,6 +1825,9 @@ pub(crate) struct ActiveViewer {
     idle_cursor: IdleCursorGuard,
     /// Viewer-side incoming host-to-viewer `PIFS` receiver manager (weakly held by `handle`).
     incoming_pifs: Mutex<Option<Arc<PifsReceiverManager>>>,
+    /// Fail-open coordinator suspending `io-fabric` desk audio for this peer while screen-share
+    /// computer sound is active.
+    pub(crate) audio_coex: ScreenShareAudioCoordinator,
 }
 
 impl ActiveViewer {
@@ -1835,11 +1840,13 @@ impl ActiveViewer {
     }
 
     /// Stop everything that runs beside this viewer: the 10 Hz WAN HUD ticker, the idle
-    /// cursor reconciliation worker, and any incoming host-to-viewer `PIFS` receiver callbacks.
-    /// Called as soon as the viewer ends, for whatever reason.
+    /// cursor reconciliation worker, any `io-fabric` audio suspension lease, and any incoming
+    /// host-to-viewer `PIFS` receiver callbacks. Called as soon as the viewer ends, for whatever
+    /// reason.
     pub(crate) fn stop_workers(&self) {
         self.stop_wan_hud();
         self.idle_cursor.0.stop();
+        self.audio_coex.stop();
         self.handle.clear_incoming_pifs_manager();
         if let Some(mgr) = lock_or_recover(&self.incoming_pifs).as_ref() {
             mgr.clear_event_callback();
@@ -2670,6 +2677,22 @@ impl SessionHandle {
         let handle = Arc::new(handle);
         let weak = Arc::downgrade(&handle);
         let wan_hud = Arc::new(WanHudStop::default());
+        let peer_ips = if grant.direction == ScreenDialDirection::ViewerDialsHost {
+            grant
+                .control_candidates
+                .iter()
+                .map(|c| c.addr.ip())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let peer_label = (!grant.host_label.trim().is_empty()).then(|| grant.host_label.clone());
+        let audio_coex = ScreenShareAudioCoordinator::start(
+            "plugged-in-screen-share",
+            peer_label,
+            None,
+            peer_ips,
+        );
         let active = Arc::new(ActiveViewer {
             handle,
             sink: Arc::clone(&sink),
@@ -2679,6 +2702,7 @@ impl SessionHandle {
             wan_hud: WanHudGuard(wan_hud),
             idle_cursor: IdleCursorGuard::new(Arc::default()),
             incoming_pifs: Mutex::new(None),
+            audio_coex,
         });
         let (refused, reconnect_obsolete) = {
             let mut state = lock_or_recover(&self.viewer_lifecycle);

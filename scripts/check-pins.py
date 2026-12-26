@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Verify every `plugged-in` and `fairly-certain/rune` git dependency across the workspace manifests
-uses one exact 40-char revision per repository, that Cargo.lock resolved exactly that revision,
-that no obsolete Rune `[patch.crates-io]` overrides remain, and that baseline performance guards
-hold (`opt-level >= 2` for dev dependencies, `lto = "thin"` for release, and no unannotated
-`.set_observer(` calls in non-test Rust code)."""
+"""Verify every `plugged-in`, `io-fabric`, and `fairly-certain/rune` git dependency across the
+workspace manifests uses one exact 40-char revision per repository, that Cargo.lock resolved
+exactly that revision (including transitive `io-fabric-audio`), that no obsolete Rune
+`[patch.crates-io]` overrides remain, and that baseline performance guards hold (`opt-level >= 2`
+for dev dependencies, `lto = "thin"` for release, and no unannotated `.set_observer(` calls in
+non-test Rust code)."""
 
 from __future__ import annotations
 
@@ -21,6 +22,7 @@ MANIFESTS = (
 )
 REPOS = {
     "plugged-in": "https://github.com/fairly-certain/plugged-in.git",
+    "io-fabric": "https://github.com/fairly-certain/io-fabric.git",
     "rune": "https://github.com/fairly-certain/rune.git",
 }
 LEGACY_REPO_URLS = {
@@ -306,7 +308,7 @@ def verify_workspace(root: pathlib.Path) -> tuple[list[str], dict[str, str], int
             errors.append(
                 f"Cargo.lock {pkg.get('name')} ({repo}) source URL {base_url!r} != canonical {REPOS[repo]!r}"
             )
-        if rev_param != want or not resolved or not want.startswith(resolved):
+        if rev_param != want or resolved != want:
             errors.append(
                 f"Cargo.lock {pkg.get('name')} ({repo}) source rev={rev_param!r}#{resolved!r} != manifest pin {want}"
             )
@@ -350,9 +352,12 @@ def self_test() -> int:
     )
     assert len(bad) == 1 and "src/a.rs:2:" in bad[0], bad
 
-    # Legacy Rune URL matching.
+    # Legacy Rune URL matching & io-fabric canonical URL matching.
     assert match_repo("https://github.com/anomalyco/rune.git") == "rune"
     assert match_repo("https://github.com/fairly-certain/rune.git") == "rune"
+    assert match_repo("https://github.com/fairly-certain/io-fabric.git") == "io-fabric"
+    assert match_repo("https://github.com/fairly-certain/io-fabric") == "io-fabric"
+    assert match_repo("https://github.com/evil/io-fabric.git") is None
     print("check-pins: self-test ok")
     return 0
 

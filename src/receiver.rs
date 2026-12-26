@@ -1811,6 +1811,15 @@ pub(crate) fn spawn_viewer_wan_hud_ticker(
                 #[cfg(any(target_os = "macos", target_os = "linux"))]
                 let sound_changed = {
                     let sound = active.handle.sound_state();
+                    let sound_active = matches!(
+                        sound,
+                        Some(
+                            plugged_in_session::audio::SoundState::Waiting
+                                | plugged_in_session::audio::SoundState::AwaitingHost
+                                | plugged_in_session::audio::SoundState::Receiving
+                        )
+                    );
+                    active.audio_coex.set_sound_active(sound_active);
                     std::mem::replace(&mut last_sound, sound) != sound
                 };
                 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

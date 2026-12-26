@@ -152,6 +152,22 @@ where
         let warn = status_colors(dark, k.c.warning);
         badges = badges.child(pill("Call pinned", warn.fg, warn.bg, k));
     }
+    if let Some(suspension) = status
+        .suspended_audio
+        .iter()
+        .find(|s| s.peer_id == peer.peer_id)
+    {
+        let warn = status_colors(dark, k.c.warning);
+        let label = if suspension.holder.contains("screen-share") {
+            "Audio paused · screen share".to_owned()
+        } else {
+            format!("Audio paused · {}", suspension.holder)
+        };
+        badges = badges.child(
+            pill(label, warn.fg, warn.bg, k)
+                .key(format!("io-fabric-peer-suspended-{}", peer.peer_id)),
+        );
+    }
 
     let rtt = peer
         .rtt_ms

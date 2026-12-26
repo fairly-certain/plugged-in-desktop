@@ -584,7 +584,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -793,7 +793,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1406,9 +1406,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-fabric-audio"
+version = "0.1.0"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev=ba7921302a3e3167571da49b7e7105eadf441d6d#ba7921302a3e3167571da49b7e7105eadf441d6d"
+dependencies = [
+ "bytes",
+ "objc2",
+ "objc2-core-audio",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-foundation",
+ "rtrb",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "io-fabric-client"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/io-fabric.git?rev=8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a#8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev=ba7921302a3e3167571da49b7e7105eadf441d6d#ba7921302a3e3167571da49b7e7105eadf441d6d"
 dependencies = [
  "io-fabric-protocol",
  "serde",
@@ -1419,7 +1434,7 @@ dependencies = [
 [[package]]
 name = "io-fabric-protocol"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/io-fabric.git?rev=8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a#8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev=ba7921302a3e3167571da49b7e7105eadf441d6d#ba7921302a3e3167571da49b7e7105eadf441d6d"
 dependencies = [
  "serde",
  "sha2 0.11.1",
@@ -2220,6 +2235,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-audio"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1eebcea8b0dbff5f7c8504f3107c68fc061a3eb44932051c8cf8a68d969c3b2"
+dependencies = [
+ "dispatch2",
+ "objc2",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-foundation",
+]
+
+[[package]]
+name = "objc2-core-audio-types"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5a89f2ec274a0cf4a32642b2991e8b351a404d290da87bb6a9a9d8632490bd1c"
+dependencies = [
+ "bitflags",
+ "objc2",
+]
+
+[[package]]
 name = "objc2-core-foundation"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2481,7 +2519,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-core"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=28ec3568c2f347c936a0cb1b12d110f56262b88f#28ec3568c2f347c936a0cb1b12d110f56262b88f"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
 dependencies = [
  "arc-swap",
  "plugged-in-platform",
@@ -2525,6 +2563,7 @@ dependencies = [
  "rune",
  "rune-kit",
  "rune-theme-opencode",
+ "serde_json",
 ]
 
 [[package]]
@@ -2540,10 +2579,11 @@ dependencies = [
 [[package]]
 name = "plugged-in-media"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=28ec3568c2f347c936a0cb1b12d110f56262b88f#28ec3568c2f347c936a0cb1b12d110f56262b88f"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
 dependencies = [
  "block2",
  "bytes",
+ "io-fabric-audio",
  "libc",
  "libloading",
  "objc2",
@@ -2555,7 +2595,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-platform"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=28ec3568c2f347c936a0cb1b12d110f56262b88f#28ec3568c2f347c936a0cb1b12d110f56262b88f"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
 dependencies = [
  "ashpd",
  "cc",
@@ -2576,7 +2616,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-protocol"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=28ec3568c2f347c936a0cb1b12d110f56262b88f#28ec3568c2f347c936a0cb1b12d110f56262b88f"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
 dependencies = [
  "postcard",
  "serde",
@@ -2585,7 +2625,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-seat"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=28ec3568c2f347c936a0cb1b12d110f56262b88f#28ec3568c2f347c936a0cb1b12d110f56262b88f"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
 dependencies = [
  "plugged-in-core",
  "plugged-in-platform",
@@ -2600,7 +2640,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-seat-client"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=28ec3568c2f347c936a0cb1b12d110f56262b88f#28ec3568c2f347c936a0cb1b12d110f56262b88f"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
 dependencies = [
  "plugged-in-protocol",
  "serde_json",
@@ -2610,9 +2650,10 @@ dependencies = [
 [[package]]
 name = "plugged-in-session"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=28ec3568c2f347c936a0cb1b12d110f56262b88f#28ec3568c2f347c936a0cb1b12d110f56262b88f"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
 dependencies = [
  "bytes",
+ "io-fabric-audio",
  "plugged-in-media",
  "plugged-in-platform",
  "plugged-in-protocol",
@@ -2628,7 +2669,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-transport"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=28ec3568c2f347c936a0cb1b12d110f56262b88f#28ec3568c2f347c936a0cb1b12d110f56262b88f"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2653,7 +2694,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-transport-iroh"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=28ec3568c2f347c936a0cb1b12d110f56262b88f#28ec3568c2f347c936a0cb1b12d110f56262b88f"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2676,7 +2717,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-wgpu"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=28ec3568c2f347c936a0cb1b12d110f56262b88f#28ec3568c2f347c936a0cb1b12d110f56262b88f"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
 dependencies = [
  "ash",
  "libc",
@@ -2793,9 +2834,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.107"
+version = "1.0.108"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
+checksum = "1963008aae6e8f70ab88410a96388f7c8b11b0e49e6bc8f346fbb2fb4f25985c"
 dependencies = [
  "unicode-ident",
 ]
@@ -2877,7 +2918,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3881,7 +3922,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4330,7 +4371,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5075,7 +5116,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

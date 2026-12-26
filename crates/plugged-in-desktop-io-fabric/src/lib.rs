@@ -3,16 +3,18 @@
 
 #![forbid(unsafe_code)]
 
+mod coexistence;
 mod focus;
 mod peer_card;
 
+pub use coexistence::{ScreenShareAudioCoordinator, resolve_connected_audio_peer_id};
 pub use focus::resolve_focus_peer_id;
 pub use io_fabric_client::{
     ClientError, FabricClient, FakeFabricClient, UnixFabricClient, default_socket_path,
 };
 pub use io_fabric_protocol::{
-    DaemonStatus, EndpointDescriptor, EndpointDirection, EndpointId, EndpointKind, PeerId,
-    PeerLinkSnapshot, PeerLinkSpec, PeerLinkState, TrustedPeerRecord,
+    DaemonStatus, EndpointDescriptor, EndpointDirection, EndpointId, EndpointKind,
+    PeerAudioSuspension, PeerId, PeerLinkSnapshot, PeerLinkSpec, PeerLinkState, TrustedPeerRecord,
 };
 
 use peer_card::{
@@ -247,6 +249,8 @@ pub fn execute_action(
                 play_remote_audio: *bidirectional || cfg!(target_os = "macos"),
                 out_device: out_device.clone(),
                 virtual_mic: *bidirectional || cfg!(target_os = "linux"),
+                virtual_headphones: false,
+                reported_latency_ms: 0,
                 gain_tenths_db: 0,
                 dtx: true,
                 codec: None,

@@ -7,11 +7,14 @@ publish = false
 description = "Shared zero-unsafe Rune I/O Routing panel backed by io-fabric-client for plugged-in-desktop and somewhere-desktop."
 
 [dependencies]
-io-fabric-client = { git = "https://github.com/fairly-certain/io-fabric.git", rev = "8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a" }
-io-fabric-protocol = { git = "https://github.com/fairly-certain/io-fabric.git", rev = "8c4a9d31c6ba2f1d83bfa65e69ef237a39739f8a" }
+io-fabric-client = { git = "https://github.com/fairly-certain/io-fabric.git", rev = "ba7921302a3e3167571da49b7e7105eadf441d6d" }
+io-fabric-protocol = { git = "https://github.com/fairly-certain/io-fabric.git", rev = "ba7921302a3e3167571da49b7e7105eadf441d6d" }
 rune = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864", default-features = false }
 rune-kit = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864", default-features = false }
 rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864" }
+
+[dev-dependencies]
+serde_json = "1"
 
 [lints.rust]
 unsafe_code = "forbid"

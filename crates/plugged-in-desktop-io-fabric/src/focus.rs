@@ -110,7 +110,7 @@ fn strip_local_suffix(raw: &str) -> &str {
     trimmed
 }
 
-fn normalize_slug(raw: &str) -> String {
+pub(crate) fn normalize_slug(raw: &str) -> String {
     let base = strip_local_suffix(raw);
     let mut out = String::with_capacity(base.len());
     let mut prev_dash = false;
@@ -175,6 +175,7 @@ mod tests {
             dtx_suppressed_frames: 0,
             active_profile: "LAN PCM".to_owned(),
             fec_enabled: false,
+            remote_output_latency_ms: 0,
             remote_manifest: manifest,
         }
     }
@@ -197,6 +198,7 @@ mod tests {
             pinned_rules: BTreeMap::new(),
             active_call_clients: Vec::new(),
             active_leases: Vec::new(),
+            suspended_audio: Vec::new(),
         }
     }
 
