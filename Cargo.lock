@@ -295,9 +295,9 @@ checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
-version = "1.12.2"
+version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
+checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cc"
@@ -1408,7 +1408,7 @@ dependencies = [
 [[package]]
 name = "io-fabric-audio"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/io-fabric.git?rev=ba7921302a3e3167571da49b7e7105eadf441d6d#ba7921302a3e3167571da49b7e7105eadf441d6d"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev=52ef5ec9a15afec9bd9ee77cd817de09baae441c#52ef5ec9a15afec9bd9ee77cd817de09baae441c"
 dependencies = [
  "bytes",
  "objc2",
@@ -1423,7 +1423,7 @@ dependencies = [
 [[package]]
 name = "io-fabric-client"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/io-fabric.git?rev=ba7921302a3e3167571da49b7e7105eadf441d6d#ba7921302a3e3167571da49b7e7105eadf441d6d"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev=52ef5ec9a15afec9bd9ee77cd817de09baae441c#52ef5ec9a15afec9bd9ee77cd817de09baae441c"
 dependencies = [
  "io-fabric-protocol",
  "serde",
@@ -1434,7 +1434,7 @@ dependencies = [
 [[package]]
 name = "io-fabric-protocol"
 version = "0.1.0"
-source = "git+https://github.com/fairly-certain/io-fabric.git?rev=ba7921302a3e3167571da49b7e7105eadf441d6d#ba7921302a3e3167571da49b7e7105eadf441d6d"
+source = "git+https://github.com/fairly-certain/io-fabric.git?rev=52ef5ec9a15afec9bd9ee77cd817de09baae441c#52ef5ec9a15afec9bd9ee77cd817de09baae441c"
 dependencies = [
  "serde",
  "sha2 0.11.1",
@@ -2519,7 +2519,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-core"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=af0a6d3cb0061702021820f7a835113f32e43800#af0a6d3cb0061702021820f7a835113f32e43800"
 dependencies = [
  "arc-swap",
  "plugged-in-platform",
@@ -2579,7 +2579,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-media"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=af0a6d3cb0061702021820f7a835113f32e43800#af0a6d3cb0061702021820f7a835113f32e43800"
 dependencies = [
  "block2",
  "bytes",
@@ -2595,7 +2595,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-platform"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=af0a6d3cb0061702021820f7a835113f32e43800#af0a6d3cb0061702021820f7a835113f32e43800"
 dependencies = [
  "ashpd",
  "cc",
@@ -2616,7 +2616,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-protocol"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=af0a6d3cb0061702021820f7a835113f32e43800#af0a6d3cb0061702021820f7a835113f32e43800"
 dependencies = [
  "postcard",
  "serde",
@@ -2625,7 +2625,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-seat"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=af0a6d3cb0061702021820f7a835113f32e43800#af0a6d3cb0061702021820f7a835113f32e43800"
 dependencies = [
  "plugged-in-core",
  "plugged-in-platform",
@@ -2640,7 +2640,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-seat-client"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=af0a6d3cb0061702021820f7a835113f32e43800#af0a6d3cb0061702021820f7a835113f32e43800"
 dependencies = [
  "plugged-in-protocol",
  "serde_json",
@@ -2650,7 +2650,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-session"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=af0a6d3cb0061702021820f7a835113f32e43800#af0a6d3cb0061702021820f7a835113f32e43800"
 dependencies = [
  "bytes",
  "io-fabric-audio",
@@ -2669,7 +2669,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-transport"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=af0a6d3cb0061702021820f7a835113f32e43800#af0a6d3cb0061702021820f7a835113f32e43800"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2694,7 +2694,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-transport-iroh"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=af0a6d3cb0061702021820f7a835113f32e43800#af0a6d3cb0061702021820f7a835113f32e43800"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2717,7 +2717,7 @@ dependencies = [
 [[package]]
 name = "plugged-in-wgpu"
 version = "0.2.0"
-source = "git+https://github.com/fairly-certain/plugged-in.git?rev=aa1b443ca028c0c975ca1707b842a5b313ffb4df#aa1b443ca028c0c975ca1707b842a5b313ffb4df"
+source = "git+https://github.com/fairly-certain/plugged-in.git?rev=af0a6d3cb0061702021820f7a835113f32e43800#af0a6d3cb0061702021820f7a835113f32e43800"
 dependencies = [
  "ash",
  "libc",
