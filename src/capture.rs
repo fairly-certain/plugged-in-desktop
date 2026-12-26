@@ -215,6 +215,10 @@ pub(crate) struct RtTapBridge {
     /// Cumulative relative mouse totals for `InputKind::MouseAccum` (`val_a = acc_x, val_b = acc_y`).
     acc_x: AtomicI32,
     acc_y: AtomicI32,
+    /// `f32::to_bits()` fractional sub-pixel remainders so non-integer sensitivity never drops
+    /// slow single-count relative mouse deltas on the RT tap thread.
+    rel_rem_x_bits: AtomicU32,
+    rel_rem_y_bits: AtomicU32,
     /// `f32::to_bits()` pointer lock sensitivity multiplier.
     sensitivity_bits: AtomicU32,
     /// Rare OS-chord / release / timeout events queued for UI-thread drain in `poll_viewer`.
@@ -254,6 +258,8 @@ impl RtTapBridge {
             streaming_pointer: AtomicBool::new(false),
             acc_x: AtomicI32::new(0),
             acc_y: AtomicI32::new(0),
+            rel_rem_x_bits: AtomicU32::new(0.0_f32.to_bits()),
+            rel_rem_y_bits: AtomicU32::new(0.0_f32.to_bits()),
             sensitivity_bits: AtomicU32::new(1.0_f32.to_bits()),
             ui_events: Mutex::new(VecDeque::new()),
             waker: OnceLock::new(),
@@ -301,6 +307,10 @@ impl RtTapBridge {
     pub(crate) fn reset_mouse_accum(&self) {
         self.acc_x.store(0, Ordering::Release);
         self.acc_y.store(0, Ordering::Release);
+        self.rel_rem_x_bits
+            .store(0.0_f32.to_bits(), Ordering::Release);
+        self.rel_rem_y_bits
+            .store(0.0_f32.to_bits(), Ordering::Release);
     }
 
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -341,14 +351,14 @@ impl RtTapBridge {
             return;
         }
         let sens = sanitize_sensitivity(f32::from_bits(
-            self.sensitivity_bits.load(Ordering::Relaxed),
+            self.sensitivity_bits.load(Ordering::Acquire),
         ));
         let (ix, iy) = if (sens - 1.0).abs() < 1e-4 {
             (dx, dy)
         } else {
             (
-                (dx as f32 * sens).round() as i32,
-                (dy as f32 * sens).round() as i32,
+                accumulate_scaled_delta(&self.rel_rem_x_bits, dx, sens),
+                accumulate_scaled_delta(&self.rel_rem_y_bits, dy, sens),
             )
         };
         if ix == 0 && iy == 0 {
@@ -629,6 +639,43 @@ pub(crate) fn poll_viewer_at(state: &mut ViewerState, tx: &mut Tx, now_us: u64) 
     ui_changed
 }
 
+/// Lock-free fractional-remainder scaling for RT mouse deltas so slow single-count moves at
+/// non-integer sensitivity (e.g. `0.4`) accumulate accurately instead of rounding to zero.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn accumulate_scaled_delta(rem_bits: &AtomicU32, delta: i32, sens: f32) -> i32 {
+    if delta == 0 {
+        return 0;
+    }
+    let scaled = delta as f32 * sens;
+    let mut current_bits = rem_bits.load(Ordering::Acquire);
+    loop {
+        let prev_rem = f32::from_bits(current_bits);
+        let safe_rem = if prev_rem.is_finite() { prev_rem } else { 0.0 };
+        let total = safe_rem + scaled;
+        let clamped = total.clamp(i32::MIN as f32, i32::MAX as f32);
+        let whole = clamped.trunc() as i32;
+        let next_rem = if (clamped - total).abs() > 0.0 {
+            0.0
+        } else {
+            total - whole as f32
+        };
+        let next_bits = if next_rem.is_finite() {
+            next_rem.to_bits()
+        } else {
+            0.0_f32.to_bits()
+        };
+        match rem_bits.compare_exchange_weak(
+            current_bits,
+            next_bits,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return whole,
+            Err(observed) => current_bits = observed,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,5 +903,43 @@ mod tests {
             &mut tx,
             5_000_000 + CAPTURE_HUD_TTL_US + 500_000
         ));
+    }
+
+    #[test]
+    fn rt_mouse_relative_preserves_subpixel_remainders_and_resets_cleanly() {
+        let bridge = RtTapBridge::new(
+            Arc::new(ArcSwapOption::empty()),
+            Arc::new(AtomicU64::new(0)),
+        );
+        bridge.set_input_allowed(true);
+        bridge.set_sensitivity(0.4);
+
+        // Five single-count moves at sensitivity 0.4 total 2.0 counts; without remainder
+        // preservation, `.round()` would drop every move to 0.
+        for _ in 0..5 {
+            bridge.handle_rt_mouse_relative(1, -1);
+        }
+        let log = bridge
+            .rt_wire_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            log.len(),
+            2,
+            "expected 2 emitted MouseAccum events, got {log:?}"
+        );
+        assert_eq!((log[0].val_a, log[0].val_b), (1, -1));
+        assert_eq!((log[1].val_a, log[1].val_b), (2, -2));
+        drop(log);
+
+        // Reset clears both cumulative totals and fractional remainders.
+        bridge.handle_rt_mouse_relative(1, 0);
+        bridge.reset_mouse_accum();
+        bridge.handle_rt_mouse_relative(1, 0);
+        let log = bridge
+            .rt_wire_log
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(log.len(), 2, "reset must clear fractional remainder");
     }
 }

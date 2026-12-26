@@ -54,9 +54,12 @@ pub(crate) fn spawn(handle: AppHandle<ViewerState>) -> IoFabricWorkerHandle {
             let client = UnixFabricClient::default_user()
                 .map(|c| c.with_timeout(Duration::from_millis(1200)));
             let mut initialized = false;
+            let mut deferred = std::collections::VecDeque::new();
 
             while !stop_bg.load(Ordering::Acquire) {
-                let pending = if initialized {
+                let pending = if let Some(next) = deferred.pop_front() {
+                    Some(next)
+                } else if initialized {
                     rx.recv_timeout(POLL_INTERVAL).ok()
                 } else {
                     initialized = true;
@@ -82,7 +85,25 @@ pub(crate) fn spawn(handle: AppHandle<ViewerState>) -> IoFabricWorkerHandle {
                     continue;
                 };
 
-                if let Some(action) = pending {
+                if let Some(mut action) = pending {
+                    // Coalesce consecutive queued FocusPeer actions to the latest target (bounded
+                    // and stopping at the first non-focus action so ordering with ConnectTrusted /
+                    // DisconnectPeer / Shutdown is strictly preserved).
+                    if matches!(action, IoFabricAction::FocusPeer(_)) {
+                        for _ in 0..64 {
+                            match rx.try_recv() {
+                                Ok(newer) if matches!(newer, IoFabricAction::FocusPeer(_)) => {
+                                    action = newer;
+                                }
+                                Ok(other) => {
+                                    deferred.push_back(other);
+                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    let was_focus = matches!(action, IoFabricAction::FocusPeer(_));
                     let result = execute_action(client, &action);
                     let label = label_bg.clone();
                     handle.update_if(move |s, _| {
@@ -95,6 +116,9 @@ pub(crate) fn spawn(handle: AppHandle<ViewerState>) -> IoFabricWorkerHandle {
                                 s.io_fabric.last_action = note;
                             }
                             Err(err) => {
+                                if was_focus {
+                                    s.io_fabric_last_synced_focus = None;
+                                }
                                 s.io_fabric.error = Some(err);
                             }
                         }

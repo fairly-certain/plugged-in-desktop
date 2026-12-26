@@ -375,10 +375,12 @@ impl CursorOverlayState {
         if !self.owner.picr_renders_overlay() {
             return false;
         }
-        self.local_override_until_us = now_us.saturating_add(LOCAL_CURSOR_AUTHORITY_US);
         let changed = !self.visible
             || Self::quantize_norm(self.norm_x) != Self::quantize_norm(norm_x)
             || Self::quantize_norm(self.norm_y) != Self::quantize_norm(norm_y);
+        if changed {
+            self.local_override_until_us = now_us.saturating_add(LOCAL_CURSOR_AUTHORITY_US);
+        }
         self.visible = true;
         self.norm_x = norm_x;
         self.norm_y = norm_y;
@@ -5851,7 +5853,12 @@ impl ViewerState {
         ) else {
             return;
         };
+        let was_unsynced = self.io_fabric_last_synced_focus.is_none();
         self.io_fabric_last_synced_focus = Some(transition);
+        // Only suppress a redundant RPC on initial sync when no prior FocusPeer could be in flight.
+        if !force && was_unsynced && status.focused_peer == peer_id {
+            return;
+        }
         if let Some(worker) = &self.io_fabric_worker {
             worker.send(IoFabricAction::FocusPeer(peer_id));
         } else {
