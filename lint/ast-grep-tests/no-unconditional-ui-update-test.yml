@@ -1,0 +1,39 @@
+id: no-unconditional-ui-update
+valid:
+  - |
+    fn tick(handle: &AppHandle<ViewerState>) {
+        handle.update_if(move |st, _tx| st.on_wan_tick(None, 0));
+    }
+  - |
+    fn non_closure_update(map: &mut Map) {
+        map.update(next_value);
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn helper(h: &AppHandle<ViewerState>) {
+            h.update(|st, _tx| {
+                st.notice = Some("test".into());
+            });
+        }
+    }
+  - |
+    #[test]
+    fn unit_test() {
+        h.update(move |st, _tx| {
+            st.notice = Some("test".into());
+        });
+    }
+invalid:
+  - |
+    fn on_event(handle: &AppHandle<ViewerState>) {
+        handle.update(|st, _tx| {
+            st.notice = Some("changed".into());
+        });
+    }
+  - |
+    fn on_event_move(self_handle: &AppHandle<ViewerState>) {
+        self_handle.update(move |st, tx| {
+            st.flush_pointer_mode(tx);
+        });
+    }

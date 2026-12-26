@@ -296,6 +296,10 @@ fn parse_cli() -> CliConfig {
 }
 
 /// Generate a deterministic synthetic input stream over `SessionHandle` until `stop` is raised.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(bench): synthetic CLI input workload paces event cadence"
+)]
 fn run_synthetic_input_workload(
     workload: DriveWorkload,
     session: &SessionHandle,
@@ -403,6 +407,10 @@ fn run_synthetic_input_workload(
     session.send(SessionCommand::ReleaseAllNow);
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(bench): CLI bench harness settle/duration/flush waits"
+)]
 fn spawn_bench_harness(
     bench_duration: Option<Duration>,
     drive_input: Option<DriveWorkload>,

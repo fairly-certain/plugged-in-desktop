@@ -1,0 +1,20 @@
+# Overwriting a `*_guard` field (e.g. `handle._poll_guard = ...`) drops the previous
+# RAII shutdown guard in place, tripping the shared stop/shutdown latch immediately
+# (the Wave 4B self-cancelling shutdown bug). Construct the guard once with the shared
+# latch instead of reassigning it.
+id: no-poll-guard-overwrite
+language: rust
+severity: error
+message: overwriting a `*_guard` field drops the previous RAII guard and trips its shutdown latch
+note: Construct `*_guard` once with the shared shutdown/stop latch; never reassign `$OBJ.$GUARD = ...`.
+files:
+  - "**/*.rs"
+rule:
+  kind: assignment_expression
+  has:
+    field: left
+    kind: field_expression
+    has:
+      field: field
+      kind: field_identifier
+      regex: "_guard$"

@@ -1130,6 +1130,7 @@ impl ScreenShareHost for RuneScreenShareHost {
             None,
             Some(final_confirmations),
         );
+        // ast-grep-ignore: no-unconditional-ui-update -- disconnect always transitions UI and flushes pointer mode
         self.handle.update(move |st, tx| {
             update(st);
             st.flush_pointer_mode(tx);
@@ -1959,6 +1960,7 @@ fn spawn_harness_wan_hud_ticker(
 }
 
 /// Ensures [`WanHudStop::mark_exited`] always runs when the per-viewer ticker thread exits.
+#[must_use]
 struct ViewerWanHudExitGuard(Arc<WanHudStop>);
 
 impl Drop for ViewerWanHudExitGuard {
@@ -2039,6 +2041,7 @@ pub(crate) fn spawn_viewer_wan_hud_ticker(
 }
 
 /// Ensures [`IdleCursorSchedule::mark_exited`] always runs when its worker thread exits.
+#[must_use]
 struct IdleCursorExitGuard(Arc<IdleCursorSchedule>);
 
 impl Drop for IdleCursorExitGuard {
@@ -2351,6 +2354,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                 .name("plugged-in-seat-focus".into())
                 .spawn(move || {
                     let Some(client) = client else {
+                        // ast-grep-ignore: no-unconditional-ui-update -- one-shot seat focus command sets notice
                         h.update(|st, _tx| {
                             st.notice = Some("seat.sock path unavailable on this platform.".into());
                         });
@@ -2359,6 +2363,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                     match client.request_focus(remote) {
                         Ok(msg) => {
                             let refreshed = client.status().ok();
+                            // ast-grep-ignore: no-unconditional-ui-update -- one-shot seat focus command updates seat and notice
                             h.update(move |st, _tx| {
                                 if let Some(desc) = refreshed {
                                     apply_seat_descriptor(st, desc);
@@ -2368,6 +2373,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                         }
                         Err(err) => {
                             let msg = format!("Seat focus request failed: {err}");
+                            // ast-grep-ignore: no-unconditional-ui-update -- one-shot seat focus error sets notice
                             h.update(move |st, _tx| {
                                 st.notice = Some(msg);
                             });
@@ -2382,6 +2388,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                 .name("plugged-in-seat-stop".into())
                 .spawn(move || {
                     let Some(client) = client else {
+                        // ast-grep-ignore: no-unconditional-ui-update -- one-shot seat stop command sets notice
                         h.update(|st, _tx| {
                             st.notice = Some("seat.sock path unavailable on this platform.".into());
                         });
@@ -2390,6 +2397,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                     match client.stop_session(session_id) {
                         Ok(msg) => {
                             let refreshed = client.status().ok();
+                            // ast-grep-ignore: no-unconditional-ui-update -- one-shot seat stop command updates seat and notice
                             h.update(move |st, _tx| {
                                 if let Some(desc) = refreshed {
                                     apply_seat_descriptor(st, desc);
@@ -2399,6 +2407,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                         }
                         Err(err) => {
                             let msg = format!("Could not stop seat session: {err}");
+                            // ast-grep-ignore: no-unconditional-ui-update -- one-shot seat stop error sets notice
                             h.update(move |st, _tx| {
                                 st.notice = Some(msg);
                             });
@@ -2424,6 +2433,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                 .name("plugged-in-seat-refresh".into())
                 .spawn(move || match client.as_ref().map(SeatClient::status) {
                     Some(Ok(desc)) => {
+                        // ast-grep-ignore: no-unconditional-ui-update -- user-triggered refresh updates seat descriptor and notice
                         h.update(move |st, _tx| {
                             apply_seat_descriptor(st, desc);
                             st.notice = Some("Refreshed live status from plugged-in-agent.".into());
@@ -2432,6 +2442,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                     Some(Err(err)) => {
                         let msg = err.to_string();
                         let fresh = crate::state::probe_local_permissions();
+                        // ast-grep-ignore: no-unconditional-ui-update -- user-triggered refresh error updates fallback permissions and notice
                         h.update(move |st, _tx| {
                             st.seat_agent_connected = false;
                             st.seat_agent_error = Some(msg.clone());
@@ -2446,6 +2457,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                     }
                     None => {
                         let fresh = crate::state::probe_local_permissions();
+                        // ast-grep-ignore: no-unconditional-ui-update -- user-triggered refresh updates local permissions and notice
                         h.update(move |st, _tx| {
                             st.permissions_probing = false;
                             st.permissions = fresh;
@@ -2498,6 +2510,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                             Ok(desc) => {
                                 let perm_title = desc.permissions.display_title(kind).to_owned();
                                 let app_name = desc.permissions.responsible_app.clone();
+                                // ast-grep-ignore: no-unconditional-ui-update -- one-shot permission request updates seat descriptor and notice
                                 h.update(move |st, _tx| {
                                     apply_seat_descriptor(st, desc);
                                     st.notice = Some(format!(
@@ -2507,6 +2520,10 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                                 // Poll agent status for 60 s so live Accessibility toggle turns green automatically.
                                 if cfg!(target_os = "macos") && kind == PermissionKind::Accessibility
                                 {
+                                    #[expect(
+                                        clippy::disallowed_methods,
+                                        reason = "home(macos-tcc): bounded 60s poll for live Accessibility grant"
+                                    )]
                                     for _ in 0..120 {
                                         std::thread::sleep(Duration::from_millis(500));
                                         if let Ok(fresh_desc) = client.status()
@@ -2517,6 +2534,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                                                 .permissions
                                                 .display_title(kind)
                                                 .to_owned();
+                                            // ast-grep-ignore: no-unconditional-ui-update -- Accessibility grant edge updates seat descriptor and notice
                                             h.update(move |st, _tx| {
                                                 apply_seat_descriptor(st, fresh_desc);
                                                 st.notice = Some(format!(
@@ -2533,6 +2551,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                                 let msg = format!(
                                     "plugged-in-agent permission request failed ({err}); falling back to local settings."
                                 );
+                                // ast-grep-ignore: no-unconditional-ui-update -- permission request failure notice before local fallback
                                 h.update(move |st, _tx| {
                                     st.notice = Some(msg);
                                 });
@@ -2544,6 +2563,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                     let req_err = plugged_in_platform::request_and_open_settings(kind).err();
                     let fresh = crate::state::probe_local_permissions();
                     let err_msg = req_err.map(|e| format!("{}: {e}", kind.title()));
+                    // ast-grep-ignore: no-unconditional-ui-update -- local permission request updates probe state and notice
                     h.update(move |st, _tx| {
                         st.permissions_probing = false;
                         st.permissions = fresh;
@@ -2562,6 +2582,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                     if let Some(ref client) = client
                         && let Ok(msg) = client.reveal_agent_in_finder()
                     {
+                        // ast-grep-ignore: no-unconditional-ui-update -- one-shot reveal command sets notice
                         h.update(move |st, _tx| {
                             st.notice = Some(msg);
                         });
@@ -2572,6 +2593,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                             .into(),
                         Err(err) => format!("Could not reveal app in Finder: {err}"),
                     };
+                    // ast-grep-ignore: no-unconditional-ui-update -- one-shot reveal fallback sets notice
                     h.update(move |st, _tx| {
                         st.notice = Some(msg);
                     });
@@ -2584,6 +2606,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                 .spawn(move || {
                     if let Err(err) = plugged_in_platform::relaunch_current_app() {
                         let msg = format!("Relaunch unavailable: {err}");
+                        // ast-grep-ignore: no-unconditional-ui-update -- one-shot relaunch error sets notice
                         h.update(move |st, _tx| {
                             st.notice = Some(msg);
                         });
@@ -2594,6 +2617,10 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(tests): unit tests spawn concurrent teardown/toggle actors and pace assertions"
+)]
 mod tests {
     use std::net::Ipv4Addr;
 
@@ -2943,6 +2970,33 @@ mod tests {
             apply_stats_update(&mut st, resized, None),
             "Topology tab displays stream dimensions, so resize must rebuild"
         );
+
+        // In immersive fullscreen, top-bar RTT and HUD/waterfall metric deltas skip rebuilds
+        // even when both HUD and waterfall are enabled.
+        st.tab = ShellTab::Viewer;
+        st.show_hud = true;
+        st.waterfall.visible = true;
+        st.immersive_fullscreen.store(true, Ordering::Release);
+        let immersive_next = SessionStats {
+            status: SessionLinkStatus::Live,
+            width: 2560,
+            height: 1440,
+            fps: 90.0,
+            bitrate_mbps: 12.0,
+            decode_ms: 4.2,
+            gpu_ms: 1.9,
+            zero_copy: true,
+            used_nv12_renderer: false,
+            frames_rendered: 6_000,
+            fec_recovered: 3,
+            needs_keyframe: true,
+            notice: None,
+        };
+        assert!(
+            !apply_stats_update(&mut st, immersive_next, Some(18.0)),
+            "immersive fullscreen must skip UI rebuilds for hidden RTT/HUD/waterfall deltas"
+        );
+        st.immersive_fullscreen.store(false, Ordering::Release);
     }
 
     #[test]

@@ -673,12 +673,19 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
                 state.seat_agent_connected.then(|| {
                     Button::new("Share sound")
                         .variant(ButtonVariant::Neutral)
-                        .on_press(|_: &mut ViewerState| {
-                            std::thread::spawn(|| {
-                                if let Err(error) = crate::share_sound::run() {
-                                    eprintln!("{error}");
-                                }
-                            });
+                        .on_press(|s: &mut ViewerState| {
+                            if let Err(err) = std::thread::Builder::new()
+                                .name("plugged-in-share-sound".into())
+                                .spawn(|| {
+                                    if let Err(error) = crate::share_sound::run() {
+                                        eprintln!("{error}");
+                                    }
+                                })
+                            {
+                                let message = format!("Could not share computer sound. {err}");
+                                eprintln!("{message}");
+                                s.notice = Some(message);
+                            }
                         })
                         .build(p.k)
                         .key("host-share-sound")

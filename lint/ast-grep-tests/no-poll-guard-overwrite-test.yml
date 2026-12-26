@@ -1,0 +1,30 @@
+id: no-poll-guard-overwrite
+valid:
+  - |
+    fn build(shutdown: Arc<AtomicBool>, poll_stop: Arc<WanHudStop>) -> Handle {
+        Handle {
+            _poll_guard: Arc::new(SeatPollGuard { shutdown, poll_stop }),
+        }
+    }
+  - |
+    fn scoped(handle: &Handle) {
+        let _guard = lock_or_recover(&handle.lifecycle);
+        let _ = _guard;
+    }
+  - |
+    fn update_other_field(handle: &mut Handle) {
+        handle.diagnostics_active = true;
+    }
+invalid:
+  - |
+    fn overwrite_poll_guard(handle: &mut Handle, guard: Arc<SeatPollGuard>) {
+        handle._poll_guard = guard;
+    }
+  - |
+    fn overwrite_exit_guard(state: &mut State, guard: ExitGuard) {
+        state.exit_guard = guard;
+    }
+  - |
+    fn overwrite_nested_guard(wrapper: &mut Wrapper, guard: WanHudGuard) {
+        wrapper.inner.wan_hud_guard = guard;
+    }

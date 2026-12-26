@@ -1,0 +1,11 @@
+# Workspace clippy configuration. Tests may unwrap since a panic reports the failure;
+# production code should handle errors explicitly.
+#
+# This is the only clippy.toml: a member's own file would replace this one, not merge with it.
+allow-unwrap-in-tests = true
+
+disallowed-methods = [
+    { path = "std::thread::sleep", reason = "use Condvar/channel wait_timeout so background loops wake immediately on stop" },
+    { path = "std::thread::spawn", reason = "name the thread via std::thread::Builder::new().name(...) with explicit shutdown/join" },
+    { path = "std::process::Command::new", reason = "use a bounded subprocess helper with explicit timeout and error check" },
+]

@@ -1,0 +1,38 @@
+# Unconditional `handle.update(|...| ...)` forces a full Rune `view()` rebuild even when
+# nothing rendered changed. Prefer `update_if` so steady-state ticks return `false`.
+# Genuine unconditional state-transition sites should carry a concise suppression:
+#   // ast-grep-ignore: no-unconditional-ui-update -- <why>
+id: no-unconditional-ui-update
+language: rust
+severity: error
+message: unconditional `.update(...)` forces a full UI rebuild; use `update_if` or suppress with rationale
+note: "Default to `handle.update_if(|st, tx| ...)` and return `true` only when rendered state changed. For genuine unconditional transitions (disconnect, one-shot user command), add `// ast-grep-ignore: no-unconditional-ui-update -- <why>`."
+files:
+  - "src/receiver.rs"
+  - "src/screen_viewer_host.rs"
+rule:
+  kind: call_expression
+  all:
+    - has:
+        field: function
+        kind: field_expression
+        has:
+          field: field
+          kind: field_identifier
+          regex: "^update$"
+    - has:
+        field: arguments
+        kind: arguments
+        has:
+          kind: closure_expression
+  not:
+    inside:
+      stopBy: end
+      follows:
+        kind: attribute_item
+        regex: '^#\[(cfg\((test\)|all\((.*, *)?test\b)|(tokio::)?test\b)'
+        stopBy:
+          not:
+            any:
+              - kind: attribute_item
+              - kind: line_comment

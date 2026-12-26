@@ -1,6 +1,6 @@
 # Plugged-In Desktop (Rune) — macOS & Linux client.
 
-.PHONY: run build check pins fmt codesign clippy test hooks qa-remote install install-dev open clean
+.PHONY: run build check pins fmt codesign ast-grep clippy test hooks qa-remote install install-dev open clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -8,7 +8,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
 # pure local development goals. Stock Rust, empty goals, build/install/install-dev/codesign/
 # qa-remote/hooks/open/clean, and mixed invocations are left untouched.
-OHM_DEV_GOALS := run check pins fmt clippy test
+OHM_DEV_GOALS := run check pins fmt ast-grep clippy test
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -57,7 +57,10 @@ test:
 codesign:
 	python3 scripts/check-codesign.py
 
-check: pins fmt codesign clippy test
+ast-grep:
+	bash scripts/ast-grep.sh
+
+check: pins fmt codesign ast-grep clippy test
 
 hooks:
 	@current="$$(git config --get core.hooksPath || true)"; \

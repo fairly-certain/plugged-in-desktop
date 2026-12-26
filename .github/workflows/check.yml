@@ -29,6 +29,10 @@ jobs:
         run: python3 scripts/check-pins.py
       - name: Verify macOS codesign contract
         run: python3 scripts/check-codesign.py
+      - name: Install and run ast-grep structural rules
+        run: |
+          npm install -g @ast-grep/cli@0.51.1
+          bash scripts/ast-grep.sh
 
   linux-check:
     needs: guards

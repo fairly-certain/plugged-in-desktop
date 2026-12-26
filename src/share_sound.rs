@@ -20,6 +20,10 @@ const POLL: Duration = Duration::from_millis(20);
 const CHANGED: &str = "The screen session changed or ended. Start Share sound again.";
 const LIVE_UNAVAILABLE: &str = "The host cannot start sound on this share. Check the Linux agent is up to date. If sound was stopped, start a new screen share.";
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(linux-sound): bounded /usr/bin/timeout invocation of pactl with status check"
+)]
 fn output_name() -> io::Result<String> {
     let output = Command::new("/usr/bin/timeout")
         .args(["--kill-after=1", "2", "/usr/bin/pactl", "get-default-sink"])
@@ -123,6 +127,10 @@ impl Target {
         Ok(())
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(linux-sound): bounded nonblocking socket greeting poll under absolute deadline"
+    )]
     fn connect(&self, runtime: &Path) -> io::Result<Option<UnixStream>> {
         let Some(id) = &self.session else {
             return Ok(None);
@@ -243,6 +251,10 @@ fn bind_idle(path: &Path) -> io::Result<(UnixListener, SocketPath)> {
     Ok((listener, socket))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(linux-sound): zenity dialog command with kill_on_parent_exit and Dialog drop cleanup"
+)]
 fn dialog_command() -> Command {
     let mut command = Command::new(ZENITY);
     plugged_in_platform::linux::kill_on_parent_exit(&mut command);
@@ -257,6 +269,10 @@ impl Drop for Dialog {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(linux-sound): bounded nonblocking accept/read poll checked against dialog and deadline"
+)]
 fn authorise(
     path: &Path,
     live: Option<UnixStream>,
@@ -314,6 +330,10 @@ fn authorise(
     Ok(())
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(linux-sound): bounded zenity try_wait poll under 80s deadline"
+)]
 fn ask(sink: &str, mut live: Option<&mut UnixStream>) -> io::Result<bool> {
     let target = if live.is_some() {
         "the viewer of this screen session"
@@ -421,6 +441,10 @@ pub(crate) fn run() -> Result<(), String> {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(tests): unit test spawns mock live-sound peer thread"
+)]
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;

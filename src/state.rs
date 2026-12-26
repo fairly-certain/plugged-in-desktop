@@ -1026,6 +1026,7 @@ pub(crate) enum SessionCommand {
     RelaunchApp,
 }
 
+#[must_use]
 struct SeatPollGuard {
     shutdown: Arc<AtomicBool>,
     poll_stop: Arc<WanHudStop>,
@@ -1195,6 +1196,7 @@ impl WanHudStop {
 }
 
 /// Ensures an [`ActiveViewer`]'s 10 Hz WAN HUD ticker stops on drop even if not stopped earlier.
+#[must_use]
 struct WanHudGuard(Arc<WanHudStop>);
 
 impl Drop for WanHudGuard {
@@ -1353,6 +1355,7 @@ impl IdleCursorSchedule {
 
 /// Stops an idle cursor worker when its owner (an [`ActiveViewer`], or the last clone of the
 /// harness [`SessionHandle`]) is dropped, even if it was not stopped earlier.
+#[must_use]
 pub(crate) struct IdleCursorGuard(Arc<IdleCursorSchedule>);
 
 impl IdleCursorGuard {
@@ -1450,6 +1453,7 @@ impl DisconnectCleanupHandle {
 /// Calling [`Self::finish`] settles the handle explicitly; dropping without finishing (failed
 /// thread spawn or worker panic) settles it as [`DisconnectCleanupOutcome::Failed`] and removes
 /// it from `viewer_lifecycle`.
+#[must_use]
 struct DisconnectCleanupGuard {
     lifecycle: Arc<Mutex<ViewerLifecycle>>,
     handle: Arc<DisconnectCleanupHandle>,
@@ -2045,6 +2049,7 @@ pub(crate) enum DispatchNote {
 
 /// One viewer start that exit has to account for. Held from before the start touches the
 /// agent until its viewer is installed, or refused and its lease given back.
+#[must_use]
 struct StartupGuard {
     lifecycle: Arc<Mutex<ViewerLifecycle>>,
     settled: Arc<Condvar>,
@@ -6510,6 +6515,10 @@ impl ViewerState {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(tests): unit tests spawn concurrent viewer actors and pace assertions"
+)]
 mod tests {
     use super::*;
 

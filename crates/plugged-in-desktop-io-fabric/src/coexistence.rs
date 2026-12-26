@@ -480,6 +480,10 @@ fn acquire_or_renew(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(tests): unit tests spawn mock IPC peers and pace assertions"
+)]
 mod tests {
     use super::*;
     use io_fabric_protocol::{
