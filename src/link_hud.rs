@@ -24,9 +24,12 @@ use plugged_in_session::{
 pub(crate) const CAPPED_RECOVERY_MAX_MBPS: f64 = RELAYED_MAX_BITRATE_BPS as f64 / 1_000_000.0;
 /// `CappedRecovery` frame-rate ceiling while media is relayed over HTTPS/TCP.
 pub(crate) const CAPPED_RECOVERY_MAX_FPS: f64 = RELAYED_MAX_FPS as f64;
-/// Waterfall bars drawn in the HUD: the last 5 s at 10 Hz. The recorder itself keeps 60 s
+/// Waterfall bars drawn in the HUD: up to the last 5 s at 10 Hz. The recorder itself keeps 60 s
 /// (`plugged_in_session::stress::WATERFALL_CAPACITY`) for the bundle export.
 pub(crate) const WATERFALL_VIEW_BINS: usize = 50;
+/// Time window drawn by the waterfall HUD (5 s), so 1 Hz background samples while the HUD is
+/// hidden never stretch the window to 50 s when the user reopens it.
+pub(crate) const WATERFALL_VIEW_WINDOW_US: u64 = 5_000_000;
 /// Slack (kbps) when checking a sample against the bitrate cap.
 const CAP_KBPS_EPSILON: u32 = 50;
 /// Slack (fps) when checking a sample against the frame-rate cap.
@@ -255,10 +258,15 @@ impl WaterfallHud {
         self.recorder.record(sample)
     }
 
-    /// The last [`WATERFALL_VIEW_BINS`] samples, oldest first.
+    /// The last [`WATERFALL_VIEW_BINS`] samples within [`WATERFALL_VIEW_WINDOW_US`] of the
+    /// newest sample, oldest first.
     #[must_use]
     pub(crate) fn samples(&self) -> Vec<WaterfallSnapshot> {
         let mut all = self.recorder.to_vec();
+        if let Some(latest_ts) = all.last().map(|s| s.ts_us) {
+            let cutoff = latest_ts.saturating_sub(WATERFALL_VIEW_WINDOW_US);
+            all.retain(|s| s.ts_us >= cutoff);
+        }
         let skip = all.len().saturating_sub(WATERFALL_VIEW_BINS);
         all.drain(..skip);
         all
@@ -682,6 +690,19 @@ mod tests {
         assert_eq!(view.len(), WATERFALL_VIEW_BINS);
         assert_eq!(view.first().map(|s| s.ts_us), Some(1_000_000));
         assert_eq!(hud.recorded_len(), WATERFALL_VIEW_BINS + 10);
+    }
+
+    #[test]
+    fn waterfall_samples_caps_by_5s_window_even_at_1hz() {
+        let mut hud = WaterfallHud::default();
+        for s in 0..20u64 {
+            assert!(hud.record(sample(s * 1000, 1000, 30.0, false)));
+        }
+        let view = hud.samples();
+        assert_eq!(view.len(), 6); // 14s..=19s inclusive (5s span)
+        assert_eq!(view.first().map(|s| s.ts_us), Some(14_000_000));
+        assert_eq!(view.last().map(|s| s.ts_us), Some(19_000_000));
+        assert_eq!(hud.recorded_len(), 20);
     }
 
     #[test]

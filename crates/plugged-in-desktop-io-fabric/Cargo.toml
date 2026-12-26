@@ -9,9 +9,9 @@ description = "Shared zero-unsafe Rune I/O Routing panel backed by io-fabric-cli
 [dependencies]
 io-fabric-client = { git = "https://github.com/fairly-certain/io-fabric.git", rev = "52ef5ec9a15afec9bd9ee77cd817de09baae441c" }
 io-fabric-protocol = { git = "https://github.com/fairly-certain/io-fabric.git", rev = "52ef5ec9a15afec9bd9ee77cd817de09baae441c" }
-rune = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864", default-features = false }
-rune-kit = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864", default-features = false }
-rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864" }
+rune = { git = "https://github.com/fairly-certain/rune.git", rev = "8352510af87d407702241fba608f948f00268007", default-features = false }
+rune-kit = { git = "https://github.com/fairly-certain/rune.git", rev = "8352510af87d407702241fba608f948f00268007", default-features = false }
+rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev = "8352510af87d407702241fba608f948f00268007" }
 
 [dev-dependencies]
 serde_json = "1"

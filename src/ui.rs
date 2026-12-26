@@ -9,6 +9,7 @@
 //! - Progressive macOS TCC (`Plugged-In Agent.app` + macOS 27 `Device Control and Data Access`)
 //!   & Linux Wayland Portal Permissions Onboarding.
 
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
@@ -95,6 +96,7 @@ pub(crate) fn handle_shortcut(state: &mut ViewerState, ev: &KeyEvent, tx: &mut T
     }
     if ev.is_command('i') {
         state.show_hud = !state.show_hud;
+        state.sync_diagnostics_ticker_mode();
         state.sync_input_events_sent();
         return true;
     }
@@ -104,6 +106,7 @@ pub(crate) fn handle_shortcut(state: &mut ViewerState, ev: &KeyEvent, tx: &mut T
     }
     if ev.is_command('l') && ev.mods.shift {
         state.waterfall.toggle();
+        state.sync_diagnostics_ticker_mode();
         return true;
     }
     if ev.mods.shift
@@ -209,6 +212,148 @@ fn timing(ms: f64) -> String {
     }
 }
 
+/// Whole-millisecond RTT label matching `crate::receiver::rtt_bucket` so top-bar rebuilds and
+/// rendered text never drift apart.
+fn timing_whole_ms(ms: f64) -> String {
+    match crate::receiver::rtt_bucket(ms) {
+        None => "unavailable".into(),
+        Some(0) => "<1 ms".into(),
+        Some(whole) => format!("{whole} ms"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct TopBarKey {
+    dark: bool,
+    tab_key: &'static str,
+    focus_remote: bool,
+    route_tier: u8,
+    route_label: &'static str,
+    recovery_pill: Option<&'static str>,
+    rtt_bucket: Option<i64>,
+    seat_agent_connected: bool,
+    show_input_toolbar: bool,
+    keyboard_profile: u8,
+    quality_preset: u8,
+    quality_supported: bool,
+    interactive: bool,
+    capture_tier: u8,
+    macos_ax_trusted: bool,
+    sound_handle_ptr: usize,
+    sound_state: u8,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+type SoundSnapshot = (
+    std::sync::Arc<plugged_in_session::PinnedViewerHandle>,
+    Option<plugged_in_session::audio::SoundState>,
+);
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn sound_snapshot(state: &ViewerState) -> Option<SoundSnapshot> {
+    let handle = sound_handle(state)?;
+    let sound = handle.sound_state();
+    Some((handle, sound))
+}
+
+fn top_bar_key(
+    state: &ViewerState,
+    p: Paint,
+    #[cfg(any(target_os = "macos", target_os = "linux"))] sound_snap: Option<&SoundSnapshot>,
+) -> TopBarKey {
+    let route = display_route(state);
+    let route_tier = match route.tier {
+        CarrierTier::DirectLan => 0,
+        CarrierTier::TailscaleDirect => 1,
+        CarrierTier::TailscaleRelay => 2,
+        CarrierTier::IrohDirect => 3,
+        CarrierTier::IrohRelay { .. } => 4,
+        CarrierTier::Idle => 5,
+        CarrierTier::Unavailable => 6,
+    };
+    let show_input_toolbar = state.tab == ShellTab::Viewer
+        && state.status != ConnectionStatus::Waiting
+        && !state.shows_disconnect_card();
+    let keyboard_profile = match state.keyboard_profile() {
+        KeyboardProfile::MacToLinux => 0,
+        KeyboardProfile::MacToLinuxTerminalCopy => 1,
+        KeyboardProfile::Physical => 2,
+    };
+    let quality_preset = match state.quality_preset() {
+        QualityPreset::Auto => 0,
+        QualityPreset::CrispText => 1,
+        QualityPreset::LowLatencyMotion => 2,
+    };
+    let capture_tier = match state.capture.tier() {
+        CaptureTier::Uncaptured => 0,
+        CaptureTier::KeyboardCaptured => 1,
+        CaptureTier::PointerLocked => 2,
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let (sound_handle_ptr, sound_state) = match sound_snap {
+        Some((h, sound)) => {
+            use plugged_in_session::audio::SoundState;
+            let code = match sound {
+                None => 0,
+                Some(SoundState::Off) => 1,
+                Some(SoundState::Waiting) => 2,
+                Some(SoundState::AwaitingHost) => 3,
+                Some(SoundState::Receiving) => 4,
+                Some(SoundState::Muted) => 5,
+                Some(SoundState::Stopped) => 6,
+                Some(SoundState::TimedOut) => 7,
+                Some(SoundState::Unavailable) => 8,
+                Some(SoundState::OutputFailed) => 9,
+                Some(SoundState::CaptureFailed) => 10,
+                Some(SoundState::Interrupted) => 11,
+            };
+            (std::sync::Arc::as_ptr(h) as usize, code)
+        }
+        None => (0, 0),
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let (sound_handle_ptr, sound_state) = (0usize, 0u8);
+    TopBarKey {
+        dark: p.dark,
+        tab_key: state.tab.key(),
+        focus_remote: state.focus_is_remote(),
+        route_tier,
+        route_label: route.label(),
+        recovery_pill: route.recovery_pill(),
+        rtt_bucket: crate::receiver::rtt_bucket(state.telemetry.rtt_ms),
+        seat_agent_connected: state.seat_agent_connected,
+        show_input_toolbar,
+        keyboard_profile,
+        quality_preset,
+        quality_supported: state.seat_viewer.is_some(),
+        interactive: state.input_gate_open(),
+        capture_tier,
+        macos_ax_trusted: state.macos_ax_trusted,
+        sound_handle_ptr,
+        sound_state,
+    }
+}
+
+struct HashPermissionEntries<'a>(&'a [PermissionEntry]);
+
+impl Hash for HashPermissionEntries<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.len().hash(state);
+        for entry in self.0 {
+            entry.kind.key().hash(state);
+            match entry.status {
+                PermissionStatus::Granted => 0u8.hash(state),
+                PermissionStatus::Missing => 1u8.hash(state),
+                PermissionStatus::NotApplicable => 2u8.hash(state),
+            }
+            entry.requires_relaunch.hash(state);
+            entry.auto_registers_in_settings.hash(state);
+            entry.title().hash(state);
+            entry.detail.hash(state);
+        }
+    }
+}
+
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn sound_handle(
     state: &ViewerState,
@@ -222,9 +367,9 @@ pub(crate) fn sound_handle(
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn sound_controls(state: &ViewerState, p: Paint) -> Option<(Option<El>, Option<El>)> {
-    let handle = sound_handle(state)?;
-    let sound = handle.sound_state()?;
+fn sound_controls(sound_snap: Option<SoundSnapshot>, p: Paint) -> Option<(Option<El>, Option<El>)> {
+    let (handle, sound) = sound_snap?;
+    let sound = sound?;
     let controls = sound.controls();
     let button = controls.action.map(|action| {
         // Old UI callbacks must neither retain a disconnected viewer nor target its replacement.
@@ -453,146 +598,156 @@ fn viewer_input_toolbar_controls(state: &ViewerState, p: Paint) -> Option<El> {
 }
 
 fn top_bar(state: &ViewerState, p: Paint) -> El {
-    let t = &state.telemetry;
-    let focus_remote = state.focus_is_remote();
-    let focus_colors = if focus_remote { p.info() } else { p.success() };
-    let (focus_label, focus_a11y) = if focus_remote {
-        ("Focus: remote", "Keyboard and mouse focus: remote computer")
-    } else {
-        ("Focus: local", "Keyboard and mouse focus: this computer")
-    };
-
-    let mut tabs = row().gap(METRICS.gap_xs).items_center().flex_wrap();
-    for (index, &tab) in ShellTab::ALL.iter().enumerate() {
-        let active = state.tab == tab;
-        tabs = tabs.child(
-            Button::new(tab.label())
-                .variant(if active {
-                    ButtonVariant::Contrast
-                } else {
-                    ButtonVariant::Neutral
-                })
-                .on_press(move |s: &mut ViewerState, tx: &mut Tx| {
-                    s.set_tab(tab);
-                    s.flush_pointer_mode(tx);
-                })
-                .build(p.k)
-                .key(tab.key())
-                .help(format!(
-                    "{} ({})",
-                    tab.label(),
-                    shortcut(&(index + 1).to_string())
-                ))
-                .shortcut_hint(shortcut(&(index + 1).to_string())),
-        );
-    }
-
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    let (sound_button, sound_hint) = sound_controls(state, p).unwrap_or_default();
-    // Two groups that wrap as a whole: navigation on the left, link status on the right.
-    // A narrow window moves the status group under the tabs instead of squeezing both.
-    let link_pills = row()
-        .key("shell-top-bar-status")
-        .items_center()
-        .gap(METRICS.gap_xs)
-        .flex_wrap()
-        .min_w(0.0)
-        .shrink()
-        .child(carrier_badge(display_route(state), p))
-        .children(relayed_pill(display_route(state), p))
-        .child(
-            badge(
-                &format!("RTT {}", timing(t.rtt_ms)),
-                p.text(),
-                p.bg_subtle(),
-                p,
-            )
-            .key("rtt-badge")
-            .label(format!("Round-trip time {}", timing(t.rtt_ms))),
-        )
-        .child(
-            badge(focus_label, focus_colors.fg, focus_colors.bg, p)
-                .key("focus-badge")
-                .label(focus_a11y),
-        );
-    let host_sound_el: Option<El> = {
-        #[cfg(target_os = "linux")]
-        {
-            state.seat_agent_connected.then(|| {
-                Button::new("Share sound")
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(|_: &mut ViewerState| {
-                        std::thread::spawn(|| {
-                            if let Err(error) = crate::share_sound::run() {
-                                eprintln!("{error}");
-                            }
-                        });
+    let sound_snap = sound_snapshot(state);
+    let key = top_bar_key(
+        state,
+        p,
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        sound_snap.as_ref(),
+    );
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let sound_parts = sound_controls(sound_snap, p);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let (sound_button, sound_hint) = sound_parts.unwrap_or_default();
+    let bar = rune::region_with("shell-top-bar", key, || {
+        let t = &state.telemetry;
+        let focus_remote = state.focus_is_remote();
+        let focus_colors = if focus_remote { p.info() } else { p.success() };
+        let (focus_label, focus_a11y) = if focus_remote {
+            ("Focus: remote", "Keyboard and mouse focus: remote computer")
+        } else {
+            ("Focus: local", "Keyboard and mouse focus: this computer")
+        };
+
+        let mut tabs = row().gap(METRICS.gap_xs).items_center().flex_wrap();
+        for (index, &tab) in ShellTab::ALL.iter().enumerate() {
+            let active = state.tab == tab;
+            tabs = tabs.child(
+                Button::new(tab.label())
+                    .variant(if active {
+                        ButtonVariant::Contrast
+                    } else {
+                        ButtonVariant::Neutral
+                    })
+                    .on_press(move |s: &mut ViewerState, tx: &mut Tx| {
+                        s.set_tab(tab);
+                        s.flush_pointer_mode(tx);
                     })
                     .build(p.k)
-                    .key("host-share-sound")
-            })
+                    .key(tab.key())
+                    .help(format!(
+                        "{} ({})",
+                        tab.label(),
+                        shortcut(&(index + 1).to_string())
+                    ))
+                    .shortcut_hint(shortcut(&(index + 1).to_string())),
+            );
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            None::<El>
+
+        let rtt_text = timing_whole_ms(t.rtt_ms);
+        // Two groups that wrap as a whole: navigation on the left, link status on the right.
+        // A narrow window moves the status group under the tabs instead of squeezing both.
+        let link_pills = row()
+            .key("shell-top-bar-status")
+            .items_center()
+            .gap(METRICS.gap_xs)
+            .flex_wrap()
+            .min_w(0.0)
+            .shrink()
+            .child(carrier_badge(display_route(state), p))
+            .children(relayed_pill(display_route(state), p))
+            .child(
+                badge(&format!("RTT {rtt_text}"), p.text(), p.bg_subtle(), p)
+                    .key("rtt-badge")
+                    .label(format!("Round-trip time {rtt_text}")),
+            )
+            .child(
+                badge(focus_label, focus_colors.fg, focus_colors.bg, p)
+                    .key("focus-badge")
+                    .label(focus_a11y),
+            );
+        let host_sound_el: Option<El> = {
+            #[cfg(target_os = "linux")]
+            {
+                state.seat_agent_connected.then(|| {
+                    Button::new("Share sound")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(|_: &mut ViewerState| {
+                            std::thread::spawn(|| {
+                                if let Err(error) = crate::share_sound::run() {
+                                    eprintln!("{error}");
+                                }
+                            });
+                        })
+                        .build(p.k)
+                        .key("host-share-sound")
+                })
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                None::<El>
+            }
+        };
+        let sound_el: Option<El> = {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            {
+                sound_button
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                None::<El>
+            }
+        };
+        let input_toolbar = viewer_input_toolbar_controls(state, p);
+        let has_controls_row =
+            input_toolbar.is_some() || sound_el.is_some() || host_sound_el.is_some();
+        // Keep navigation and link status pills on a wrapping row, and place viewer
+        // input/sound controls in a second compact wrapping row so narrow windows
+        // (`800×600`, `840×520`, `1024×700`) never clip pills off the right edge.
+        let nav = row()
+            .key("shell-top-bar-nav")
+            .items_center()
+            .gap(METRICS.gap_sm)
+            .flex_wrap()
+            .min_w(0.0)
+            .shrink()
+            .child(text("Plugged-In").font(p.title()).color(p.text()))
+            .child(tabs);
+        let header_row = row()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap(METRICS.gap_sm)
+            .child(nav)
+            .child(link_pills);
+        let mut bar = col()
+            .key("shell-top-bar")
+            .w_full()
+            .fill(p.bg_panel())
+            .border(1.0, p.border())
+            .radius(METRICS.radius)
+            .px(METRICS.pad_card)
+            .py(8.0)
+            .gap(METRICS.gap_xs)
+            .child(header_row);
+        if has_controls_row {
+            bar = bar.child(
+                row()
+                    .key("shell-top-bar-controls")
+                    .w_full()
+                    .items_center()
+                    .flex_wrap()
+                    .min_w(0.0)
+                    .gap(METRICS.gap_xs)
+                    .children(input_toolbar)
+                    .children(sound_el)
+                    .children(host_sound_el),
+            );
         }
-    };
-    let sound_el: Option<El> = {
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
-            sound_button
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            None::<El>
-        }
-    };
-    let input_toolbar = viewer_input_toolbar_controls(state, p);
-    let has_controls_row = input_toolbar.is_some() || sound_el.is_some() || host_sound_el.is_some();
-    // Keep navigation and link status pills on a wrapping row, and place viewer
-    // input/sound controls in a second compact wrapping row so narrow windows
-    // (`800×600`, `840×520`, `1024×700`) never clip pills off the right edge.
-    let nav = row()
-        .key("shell-top-bar-nav")
-        .items_center()
-        .gap(METRICS.gap_sm)
-        .flex_wrap()
-        .min_w(0.0)
-        .shrink()
-        .child(text("Plugged-In").font(p.title()).color(p.text()))
-        .child(tabs);
-    let header_row = row()
-        .w_full()
-        .items_center()
-        .justify_between()
-        .flex_wrap()
-        .gap(METRICS.gap_sm)
-        .child(nav)
-        .child(link_pills);
-    let mut bar = col()
-        .key("shell-top-bar")
-        .w_full()
-        .fill(p.bg_panel())
-        .border(1.0, p.border())
-        .radius(METRICS.radius)
-        .px(METRICS.pad_card)
-        .py(8.0)
-        .gap(METRICS.gap_xs)
-        .child(header_row);
-    if has_controls_row {
-        bar = bar.child(
-            row()
-                .key("shell-top-bar-controls")
-                .w_full()
-                .items_center()
-                .flex_wrap()
-                .min_w(0.0)
-                .gap(METRICS.gap_xs)
-                .children(input_toolbar)
-                .children(sound_el)
-                .children(host_sound_el),
-        );
-    }
+        bar
+    });
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     if let Some(hint) = sound_hint {
         return col().w_full().gap(METRICS.gap_xs).child(bar).child(hint);
@@ -983,6 +1138,7 @@ fn waterfall_overlay(state: &ViewerState, p: Paint) -> El {
                         .variant(ButtonVariant::Neutral)
                         .on_press(|s: &mut ViewerState| {
                             s.waterfall.visible = false;
+                            s.sync_diagnostics_ticker_mode();
                         })
                         .build(p.k)
                         .key("waterfall-hud-close")
@@ -1539,9 +1695,13 @@ fn apply_local_shortcut(state: &mut ViewerState, shortcut: LocalShortcut) {
     match shortcut {
         LocalShortcut::ToggleHud => {
             state.show_hud = !state.show_hud;
+            state.sync_diagnostics_ticker_mode();
             state.sync_input_events_sent();
         }
-        LocalShortcut::ToggleWaterfall => state.waterfall.toggle(),
+        LocalShortcut::ToggleWaterfall => {
+            state.waterfall.toggle();
+            state.sync_diagnostics_ticker_mode();
+        }
         LocalShortcut::Stress(key) => {
             let _ = apply_stress_hotkey(state, key);
         }
@@ -2628,6 +2788,47 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
     } else {
         (0, 0)
     };
+    let is_prod_seat = state.is_production_seat_mode();
+    let key = (
+        (p.dark, has_local_dims, lw, lh, remote_connected, rw, rh),
+        (
+            topo.local_name.as_str(),
+            topo.remote_name.as_str(),
+            edge_name(topo.seam_edge),
+            topo.remote_offset_px[0].to_bits(),
+            topo.remote_offset_px[1].to_bits(),
+            is_prod_seat,
+            topo.virtual_display_supported,
+            topo.virtual_display_active,
+        ),
+    );
+    rune::region_with("topology-view", key, || {
+        topology_view_inner(
+            topo,
+            has_local_dims,
+            lw,
+            lh,
+            remote_connected,
+            rw,
+            rh,
+            is_prod_seat,
+            p,
+        )
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn topology_view_inner(
+    topo: &crate::state::TopologyState,
+    has_local_dims: bool,
+    lw: u32,
+    lh: u32,
+    remote_connected: bool,
+    rw: u32,
+    rh: u32,
+    is_prod_seat: bool,
+    p: Paint,
+) -> El {
     let has_remote_dims = rw > 0 && rh > 0;
     let local_dims_text = if has_local_dims {
         format!("{lw}×{lh} logical")
@@ -2703,7 +2904,6 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
         );
     }
 
-    let is_prod_seat = state.is_production_seat_mode();
     let vd_supported = topo.virtual_display_supported && !is_prod_seat;
     let vd_active = topo.virtual_display_active;
     let vd_button = Button::new(if vd_active {
@@ -3599,12 +3799,38 @@ fn permission_entry_row(entry: &PermissionEntry, settings_supported: bool, p: Pa
 
 fn onboarding_view(state: &ViewerState, p: Paint) -> El {
     let report = &state.permissions;
+    let settings_supported = cfg!(target_os = "macos") || state.is_fixture_scene;
+    let desc_identity = state
+        .seat_descriptor
+        .as_ref()
+        .map(|d| (d.owner_pid, d.owner_generation));
+    let key = (
+        p.dark,
+        report.os_label.as_str(),
+        report.app_bundle_path.as_deref(),
+        report.responsible_app.as_str(),
+        HashPermissionEntries(&report.entries),
+        desc_identity,
+        state.seat_socket_path.as_str(),
+        state.seat_agent_connected,
+        state.permissions_probing,
+        settings_supported,
+    );
+    rune::region_with("onboarding-view", key, || {
+        onboarding_view_inner(state, settings_supported, p)
+    })
+}
+
+fn onboarding_summary_line(state: &ViewerState) -> String {
+    let report = &state.permissions;
     let missing_count = report
         .entries
         .iter()
         .filter(|e| e.status.is_missing())
         .count();
-    let summary_line = if missing_count == 0 {
+    if state.permissions_probing {
+        "Checking permissions...".into()
+    } else if missing_count == 0 {
         format!("{} has every permission it needs.", report.responsible_app)
     } else if !cfg!(target_os = "macos") {
         format!(
@@ -3621,7 +3847,12 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
                 "permissions"
             },
         )
-    };
+    }
+}
+
+fn onboarding_view_inner(state: &ViewerState, settings_supported: bool, p: Paint) -> El {
+    let report = &state.permissions;
+    let summary_line = onboarding_summary_line(state);
     let bundle_line = if let Some(ref desc) = state.seat_descriptor {
         let path = report
             .app_bundle_path
@@ -3714,7 +3945,6 @@ fn onboarding_view(state: &ViewerState, p: Paint) -> El {
                 ),
         );
 
-    let settings_supported = cfg!(target_os = "macos") || state.is_fixture_scene;
     for entry in &report.entries {
         view_col = view_col.child(permission_entry_row(entry, settings_supported, p));
     }
@@ -3743,9 +3973,10 @@ pub(crate) fn view(state: &ViewerState, cx: &mut Cx<ViewerState>) -> El {
         && state.status == ConnectionStatus::Live
         && !state.shows_disconnect_card()
         && state.notice.is_none();
-    state
-        .immersive_fullscreen
-        .store(immersive, Ordering::Release);
+    let was_immersive = state.immersive_fullscreen.swap(immersive, Ordering::AcqRel);
+    if was_immersive != immersive {
+        state.sync_diagnostics_ticker_mode();
+    }
     let body = match state.tab {
         ShellTab::Viewer => viewer_view(state, p, immersive),
         ShellTab::Topology => topology_view(state, p),
@@ -4349,6 +4580,31 @@ mod tests {
         let _ = rt_peers.frame(0.0);
         assert!(rt_peers.find("kvm-accessibility-banner").is_some());
         assert!(rt_peers.find("kvm-grant-accessibility").is_some());
+    }
+
+    #[test]
+    fn onboarding_view_shows_checking_permissions_while_probing() {
+        let mut st = ViewerState::scene_onboarding();
+        st.permissions = crate::state::pending_permission_report();
+        st.permissions_probing = true;
+        assert_eq!(onboarding_summary_line(&st), "Checking permissions...");
+
+        let mut rt = Runtime::new(st, view, (1280.0, 780.0), Env::new(true, 2.0));
+        let _ = rt.frame(0.0);
+        assert!(rt.find("onboarding-summary").is_some());
+        let before_rebuilds = rt.stats.rebuilds;
+
+        rt.update(|s, _| {
+            s.permissions_probing = false;
+            s.permissions = crate::state::fixture_permission_report(
+                PermissionStatus::Granted,
+                PermissionStatus::Granted,
+                PermissionStatus::Granted,
+            );
+        });
+        let _ = rt.frame(0.0);
+        assert!(rt.stats.rebuilds > before_rebuilds);
+        assert!(onboarding_summary_line(&rt.state).contains("has every permission it needs"));
     }
 
     fn key_event(key: PhysicalKeyCode, pressed: bool, repeat: bool, mods: Mods) -> PhysicalInput {
@@ -5056,8 +5312,14 @@ mod tests {
             handle.clone(),
             ViewerScope::shared(),
         );
-        let session =
-            SessionHandle::new(host, None, None, handle, Arc::new(AtomicBool::new(false)));
+        let session = SessionHandle::new(
+            host,
+            None,
+            None,
+            handle,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
         let mut state = lost_viewer();
         state.session = Some(session.clone());
         let mut rt = Runtime::new(state, view, (1280.0, 780.0), Env::new(true, 2.0));
@@ -6961,8 +7223,14 @@ mod tests {
             handle.clone(),
             ViewerScope::shared(),
         );
-        let session =
-            SessionHandle::new(host, None, None, handle, Arc::new(AtomicBool::new(false)));
+        let session = SessionHandle::new(
+            host,
+            None,
+            None,
+            handle,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
 
         let s = ViewerState {
             session: Some(session.clone()),

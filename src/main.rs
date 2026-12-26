@@ -525,6 +525,7 @@ fn main() {
     // Closing the window quits the app, and Rune then runs `on_close` followed by `on_quit`.
     // Both run the same synchronous, bounded teardown; the second call does nothing.
     let app = App::new(spec)
+        .trim_c_heap_at_rest(true)
         .keyboard_dispatch(KeyboardDispatch::Immediate)
         .pointer_dispatch(PointerDispatch::Immediate)
         .on_focus(|s, focused, tx| {

@@ -17,21 +17,27 @@ use crate::state::ViewerState;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(1500);
 
+enum WorkerMsg {
+    Action(IoFabricAction),
+    Stop,
+}
+
 /// Cloneable handle owned by `ViewerState` to dispatch actions and stop the worker cleanly.
 #[derive(Clone, Debug)]
 pub(crate) struct IoFabricWorkerHandle {
-    tx: mpsc::Sender<IoFabricAction>,
+    tx: mpsc::Sender<WorkerMsg>,
     stop: Arc<AtomicBool>,
     socket_label: String,
 }
 
 impl IoFabricWorkerHandle {
     pub(crate) fn send(&self, action: IoFabricAction) {
-        let _ = self.tx.send(action);
+        let _ = self.tx.send(WorkerMsg::Action(action));
     }
 
     pub(crate) fn stop(&self) {
         self.stop.store(true, Ordering::Release);
+        let _ = self.tx.send(WorkerMsg::Stop);
     }
 
     pub(crate) fn socket_label(&self) -> &str {
@@ -43,7 +49,7 @@ impl IoFabricWorkerHandle {
 pub(crate) fn spawn(handle: AppHandle<ViewerState>) -> IoFabricWorkerHandle {
     let socket_label = default_socket_path()
         .map_or_else(|| "io-fabric.sock".to_owned(), |p| p.display().to_string());
-    let (tx, rx) = mpsc::channel::<IoFabricAction>();
+    let (tx, rx) = mpsc::channel::<WorkerMsg>();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
     let label_bg = socket_label.clone();
@@ -60,7 +66,12 @@ pub(crate) fn spawn(handle: AppHandle<ViewerState>) -> IoFabricWorkerHandle {
                 let pending = if let Some(next) = deferred.pop_front() {
                     Some(next)
                 } else if initialized {
-                    rx.recv_timeout(POLL_INTERVAL).ok()
+                    match rx.recv_timeout(POLL_INTERVAL) {
+                        Ok(WorkerMsg::Action(action)) => Some(action),
+                        Ok(WorkerMsg::Stop) => break,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    }
                 } else {
                     initialized = true;
                     None
@@ -92,37 +103,64 @@ pub(crate) fn spawn(handle: AppHandle<ViewerState>) -> IoFabricWorkerHandle {
                     if matches!(action, IoFabricAction::FocusPeer(_)) {
                         for _ in 0..64 {
                             match rx.try_recv() {
-                                Ok(newer) if matches!(newer, IoFabricAction::FocusPeer(_)) => {
+                                Ok(WorkerMsg::Action(newer))
+                                    if matches!(newer, IoFabricAction::FocusPeer(_)) =>
+                                {
                                     action = newer;
                                 }
-                                Ok(other) => {
+                                Ok(WorkerMsg::Action(other)) => {
                                     deferred.push_back(other);
+                                    break;
+                                }
+                                Ok(WorkerMsg::Stop) => {
+                                    stop_bg.store(true, Ordering::Release);
                                     break;
                                 }
                                 Err(_) => break,
                             }
                         }
                     }
+                    if stop_bg.load(Ordering::Acquire) {
+                        break;
+                    }
                     let was_focus = matches!(action, IoFabricAction::FocusPeer(_));
                     let result = execute_action(client, &action);
                     let label = label_bg.clone();
                     handle.update_if(move |s, _| {
-                        s.io_fabric.socket_label = label;
-                        s.io_fabric.busy = false;
+                        let mut changed = false;
+                        if s.io_fabric.socket_label != label {
+                            s.io_fabric.socket_label = label;
+                            changed = true;
+                        }
+                        if s.io_fabric.busy {
+                            s.io_fabric.busy = false;
+                            changed = true;
+                        }
                         match result {
                             Ok((status, note)) => {
-                                s.io_fabric.status = Some(status);
-                                s.io_fabric.error = None;
-                                s.io_fabric.last_action = note;
+                                if s.io_fabric.status.as_ref() != Some(&status) {
+                                    s.io_fabric.status = Some(status);
+                                    changed = true;
+                                }
+                                if s.io_fabric.error.take().is_some() {
+                                    changed = true;
+                                }
+                                if s.io_fabric.last_action != note {
+                                    s.io_fabric.last_action = note;
+                                    changed = true;
+                                }
                             }
                             Err(err) => {
                                 if was_focus {
                                     s.io_fabric_last_synced_focus = None;
                                 }
-                                s.io_fabric.error = Some(err);
+                                if s.io_fabric.error.as_deref() != Some(err.as_str()) {
+                                    s.io_fabric.error = Some(err);
+                                    changed = true;
+                                }
                             }
                         }
-                        true
+                        changed
                     });
                     continue;
                 }

@@ -48,8 +48,10 @@ use crate::state::{
 const SEAT_POLL_ACTIVE_INTERVAL: Duration = Duration::from_millis(750);
 const SEAT_POLL_IDLE_INTERVAL: Duration = Duration::from_millis(2000);
 const SEAT_IO_TIMEOUT: Duration = Duration::from_secs(4);
-/// 10 Hz WAN HUD tick: live `CarrierTier` / `NetworkPath` poll plus one waterfall bin.
-const WAN_HUD_TICK: Duration = Duration::from_millis(100);
+/// 10 Hz WAN HUD tick when HUD or waterfall overlay is visible.
+const WAN_HUD_TICK_ACTIVE: Duration = Duration::from_millis(100);
+/// 1 Hz background link-route poll when both HUD and waterfall overlay are hidden.
+const WAN_HUD_TICK_IDLE: Duration = Duration::from_millis(1000);
 /// Longest the exit teardown may hold the calling (UI) thread: the `ReleaseAll` burst, this
 /// viewer's `seat.sock` lease stop and the viewer join together. A close must finish in 3 s.
 pub(crate) const EXIT_TEARDOWN_BUDGET: Duration = Duration::from_millis(2500);
@@ -311,6 +313,18 @@ impl RuneScreenShareHost {
     }
 }
 
+/// Whole-millisecond bucket for the top-bar RTT pill so sub-millisecond jitter never rebuilds
+/// the full UI during steady-state streaming (especially with HUD hidden).
+pub(crate) fn rtt_bucket(ms: f64) -> Option<i64> {
+    if !ms.is_finite() || ms <= 0.0 {
+        None
+    } else if ms < 1.0 {
+        Some(0)
+    } else {
+        Some(ms.round() as i64)
+    }
+}
+
 fn timing_bucket(ms: f64) -> Option<i64> {
     if !ms.is_finite() || ms <= 0.0 {
         None
@@ -359,7 +373,8 @@ pub(crate) fn apply_stats_update_with_push_errors(
     push_errors: PushErrorSnapshot,
 ) -> bool {
     let prev_status = st.status;
-    let prev_rtt = timing_bucket(st.telemetry.rtt_ms);
+    let prev_rtt = rtt_bucket(st.telemetry.rtt_ms);
+    let prev_rtt_tenths = timing_bucket(st.telemetry.rtt_ms);
     let prev_decode = timing_bucket(st.telemetry.decode_ms);
     let prev_gpu = timing_bucket(st.telemetry.gpu_ms);
     let prev_fps = quantise(st.telemetry.fps, 1.0);
@@ -411,7 +426,9 @@ pub(crate) fn apply_stats_update_with_push_errors(
     let input_changed = st.sync_input_events_sent();
     st.telemetry.width = stats.width;
     st.telemetry.height = stats.height;
-    st.sync_cursor_offset();
+    if prev_width != stats.width || prev_height != stats.height {
+        st.sync_cursor_offset();
+    }
     st.telemetry.has_stats = true;
     st.telemetry.fps = stats.fps;
     st.telemetry.bitrate_mbps = stats.bitrate_mbps;
@@ -425,7 +442,9 @@ pub(crate) fn apply_stats_update_with_push_errors(
     st.telemetry.push_frame_errors = push_errors.total;
     st.telemetry.consecutive_push_frame_errors = push_errors.consecutive;
 
-    let top_bar_changed = notice_changed || prev_rtt != timing_bucket(st.telemetry.rtt_ms);
+    let immersive = st.immersive_fullscreen.load(Ordering::Acquire);
+    let top_bar_changed =
+        notice_changed || (!immersive && prev_rtt != rtt_bucket(st.telemetry.rtt_ms));
     if top_bar_changed {
         return true;
     }
@@ -444,7 +463,8 @@ pub(crate) fn apply_stats_update_with_push_errors(
             if !draws_stream(st.status) {
                 return false;
             }
-            let hud_changed = st.show_hud
+            let hud_changed = !immersive
+                && st.show_hud
                 && (prev_status != st.status
                     || prev_frames_nonzero != (st.telemetry.frames_rendered > 0)
                     || prev_zero_copy != st.telemetry.zero_copy
@@ -459,7 +479,8 @@ pub(crate) fn apply_stats_update_with_push_errors(
                     || prev_push_errors != st.telemetry.push_frame_errors
                     || prev_consecutive_push_errors != st.telemetry.consecutive_push_frame_errors
                     || input_changed);
-            let waterfall_changed = st.waterfall.visible
+            let waterfall_changed = !immersive
+                && st.waterfall.visible
                 && (prev_has_stats != st.telemetry.has_stats
                     || prev_fec != st.telemetry.fec_recovered
                     || prev_needs_kf != st.telemetry.needs_keyframe
@@ -467,8 +488,13 @@ pub(crate) fn apply_stats_update_with_push_errors(
                     || prev_gpu != timing_bucket(st.telemetry.gpu_ms));
             hud_changed || waterfall_changed
         }
-        ShellTab::Peers => input_changed,
-        ShellTab::Topology | ShellTab::Onboarding => false,
+        ShellTab::Peers => input_changed || prev_rtt_tenths != timing_bucket(st.telemetry.rtt_ms),
+        ShellTab::Topology => {
+            prev_has_stats != st.telemetry.has_stats
+                || prev_width != st.telemetry.width
+                || prev_height != st.telemetry.height
+        }
+        ShellTab::Onboarding => false,
     }
 }
 
@@ -512,6 +538,7 @@ fn stats_update_with_confirmations(
             apply_stats_update_with_push_errors(st, &scope, stats, pending_rtt_ms, push_errors);
         let present_changed = prev_present != timing_bucket(st.telemetry.present_ms)
             && st.tab == ShellTab::Viewer
+            && !st.immersive_fullscreen.load(Ordering::Acquire)
             && !matches!(
                 st.status,
                 ConnectionStatus::Waiting | ConnectionStatus::Disconnected
@@ -1204,37 +1231,69 @@ impl ScreenShareHost for RuneScreenShareHost {
         source: HostSourceMode,
         status: String,
     ) {
-        self.handle.update(move |st, _tx| {
+        self.handle.update_if(move |st, _tx| {
             let status = humanize_disconnect_reason(&status);
-            st.host_streaming = streaming;
-            if let Some(addr) = target {
-                st.host_target = Some(addr.to_string());
-            } else if !streaming {
-                st.host_target = None;
+            let mut changed = false;
+            if st.host_streaming != streaming {
+                st.host_streaming = streaming;
+                changed = true;
             }
-            st.host_source = source;
-            st.host_status = Some(status.clone());
-            st.notice = Some(status);
+            if let Some(addr) = target {
+                let next = addr.to_string();
+                if st.host_target.as_deref() != Some(next.as_str()) {
+                    st.host_target = Some(next);
+                    changed = true;
+                }
+            } else if !streaming && st.host_target.take().is_some() {
+                changed = true;
+            }
+            if st.host_source != source {
+                st.host_source = source;
+                changed = true;
+            }
+            if st.host_status.as_deref() != Some(status.as_str()) {
+                st.host_status = Some(status.clone());
+                changed = true;
+            }
+            if st.notice.as_deref() != Some(status.as_str()) {
+                st.notice = Some(status);
+                changed = true;
+            }
+            changed
         });
     }
 
     fn on_host_abr(&self, abr_target_kbps: u32, fec_group_size: usize) {
-        self.handle.update(move |st, _tx| {
+        self.handle.update_if(move |st, _tx| {
+            let abr_changed = st.telemetry.abr_target_kbps != abr_target_kbps;
+            let fec_changed = st.telemetry.fec_group_size != fec_group_size;
             st.telemetry.abr_target_kbps = abr_target_kbps;
             st.telemetry.fec_group_size = fec_group_size;
+            (st.tab == ShellTab::Viewer && st.waterfall.visible && abr_changed)
+                || (st.tab == ShellTab::Peers && st.host_streaming && (abr_changed || fec_changed))
         });
     }
 
     fn on_host_injected_count(&self, count: u64) {
-        self.handle.update(move |st, _tx| {
+        self.handle.update_if(move |st, _tx| {
             st.video_host_injected = count;
+            // Not currently rendered anywhere in the UI tree.
+            false
         });
     }
 
     fn on_virtual_display(&self, active: bool, notice: String) {
-        self.handle.update(move |st, _tx| {
-            st.topology.virtual_display_active = active;
-            st.notice = Some(notice);
+        self.handle.update_if(move |st, _tx| {
+            let mut changed = false;
+            if st.topology.virtual_display_active != active {
+                st.topology.virtual_display_active = active;
+                changed = true;
+            }
+            if st.notice.as_deref() != Some(notice.as_str()) {
+                st.notice = Some(notice);
+                changed = true;
+            }
+            changed
         });
     }
 
@@ -1259,34 +1318,122 @@ pub(crate) fn seat_descriptor_version_supported(protocol_version: u32) -> bool {
     (SEAT_KVM_MIN_PROTOCOL_VERSION..=SEAT_PROTOCOL_VERSION).contains(&protocol_version)
 }
 
-pub(crate) fn apply_seat_descriptor(st: &mut ViewerState, desc: SeatDescriptor) {
+/// Return `true` when changing from `prev` to `next` affects something rendered on `tab`.
+/// On tabs other than `ShellTab::Peers`, high-frequency KVM session counters do not render and
+/// must not trigger a 750 ms UI rebuild.
+fn seat_descriptor_visibly_changed(
+    prev: Option<&SeatDescriptor>,
+    next: &SeatDescriptor,
+    tab: ShellTab,
+) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    if tab == ShellTab::Peers {
+        return prev != next;
+    }
+    if prev.active_session == next.active_session {
+        return prev != next;
+    }
+    // Compare everything except the 6 KVM telemetry counters inside `active_session`.
+    let active_changed_visibly = match (&prev.active_session, &next.active_session) {
+        (Some(a), Some(b)) => {
+            a.session_id != b.session_id
+                || a.peer_daemon_id != b.peer_daemon_id
+                || a.peer_label != b.peer_label
+                || a.role != b.role
+                || a.edge != b.edge
+                || a.local_addr != b.local_addr
+                || a.peer_addr != b.peer_addr
+                || a.connected != b.connected
+                || a.focus_remote != b.focus_remote
+        }
+        (None, None) => false,
+        _ => true,
+    };
+    if active_changed_visibly {
+        return true;
+    }
+    prev.protocol_version != next.protocol_version
+        || prev.os != next.os
+        || prev.host_name != next.host_name
+        || prev.form_factor != next.form_factor
+        || prev.roles != next.roles
+        || prev.readiness != next.readiness
+        || prev.permissions != next.permissions
+        || prev.topology != next.topology
+        || prev.owner_pid != next.owner_pid
+        || prev.owner_generation != next.owner_generation
+        || prev.active_screen_session != next.active_screen_session
+        || prev.more_screen_sessions != next.more_screen_sessions
+        || prev.recent_logs != next.recent_logs
+        || prev.sources != next.sources
+}
+
+pub(crate) fn apply_seat_descriptor(st: &mut ViewerState, desc: SeatDescriptor) -> bool {
+    let mut changed = false;
     if !seat_descriptor_version_supported(desc.protocol_version) {
-        st.seat_agent_connected = false;
-        st.seat_agent_error = Some(format!(
+        let msg = format!(
             "Incompatible plugged-in-agent seat protocol v{} (this app supports v{}..=v{}); update Plugged-In Agent.app or Plugged-In.app",
             desc.protocol_version, SEAT_KVM_MIN_PROTOCOL_VERSION, SEAT_PROTOCOL_VERSION
-        ));
-        st.seat_descriptor = None;
+        );
+        if st.seat_agent_connected {
+            st.seat_agent_connected = false;
+            changed = true;
+        }
+        if st.seat_agent_error.as_deref() != Some(msg.as_str()) {
+            st.seat_agent_error = Some(msg);
+            changed = true;
+        }
+        if st.seat_descriptor.take().is_some() {
+            changed = true;
+        }
         st.io_fabric_last_synced_focus = None;
-        return;
+        return changed;
     }
-    st.seat_agent_connected = true;
-    st.seat_agent_error = None;
-    st.permissions = desc.permissions.clone();
-    if !desc.host_name.is_empty() {
+    if !st.seat_agent_connected {
+        st.seat_agent_connected = true;
+        changed = true;
+    }
+    if st.seat_agent_error.take().is_some() {
+        changed = true;
+    }
+    if st.permissions_probing {
+        st.permissions_probing = false;
+        changed = true;
+    }
+    if st.permissions != desc.permissions {
+        st.permissions = desc.permissions.clone();
+        changed = true;
+    }
+    if !desc.host_name.is_empty() && st.topology.local_name != desc.host_name {
         st.topology.local_name = desc.host_name.clone();
+        changed = true;
     }
-    if !desc.topology.displays.is_empty() {
+    if !desc.topology.displays.is_empty() && st.topology.local_topology != desc.topology {
         st.topology.local_topology = desc.topology.clone();
+        changed = true;
     }
     if let Some(ref active) = desc.active_session
         && !active.peer_label.is_empty()
     {
-        st.topology.remote_name = active.peer_label.clone();
-        st.topology.seam_edge = active.edge;
+        if st.topology.remote_name != active.peer_label {
+            st.topology.remote_name = active.peer_label.clone();
+            changed = true;
+        }
+        if st.topology.seam_edge != active.edge {
+            st.topology.seam_edge = active.edge;
+            changed = true;
+        }
     }
-    st.seat_descriptor = Some(desc);
+    if seat_descriptor_visibly_changed(st.seat_descriptor.as_ref(), &desc, st.tab) {
+        changed = true;
+    }
+    if st.seat_descriptor.as_ref() != Some(&desc) {
+        st.seat_descriptor = Some(desc);
+    }
     st.sync_io_fabric_focus_from_seat(false);
+    changed
 }
 
 /// Viewer endpoints bound and advertised to `plugged-in-agent` (`PrepareScreenViewer`), waiting
@@ -1680,6 +1827,7 @@ fn spawn_seat_poller(
     seat_client: Option<UnixSeatClient>,
     handle: AppHandle<ViewerState>,
     shutdown: Arc<AtomicBool>,
+    poll_stop: Arc<WanHudStop>,
 ) {
     let _ = std::thread::Builder::new()
         .name("plugged-in-seat-poll".into())
@@ -1688,7 +1836,7 @@ fn spawn_seat_poller(
             let mut last_desc: Option<SeatDescriptor> = None;
             let mut last_err: Option<String> = None;
 
-            while !shutdown.load(Ordering::Relaxed) {
+            while !shutdown.load(Ordering::Relaxed) && !poll_stop.is_stopped() {
                 match seat_client.as_ref() {
                     Some(client) => match client.status() {
                         Ok(desc) => {
@@ -1698,9 +1846,7 @@ fn spawn_seat_poller(
                                 last_connected = Some(true);
                                 last_err = None;
                                 last_desc = Some(desc.clone());
-                                handle.update(move |st, _tx| {
-                                    apply_seat_descriptor(st, desc);
-                                });
+                                handle.update_if(move |st, _tx| apply_seat_descriptor(st, desc));
                             }
                         }
                         Err(err) => {
@@ -1712,11 +1858,28 @@ fn spawn_seat_poller(
                                 last_desc = None;
                                 last_err = Some(msg.clone());
                                 let local_perms = crate::state::probe_local_permissions();
-                                handle.update(move |st, _tx| {
-                                    st.seat_agent_connected = false;
-                                    st.seat_agent_error = Some(msg);
-                                    st.seat_descriptor = None;
-                                    st.permissions = local_perms;
+                                handle.update_if(move |st, _tx| {
+                                    let mut ui_changed = false;
+                                    if st.seat_agent_connected {
+                                        st.seat_agent_connected = false;
+                                        ui_changed = true;
+                                    }
+                                    if st.seat_agent_error.as_deref() != Some(msg.as_str()) {
+                                        st.seat_agent_error = Some(msg);
+                                        ui_changed = true;
+                                    }
+                                    if st.seat_descriptor.take().is_some() {
+                                        ui_changed = true;
+                                    }
+                                    if st.permissions_probing {
+                                        st.permissions_probing = false;
+                                        ui_changed = true;
+                                    }
+                                    if st.permissions != local_perms {
+                                        st.permissions = local_perms;
+                                        ui_changed = true;
+                                    }
+                                    ui_changed
                                 });
                             }
                         }
@@ -1728,11 +1891,28 @@ fn spawn_seat_poller(
                         if last_connected != Some(false) {
                             last_connected = Some(false);
                             let local_perms = crate::state::probe_local_permissions();
-                            handle.update(move |st, _tx| {
-                                st.seat_agent_connected = false;
-                                st.seat_agent_error = Some(msg);
-                                st.seat_descriptor = None;
-                                st.permissions = local_perms;
+                            handle.update_if(move |st, _tx| {
+                                let mut ui_changed = false;
+                                if st.seat_agent_connected {
+                                    st.seat_agent_connected = false;
+                                    ui_changed = true;
+                                }
+                                if st.seat_agent_error.as_deref() != Some(msg.as_str()) {
+                                    st.seat_agent_error = Some(msg);
+                                    ui_changed = true;
+                                }
+                                if st.seat_descriptor.take().is_some() {
+                                    ui_changed = true;
+                                }
+                                if st.permissions_probing {
+                                    st.permissions_probing = false;
+                                    ui_changed = true;
+                                }
+                                if st.permissions != local_perms {
+                                    st.permissions = local_perms;
+                                    ui_changed = true;
+                                }
+                                ui_changed
                             });
                         }
                     }
@@ -1746,20 +1926,31 @@ fn spawn_seat_poller(
                 } else {
                     SEAT_POLL_IDLE_INTERVAL
                 };
-                std::thread::sleep(sleep_dur);
+                if poll_stop.wait_timeout(sleep_dur) {
+                    break;
+                }
             }
         });
 }
 
-/// 10 Hz WAN HUD ticker for the explicit CLI harness session (no pinned viewer).
-fn spawn_harness_wan_hud_ticker(handle: AppHandle<ViewerState>, shutdown: Arc<AtomicBool>) {
+/// Rate-gated WAN HUD ticker for the explicit CLI harness session (no pinned viewer):
+/// 10 Hz while HUD/waterfall are visible, 1 Hz while hidden, waking immediately on toggle/stop.
+fn spawn_harness_wan_hud_ticker(
+    handle: AppHandle<ViewerState>,
+    shutdown: Arc<AtomicBool>,
+    poll_stop: Arc<WanHudStop>,
+) {
     let _ = std::thread::Builder::new()
         .name("plugged-in-wan-hud".into())
         .spawn(move || {
-            while !shutdown.load(Ordering::Relaxed) {
-                std::thread::sleep(WAN_HUD_TICK);
-                if shutdown.load(Ordering::Relaxed) {
+            while !shutdown.load(Ordering::Relaxed) && !poll_stop.is_stopped() {
+                let (stopped, woke_for_change, now_active) =
+                    poll_stop.wait_timeout_or_wake(WAN_HUD_TICK_ACTIVE, WAN_HUD_TICK_IDLE);
+                if stopped || shutdown.load(Ordering::Relaxed) {
                     break;
+                }
+                if woke_for_change && !now_active {
+                    continue;
                 }
                 let now_us = plugged_in_media::now_monotonic_us();
                 handle.update_if(move |st, _tx| st.on_wan_tick(None, now_us));
@@ -1776,7 +1967,8 @@ impl Drop for ViewerWanHudExitGuard {
     }
 }
 
-/// Per-session 10 Hz WAN HUD ticker for an installed pinned viewer.
+/// Per-session rate-gated WAN HUD ticker for an installed pinned viewer:
+/// 10 Hz while HUD/waterfall are visible, 1 Hz while hidden.
 ///
 /// Holds only a [`Weak`] reference to [`ActiveViewer`] and waits on `stop` (`Condvar`), so
 /// disconnecting, retiring, replacing, or exiting wakes and terminates the thread immediately
@@ -1796,8 +1988,13 @@ pub(crate) fn spawn_viewer_wan_hud_ticker(
             #[cfg(any(target_os = "macos", target_os = "linux"))]
             let mut last_sound = None;
             while !thread_stop.is_stopped() && !app_shutdown.load(Ordering::Relaxed) {
-                if thread_stop.wait_timeout(WAN_HUD_TICK) || app_shutdown.load(Ordering::Relaxed) {
+                let (stopped, woke_for_change, now_active) =
+                    thread_stop.wait_timeout_or_wake(WAN_HUD_TICK_ACTIVE, WAN_HUD_TICK_IDLE);
+                if stopped || app_shutdown.load(Ordering::Relaxed) {
                     break;
+                }
+                if woke_for_change && !now_active {
+                    continue;
                 }
                 if !scope.is_current() {
                     thread_stop.stop();
@@ -1926,8 +2123,12 @@ pub(crate) fn spawn_session(
     let bridge = RuneVideoBridge::without_wgpu();
 
     let gpu_label = bridge.gpu_adapter_label();
-    handle.update(move |st, _tx| {
+    handle.update_if(move |st, _tx| {
+        if st.telemetry.gpu_label == gpu_label {
+            return false;
+        }
         st.telemetry.gpu_label = gpu_label;
+        true
     });
 
     let host = RuneScreenShareHost::new(
@@ -1951,10 +2152,12 @@ pub(crate) fn spawn_session(
     });
     let seat_client = UnixSeatClient::default_user().map(|c| c.with_timeout(SEAT_IO_TIMEOUT));
     let poll_shutdown = Arc::new(AtomicBool::new(false));
+    let poll_stop = Arc::new(WanHudStop::default());
     spawn_seat_poller(
         seat_client.clone(),
         handle.clone(),
         Arc::clone(&poll_shutdown),
+        Arc::clone(&poll_stop),
     );
     let has_harness = harness_session.is_some();
     let session = SessionHandle::new(
@@ -1963,6 +2166,7 @@ pub(crate) fn spawn_session(
         seat_client,
         handle.clone(),
         Arc::clone(&poll_shutdown),
+        Some(Arc::clone(&poll_stop)),
     );
     if has_harness {
         // The harness host is never replaced, so its cursor worker lives as long as the
@@ -1973,15 +2177,19 @@ pub(crate) fn spawn_session(
             ViewerScope::shared(),
             handle.clone(),
         );
-        spawn_harness_wan_hud_ticker(handle, poll_shutdown);
+        spawn_harness_wan_hud_ticker(handle, poll_shutdown, poll_stop);
         return session.with_harness_idle_cursor(idle_cursor);
     }
     session
 }
 
 fn post_notice(handle: &AppHandle<ViewerState>, msg: String) {
-    handle.update(move |st, _tx| {
+    handle.update_if(move |st, _tx| {
+        if st.notice.as_deref() == Some(msg.as_str()) {
+            return false;
+        }
         st.notice = Some(msg);
+        true
     });
 }
 
@@ -2228,6 +2436,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                             st.seat_agent_connected = false;
                             st.seat_agent_error = Some(msg.clone());
                             st.seat_descriptor = None;
+                            st.permissions_probing = false;
                             st.permissions = fresh;
                             st.notice = Some(format!(
                                 "plugged-in-agent not reachable ({}); showing local probe.",
@@ -2238,6 +2447,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                     None => {
                         let fresh = crate::state::probe_local_permissions();
                         h.update(move |st, _tx| {
+                            st.permissions_probing = false;
                             st.permissions = fresh;
                             st.notice = Some("Refreshed local OS permission statuses.".into());
                         });
@@ -2335,6 +2545,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
                     let fresh = crate::state::probe_local_permissions();
                     let err_msg = req_err.map(|e| format!("{}: {e}", kind.title()));
                     h.update(move |st, _tx| {
+                        st.permissions_probing = false;
                         st.permissions = fresh;
                         if let Some(msg) = err_msg {
                             st.notice = Some(msg);
@@ -2615,6 +2826,55 @@ mod tests {
     }
 
     #[test]
+    fn rtt_bucket_quantises_to_whole_milliseconds() {
+        assert_eq!(rtt_bucket(f64::NAN), None);
+        assert_eq!(rtt_bucket(0.0), None);
+        assert_eq!(rtt_bucket(-1.0), None);
+        assert_eq!(rtt_bucket(0.05), Some(0));
+        assert_eq!(rtt_bucket(0.9), Some(0));
+        assert_eq!(rtt_bucket(1.0), Some(1));
+        assert_eq!(rtt_bucket(4.1), Some(4));
+        assert_eq!(rtt_bucket(4.4), Some(4));
+        assert_eq!(rtt_bucket(4.6), Some(5));
+    }
+
+    #[test]
+    fn wan_hud_stop_wakes_immediately_on_stop_and_diagnostics_toggle() {
+        let latch = Arc::new(WanHudStop::default());
+        assert!(!latch.is_diagnostics_active());
+
+        let t_latch = Arc::clone(&latch);
+        let toggle_handle = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let res = t_latch.wait_timeout_or_wake(Duration::from_secs(5), Duration::from_secs(5));
+            (res, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        latch.set_diagnostics_active(true);
+        let (res, elapsed) = toggle_handle.join().expect("toggle waiter thread");
+        assert_eq!(res, (false, true, true));
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected immediate wake on diagnostics toggle, got {elapsed:?}"
+        );
+
+        let s_latch = Arc::clone(&latch);
+        let stop_handle = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let stopped = s_latch.wait_timeout(Duration::from_secs(5));
+            (stopped, start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        latch.stop();
+        let (stopped, elapsed) = stop_handle.join().expect("stop waiter thread");
+        assert!(stopped);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected immediate wake on stop, got {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn apply_stats_update_skips_redundant_rebuilds_when_hud_hidden_or_metrics_unchanged() {
         let mut st = ViewerState::scene_viewer_live();
         st.show_hud = false;
@@ -2639,13 +2899,13 @@ mod tests {
         // With HUD and waterfall hidden, changing hidden video stats without a visible RTT/status/notice
         // delta updates state without triggering a full Rune UI rebuild.
         assert!(
-            !apply_stats_update(&mut st, base.clone(), Some(4.12)),
-            "HUD-off stats tick with unchanged rounded RTT (4.1 ms) must skip UI rebuild"
+            !apply_stats_update(&mut st, base.clone(), Some(4.3)),
+            "HUD-off stats tick with unchanged whole-ms RTT (4 ms) must skip UI rebuild"
         );
         assert_eq!(st.telemetry.frames_rendered, 5_000);
         assert!(
-            apply_stats_update(&mut st, base.clone(), Some(4.3)),
-            "visible top-bar RTT change (4.1 -> 4.3 ms) must rebuild"
+            apply_stats_update(&mut st, base.clone(), Some(5.0)),
+            "visible top-bar RTT change (4 -> 5 ms) must rebuild"
         );
 
         // With HUD visible, identical ticks skip rebuild while visible metric deltas rebuild.
@@ -2661,11 +2921,129 @@ mod tests {
             "visible HUD fps change must trigger UI rebuild"
         );
 
-        // On Peers tab, new forwarded input events trigger a rebuild while unchanged ticks skip.
+        // On Peers tab, new forwarded input events and 0.1 ms RTT changes trigger rebuilds while
+        // unchanged ticks skip.
         st.tab = ShellTab::Peers;
         assert!(!apply_stats_update(&mut st, base.clone(), None));
         st.send_input_kind(plugged_in_protocol::InputKind::MouseAbs, 0, 100, 200);
-        assert!(apply_stats_update(&mut st, base, None));
+        assert!(apply_stats_update(&mut st, base.clone(), None));
+        assert!(
+            apply_stats_update(&mut st, base.clone(), Some(5.2)),
+            "Peers tab displays tenths of ms RTT, so 5.0 -> 5.2 must rebuild"
+        );
+        assert!(!apply_stats_update(&mut st, base.clone(), Some(5.21)));
+
+        // On Topology tab, dimension changes trigger a rebuild because Topology displays stream size.
+        st.tab = ShellTab::Topology;
+        assert!(!apply_stats_update(&mut st, base.clone(), None));
+        let mut resized = base;
+        resized.width = 2560;
+        resized.height = 1440;
+        assert!(
+            apply_stats_update(&mut st, resized, None),
+            "Topology tab displays stream dimensions, so resize must rebuild"
+        );
+    }
+
+    #[test]
+    fn session_handle_new_keeps_poll_stop_alive_until_drop() {
+        let app = rune::App::new(rune::AppSpec::new(
+            "poll-stop-constructor-test",
+            (640.0, 480.0),
+            ViewerState::default,
+            crate::ui::view,
+        ));
+        let handle = app.handle();
+        let host = RuneScreenShareHost::new(
+            NativeSurface::new(),
+            Arc::new(Mutex::new(RuneVideoBridge::without_wgpu())),
+            handle.clone(),
+            ViewerScope::shared(),
+        );
+        let poll_shutdown = Arc::new(AtomicBool::new(false));
+        let poll_stop = Arc::new(WanHudStop::default());
+        let session = SessionHandle::new(
+            host,
+            None,
+            None,
+            handle,
+            Arc::clone(&poll_shutdown),
+            Some(Arc::clone(&poll_stop)),
+        );
+        assert!(
+            !poll_shutdown.load(Ordering::SeqCst),
+            "constructor must never trip poll_shutdown"
+        );
+        assert!(
+            !poll_stop.is_stopped(),
+            "constructor must never stop the shared WanHudStop latch"
+        );
+        session.set_diagnostics_active(true);
+        assert!(poll_stop.is_diagnostics_active());
+        drop(session);
+        assert!(poll_shutdown.load(Ordering::SeqCst));
+        assert!(poll_stop.is_stopped());
+    }
+
+    #[test]
+    fn apply_seat_descriptor_skips_kvm_counter_rebuilds_off_peers_tab() {
+        let mut st = ViewerState::scene_viewer_live();
+        st.permissions_probing = false;
+        let mut desc = st.seat_descriptor.clone().expect("fixture descriptor");
+        let active = plugged_in_protocol::ActiveSeatSession {
+            session_id: "sess-1".into(),
+            peer_label: "Desk".into(),
+            role: "sender".into(),
+            edge: plugged_in_protocol::Edge::Right,
+            local_addr: "127.0.0.1:1".into(),
+            connected: true,
+            focus_remote: false,
+            events_forwarded: 10,
+            ..Default::default()
+        };
+        desc.active_session = Some(active);
+        assert!(apply_seat_descriptor(&mut st, desc.clone()));
+
+        // Counter-only update while on Viewer/Topology/Onboarding updates stored descriptor
+        // without requesting a UI rebuild.
+        let mut expected = 25u64;
+        {
+            let active = desc.active_session.as_mut().expect("active session");
+            active.events_forwarded = expected;
+            active.wakeup_send_p50_us = 120;
+        }
+        for tab in [ShellTab::Viewer, ShellTab::Topology, ShellTab::Onboarding] {
+            st.tab = tab;
+            assert!(
+                !apply_seat_descriptor(&mut st, desc.clone()),
+                "KVM counter tick must skip rebuild on {tab:?}"
+            );
+            assert_eq!(
+                st.active_seat_session().map(|s| s.events_forwarded),
+                Some(expected)
+            );
+            expected += 1;
+            desc.active_session
+                .as_mut()
+                .expect("active session")
+                .events_forwarded = expected;
+        }
+
+        // Changing focus_remote (rendered in top bar) always rebuilds on Viewer.
+        st.tab = ShellTab::Viewer;
+        desc.active_session
+            .as_mut()
+            .expect("active session")
+            .focus_remote = true;
+        assert!(apply_seat_descriptor(&mut st, desc.clone()));
+
+        // On Peers tab, counter-only updates do rebuild.
+        st.tab = ShellTab::Peers;
+        desc.active_session
+            .as_mut()
+            .expect("active session")
+            .events_forwarded += 5;
+        assert!(apply_seat_descriptor(&mut st, desc));
     }
 
     type ExitLog = Arc<Mutex<Vec<String>>>;
@@ -3014,7 +3392,8 @@ mod tests {
             ViewerScope::shared(),
         );
         let polling_stopped = Arc::new(AtomicBool::new(false));
-        let session = SessionHandle::new(host, None, None, handle, Arc::clone(&polling_stopped));
+        let session =
+            SessionHandle::new(host, None, None, handle, Arc::clone(&polling_stopped), None);
         let mut st = ViewerState {
             session: Some(session.clone()),
             ..ViewerState::default()
@@ -3677,7 +4056,14 @@ mod tests {
             handle.clone(),
             ViewerScope::shared(),
         );
-        SessionHandle::new(host, None, None, handle, Arc::new(AtomicBool::new(false)))
+        SessionHandle::new(
+            host,
+            None,
+            None,
+            handle,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
     }
 
     fn live_stats() -> SessionStats {
@@ -4704,6 +5090,7 @@ mod tests {
                 None,
                 handle,
                 Arc::new(AtomicBool::new(false)),
+                None,
             ));
         }
 

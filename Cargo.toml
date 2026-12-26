@@ -85,10 +85,10 @@ plugged-in-platform = { git = "https://github.com/fairly-certain/plugged-in.git"
 plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "af0a6d3cb0061702021820f7a835113f32e43800" }
 plugged-in-seat-client = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "af0a6d3cb0061702021820f7a835113f32e43800" }
 plugged-in-session = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "af0a6d3cb0061702021820f7a835113f32e43800" }
-rune = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "metal-backend", "native-surface", "svg", "tooling", "wayland-csd-title", "x11"] }
-rune-kit = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864", default-features = false }
-rune-perf-monitor = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864" }
-rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2c88de977e36247a5a3b035ddb8233864" }
+rune = { git = "https://github.com/fairly-certain/rune.git", rev = "8352510af87d407702241fba608f948f00268007", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "metal-backend", "native-surface", "svg", "tooling", "wayland-csd-title", "x11"] }
+rune-kit = { git = "https://github.com/fairly-certain/rune.git", rev = "8352510af87d407702241fba608f948f00268007", default-features = false }
+rune-perf-monitor = { git = "https://github.com/fairly-certain/rune.git", rev = "8352510af87d407702241fba608f948f00268007" }
+rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev = "8352510af87d407702241fba608f948f00268007" }
 tokio = { version = "1", default-features = false, features = ["rt"] }
 
 [lints.rust]

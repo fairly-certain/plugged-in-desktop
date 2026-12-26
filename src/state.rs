@@ -675,6 +675,18 @@ pub(crate) fn clean_error_text(raw: &str) -> String {
     trimmed.to_owned()
 }
 
+/// Pending placeholder permission report shown briefly on live cold start until the
+/// background `plugged-in-perms-init` probe or `seat.sock` reports authoritative status.
+#[must_use]
+pub(crate) fn pending_permission_report() -> PermissionReport {
+    PermissionReport {
+        os_label: std::env::consts::OS.into(),
+        app_bundle_path: None,
+        responsible_app: "Plugged-In".into(),
+        entries: Vec::new(),
+    }
+}
+
 /// Deterministic fixture [`PermissionReport`] for headless scenes & tests (no OS probes).
 #[must_use]
 pub(crate) fn fixture_permission_report(
@@ -1016,16 +1028,22 @@ pub(crate) enum SessionCommand {
 
 struct SeatPollGuard {
     shutdown: Arc<AtomicBool>,
+    poll_stop: Arc<WanHudStop>,
 }
 
 impl SeatPollGuard {
-    /// Stop the `seat.sock` poller and the WAN HUD ticker at their next wake.
+    /// Stop the `seat.sock` poller and the WAN HUD ticker immediately.
     fn stop(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
+        self.poll_stop.stop();
     }
 
     fn shutdown_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.shutdown)
+    }
+
+    fn set_diagnostics_active(&self, active: bool) {
+        self.poll_stop.set_diagnostics_active(active);
     }
 }
 
@@ -1054,10 +1072,17 @@ impl ViewerNotice {
     }
 }
 
-/// Stop latch for one pinned viewer's 10 Hz WAN HUD ticker thread.
+#[derive(Default)]
+struct WanHudState {
+    stopped: bool,
+    diagnostics_active: bool,
+    wake_gen: u64,
+}
+
+/// Stop and rate-gate latch for a WAN HUD ticker or `seat.sock` poller thread.
 #[derive(Default)]
 pub(crate) struct WanHudStop {
-    stopped: Mutex<bool>,
+    state: Mutex<WanHudState>,
     changed: Condvar,
     #[cfg(test)]
     exited: Mutex<bool>,
@@ -1067,30 +1092,77 @@ pub(crate) struct WanHudStop {
 
 impl WanHudStop {
     pub(crate) fn stop(&self) {
-        let mut stopped = lock_or_recover(&self.stopped);
-        if !*stopped {
-            *stopped = true;
+        let mut st = lock_or_recover(&self.state);
+        if !st.stopped {
+            st.stopped = true;
+            st.wake_gen = st.wake_gen.wrapping_add(1);
+            drop(st);
             self.changed.notify_all();
         }
     }
 
     #[must_use]
     pub(crate) fn is_stopped(&self) -> bool {
-        *lock_or_recover(&self.stopped)
+        lock_or_recover(&self.state).stopped
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn is_diagnostics_active(&self) -> bool {
+        lock_or_recover(&self.state).diagnostics_active
+    }
+
+    /// Update whether HUD/waterfall diagnostics need 10 Hz sampling; wakes immediately on change.
+    pub(crate) fn set_diagnostics_active(&self, active: bool) {
+        let mut st = lock_or_recover(&self.state);
+        if st.diagnostics_active != active {
+            st.diagnostics_active = active;
+            st.wake_gen = st.wake_gen.wrapping_add(1);
+            drop(st);
+            self.changed.notify_all();
+        }
     }
 
     /// Block up to `timeout` waiting for stop; returns `true` if stopped.
     #[must_use]
     pub(crate) fn wait_timeout(&self, timeout: Duration) -> bool {
-        let stopped = lock_or_recover(&self.stopped);
-        if *stopped {
+        let st = lock_or_recover(&self.state);
+        if st.stopped {
             return true;
         }
         let (guard, _) = self
             .changed
-            .wait_timeout_while(stopped, timeout, |s| !*s)
+            .wait_timeout_while(st, timeout, |s| !s.stopped)
             .unwrap_or_else(PoisonError::into_inner);
-        *guard
+        guard.stopped
+    }
+
+    /// Block up to `active_timeout` (when diagnostics are active) or `idle_timeout` (when hidden),
+    /// choosing the timeout and snapshotting `wake_gen` under one mutex acquisition so a toggle
+    /// can never slip between reading the mode and entering `Condvar::wait_timeout_while`.
+    /// Returns `(stopped, woke_for_diagnostics_change, diagnostics_active)`.
+    #[must_use]
+    pub(crate) fn wait_timeout_or_wake(
+        &self,
+        active_timeout: Duration,
+        idle_timeout: Duration,
+    ) -> (bool, bool, bool) {
+        let st = lock_or_recover(&self.state);
+        if st.stopped {
+            return (true, false, st.diagnostics_active);
+        }
+        let timeout = if st.diagnostics_active {
+            active_timeout
+        } else {
+            idle_timeout
+        };
+        let wake_gen = st.wake_gen;
+        let (guard, _) = self
+            .changed
+            .wait_timeout_while(st, timeout, |s| !s.stopped && s.wake_gen == wake_gen)
+            .unwrap_or_else(PoisonError::into_inner);
+        let woke = !guard.stopped && guard.wake_gen != wake_gen;
+        (guard.stopped, woke, guard.diagnostics_active)
     }
 
     pub(crate) fn mark_exited(&self) {
@@ -2017,6 +2089,8 @@ pub(crate) struct SessionHandle {
     viewer_generation: Arc<AtomicU64>,
     /// Last quality preset chosen in the viewer UI, re-applied across reconnects.
     pub(crate) quality_preset: Arc<AtomicU8>,
+    /// Whether the HUD or waterfall overlay is currently visible (gates 10 Hz vs 1 Hz ticker).
+    diagnostics_active: Arc<AtomicBool>,
     pub(crate) seat_client: Option<UnixSeatClient>,
     lease_stopper: Option<ScreenLeaseStopper>,
     /// The signalling owner's reconnect entry point, shared by every clone of this handle.
@@ -2061,8 +2135,10 @@ impl SessionHandle {
         seat_client: Option<UnixSeatClient>,
         app: AppHandle<ViewerState>,
         poll_shutdown: Arc<AtomicBool>,
+        poll_stop: Option<Arc<WanHudStop>>,
     ) -> Self {
         let lease_stopper = seat_client.clone().map(seat_client_lease_stopper);
+        let poll_stop = poll_stop.unwrap_or_else(|| Arc::new(WanHudStop::default()));
         Self {
             host,
             harness_session,
@@ -2072,6 +2148,7 @@ impl SessionHandle {
             startups_settled: Arc::default(),
             viewer_generation: Arc::default(),
             quality_preset: Arc::default(),
+            diagnostics_active: Arc::default(),
             seat_client,
             lease_stopper,
             reconnect_handler: Arc::default(),
@@ -2079,6 +2156,7 @@ impl SessionHandle {
             app,
             _poll_guard: Arc::new(SeatPollGuard {
                 shutdown: poll_shutdown,
+                poll_stop,
             }),
             #[cfg(test)]
             before_disconnect_spawn_hook: None,
@@ -2090,6 +2168,18 @@ impl SessionHandle {
             reconnect_route_override: None,
             #[cfg(test)]
             dispatch_log: Arc::default(),
+        }
+    }
+
+    /// Gate the WAN HUD ticker between 10 Hz (when HUD/waterfall are visible) and 1 Hz (hidden),
+    /// waking immediately on transitions. Serialised under `viewer_lifecycle` so a concurrent
+    /// toggle can never be lost while a new pinned viewer is being installed.
+    pub(crate) fn set_diagnostics_active(&self, active: bool) {
+        let _guard = lock_or_recover(&self.viewer_lifecycle);
+        self.diagnostics_active.store(active, Ordering::Release);
+        self._poll_guard.set_diagnostics_active(active);
+        if let Some(viewer) = self.active_pinned_viewer().as_ref() {
+            viewer.wan_hud_stop().set_diagnostics_active(active);
         }
     }
 
@@ -2728,6 +2818,11 @@ impl SessionHandle {
                     self.quality_preset
                         .store(QualityPreset::Auto as u8, Ordering::Release);
                 }
+                // Sync diagnostics ticker mode before publishing under `viewer_lifecycle` so a
+                // concurrent HUD/waterfall/tab toggle can never be lost during install.
+                active
+                    .wan_hud_stop()
+                    .set_diagnostics_active(self.diagnostics_active.load(Ordering::Acquire));
                 self.pinned_viewer.store(Some(Arc::clone(&active)));
                 self.pinned_viewer_handle
                     .store(Some(Arc::clone(&active.handle)));
@@ -3840,6 +3935,8 @@ pub(crate) struct ViewerState {
     pub(crate) seat_descriptor: Option<SeatDescriptor>,
     pub(crate) topology: TopologyState,
     pub(crate) permissions: PermissionReport,
+    /// `true` while the cold-start permission probe is still in flight on live launch.
+    pub(crate) permissions_probing: bool,
     pub(crate) appearance: ColorScheme,
     /// Explicit CLI harness listen address; `None` in production seat mode (no direct listener).
     pub(crate) listen_addr: Option<String>,
@@ -3934,6 +4031,7 @@ impl Default for ViewerState {
             seat_descriptor: Some(descriptor),
             topology: TopologyState::default(),
             permissions,
+            permissions_probing: false,
             appearance: ColorScheme::Dark,
             listen_addr: None,
             seat_viewer: None,
@@ -4152,6 +4250,11 @@ impl ViewerState {
 
     /// Record the viewer canvas size from layout and keep the cursor glyph on its stream point.
     pub(crate) fn set_viewport_size(&mut self, size: [f32; 2]) {
+        if (self.viewport_size[0] - size[0]).abs() < f32::EPSILON
+            && (self.viewport_size[1] - size[1]).abs() < f32::EPSILON
+        {
+            return;
+        }
         self.viewport_size = size;
         self.sync_cursor_offset();
     }
@@ -4171,6 +4274,7 @@ impl ViewerState {
             Arc::clone(&shared_input_seq),
         ));
         rt_bridge.set_harness_session(session.harness_session.clone());
+        let perms_handle = session.app.clone();
         let mut s = Self {
             surface,
             listen_addr: listen_addr.clone(),
@@ -4182,13 +4286,31 @@ impl ViewerState {
             seat_agent_error: Some("Connecting to plugged-in-agent via seat.sock...".into()),
             seat_descriptor: None,
             topology: TopologyState::live(),
-            permissions: probe_local_permissions(),
+            permissions: pending_permission_report(),
+            permissions_probing: true,
             flight_out_path,
             shared_input_seq,
             rt_bridge,
             session: Some(session),
             ..Self::default()
         };
+        let _ = std::thread::Builder::new()
+            .name("plugged-in-perms-init".into())
+            .spawn(move || {
+                let report = probe_local_permissions();
+                perms_handle.update_if(move |st, _| {
+                    if st.seat_agent_connected {
+                        return false;
+                    }
+                    let was_probing = std::mem::replace(&mut st.permissions_probing, false);
+                    if !was_probing && st.permissions == report {
+                        return false;
+                    }
+                    st.permissions = report;
+                    true
+                });
+            });
+        s.sync_diagnostics_ticker_mode();
         #[cfg(target_os = "macos")]
         {
             // Non-prompting read only — NEVER prompt macOS Accessibility on startup!
@@ -4204,7 +4326,20 @@ impl ViewerState {
     #[must_use]
     pub(crate) fn with_show_hud(mut self, show_hud: bool) -> Self {
         self.show_hud = show_hud;
+        self.sync_diagnostics_ticker_mode();
         self
+    }
+
+    /// Push whether HUD or waterfall diagnostics are currently visible on the Viewer tab to
+    /// the background WAN HUD ticker (10 Hz when visible, 1 Hz when hidden).
+    /// Suppressed while in native immersive fullscreen (where both overlays are hidden).
+    pub(crate) fn sync_diagnostics_ticker_mode(&self) {
+        let active = self.tab == ShellTab::Viewer
+            && !self.immersive_fullscreen.load(Ordering::Acquire)
+            && (self.show_hud || self.waterfall.visible);
+        if let Some(sess) = &self.session {
+            sess.set_diagnostics_active(active);
+        }
     }
 
     #[must_use]
@@ -5805,6 +5940,7 @@ impl ViewerState {
             self.exit_capture_without_release(CaptureExitReason::FocusLost);
         }
         self.tab = tab;
+        self.sync_diagnostics_ticker_mode();
         self.sync_capture_backends(None);
         self.sync_input_events_sent();
     }
@@ -6066,6 +6202,7 @@ impl ViewerState {
             seat_agent_error: None,
             seat_descriptor: Some(seat_descriptor),
             permissions,
+            permissions_probing: false,
             show_hud: true,
             input_forwarding: true,
             input_events_sent: 1_240,
@@ -6188,7 +6325,10 @@ impl ViewerState {
             return changed;
         }
         let recorded = self.record_waterfall_sample(now_us);
-        changed || (recorded && self.waterfall.visible)
+        let waterfall_visible = self.tab == ShellTab::Viewer
+            && !self.immersive_fullscreen.load(Ordering::Acquire)
+            && self.waterfall.visible;
+        changed || (recorded && waterfall_visible)
     }
 
     /// Start a stress preset: armed locally (HUD stage) and sent to the host as `STRS`.
@@ -6764,6 +6904,29 @@ mod tests {
     }
 
     #[test]
+    fn immersive_fullscreen_and_off_tab_suppress_waterfall_rebuilds() {
+        let mut st = ViewerState::scene_viewer_live();
+        st.waterfall.visible = true;
+        st.tab = ShellTab::Viewer;
+        st.immersive_fullscreen.store(true, Ordering::Release);
+        assert!(
+            !st.on_wan_tick(None, 2_000_000),
+            "waterfall sample must not request rebuild in immersive fullscreen"
+        );
+        st.immersive_fullscreen.store(false, Ordering::Release);
+        st.tab = ShellTab::Peers;
+        assert!(
+            !st.on_wan_tick(None, 2_100_000),
+            "waterfall sample must not request rebuild off Viewer tab"
+        );
+        st.tab = ShellTab::Viewer;
+        assert!(
+            st.on_wan_tick(None, 2_200_000),
+            "waterfall sample must request rebuild when visible on Viewer tab"
+        );
+    }
+
+    #[test]
     fn stress_and_bundle_export_work_in_fixture_mode() {
         let mut st = ViewerState::scene_viewer_live();
         st.start_stress(StressPreset::PathRoam);
@@ -7226,8 +7389,14 @@ mod tests {
             handle.clone(),
             ViewerScope::shared(),
         );
-        let session =
-            SessionHandle::new(host, None, None, handle, Arc::new(AtomicBool::new(false)));
+        let session = SessionHandle::new(
+            host,
+            None,
+            None,
+            handle,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        );
         let starting = session
             .begin_viewer("scr-no-vsync-misclass".into(), None)
             .expect("a plain viewer start is never refused");
@@ -7517,7 +7686,14 @@ mod tests {
             handle.clone(),
             ViewerScope::shared(),
         );
-        SessionHandle::new(host, None, None, handle, Arc::new(AtomicBool::new(false)))
+        SessionHandle::new(
+            host,
+            None,
+            None,
+            handle,
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
     }
 
     #[test]
