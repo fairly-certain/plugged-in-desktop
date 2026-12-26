@@ -1226,27 +1226,42 @@ impl RuneVideoBridge {
         // SAFETY: `pb.raw_pixel_buffer()` is a live `CVPixelBufferRef` produced by VideoToolbox
         // (callers must not mutate the buffer after handing it to `push_frame`);
         // `PixelBuffer::from_raw` retains it for Rune's GPU lifetime.
-        let mut rune_pb = unsafe {
+        let rune_pb = unsafe {
             rune_media_surface::native_surface::macos::PixelBuffer::from_raw(pb.raw_pixel_buffer())
         }
-        .map_err(MacZeroCopyError::InvalidBacking)?;
-        if frame.pixel_format == PixelFormat::P010 {
-            // Apply explicit color metadata matching `frame.matrix` so untagged <= 576p buffers
-            // never default to BT.601 and zero-copy matches the wgpu/CPU fallback color space.
-            rune_pb = rune_pb.with_color(color_info_for_frame(frame));
-            let fmt = rune_pb.format().map_err(MacZeroCopyError::InvalidBacking)?;
-            if !matches!(fmt, Format::P010Video | Format::P010Full) {
+        .map_err(MacZeroCopyError::InvalidBacking)?
+        // Attach explicit ColorInfo for both NV12 and P010: prevents untagged <= 576p frames from
+        // defaulting to BT.601, matches wgpu/CPU fallback color space, and sets Transfer::Srgb on
+        // NV12 so Rune takes the SDR passthrough fast path instead of BT.709->sRGB pow() conversion.
+        .with_color(color_info_for_frame(frame));
+        let fmt = rune_pb.format().map_err(MacZeroCopyError::InvalidBacking)?;
+        match frame.pixel_format {
+            PixelFormat::Nv12 if matches!(fmt, Format::Nv12Video | Format::Nv12Full) => {}
+            PixelFormat::Nv12 => {
+                return Err(MacZeroCopyError::InvalidBacking(format!(
+                    "expected NV12 CVPixelBuffer ('420v'/'420f'), got {fmt:?}"
+                )));
+            }
+            PixelFormat::P010 if matches!(fmt, Format::P010Video | Format::P010Full) => {}
+            PixelFormat::P010 => {
                 return Err(MacZeroCopyError::InvalidBacking(format!(
                     "expected P010 CVPixelBuffer ('x420'/'xf20'), got {fmt:?}"
                 )));
             }
-            let [w, h] = rune_pb.size().map_err(MacZeroCopyError::InvalidBacking)?;
-            if w != frame.width || h != frame.height {
+            other => {
                 return Err(MacZeroCopyError::InvalidBacking(format!(
-                    "P010 CVPixelBuffer size {w}x{h} does not match frame size {}x{}",
-                    frame.width, frame.height
+                    "unsupported macOS zero-copy pixel format {other:?}"
                 )));
             }
+        }
+        let [w, h] = rune_pb.size().map_err(MacZeroCopyError::InvalidBacking)?;
+        if w != frame.width || h != frame.height {
+            return Err(MacZeroCopyError::InvalidBacking(format!(
+                "{:?} CVPixelBuffer size {w}x{h} does not match frame size {}x{}",
+                frame.pixel_format, frame.width, frame.height
+            )));
+        }
+        if frame.pixel_format == PixelFormat::P010 {
             let expected_fmt = match frame.matrix {
                 ColorMatrix::Bt709Full => Format::P010Full,
                 ColorMatrix::Bt709Video => Format::P010Video,
@@ -3492,6 +3507,7 @@ mod tests {
             assert_eq!(latest.id, u64::from(id));
             assert_eq!(latest.size, [64, 32]);
             assert_eq!(latest.format, expected_fmt);
+            assert_eq!(latest.color, BT709_TRANSFER);
         }
 
         // Mislabelled NV12 CVPixelBuffer presented as P010 must be rejected directly as invalid
@@ -3644,6 +3660,236 @@ mod tests {
                 .expect_err("wgpu-configured bridge must still reject NV12 labelled as P010");
             assert!(err.contains("macOS P010 IOSurface rejected"), "got: {err}");
             assert_eq!(latest_id(&surface), Some(7));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_nv12_iosurface_sets_srgb_passthrough_and_rejects_invalid_backing() {
+        use plugged_in_media::apple::MacPixelBuffer;
+
+        let surface = NativeSurface::new();
+        let mut bridge = RuneVideoBridge::without_wgpu();
+
+        // Both full-range ('420f') and video-range ('420v') NV12 carry CoreVideo's ITU_R_709_2
+        // transfer attachment; zero-copy must override ColorInfo with BT709_SRGB (Transfer::Srgb)
+        // while preserving the CVPixelBuffer's actual Nv12Full/Nv12Video format.
+        for (id, matrix, expected_fmt) in [
+            (1u32, ColorMatrix::Bt709Full, Format::Nv12Full),
+            (2u32, ColorMatrix::Bt709Video, Format::Nv12Video),
+        ] {
+            let pb = MacPixelBuffer::new_nv12(64, 32, matrix).expect("allocate NV12 IOSurface");
+            assert!(pb.has_iosurface());
+            // SAFETY: `pb` is a live, immutable CVPixelBuffer owned by this test.
+            let raw_pb = unsafe {
+                rune_media_surface::native_surface::macos::PixelBuffer::from_raw(
+                    pb.raw_pixel_buffer(),
+                )
+            }
+            .expect("wrap raw NV12 CVPixelBuffer");
+            assert_eq!(raw_pb.format().expect("raw format"), expected_fmt);
+            assert_eq!(
+                raw_pb.color().expect("raw color").transfer,
+                Transfer::Bt709,
+                "fixture should start with CoreVideo ITU_R_709_2 transfer"
+            );
+
+            let frame = VideoFrame {
+                frame_id: id,
+                width: 64,
+                height: 32,
+                pixel_format: PixelFormat::Nv12,
+                matrix,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::MacPixelBuffer(pb),
+            };
+            let res = bridge
+                .push_frame(&surface, &frame)
+                .expect("NV12 IOSurface zero-copy push");
+            assert!(res.used_zero_copy, "{matrix:?} NV12 must use zero-copy");
+            assert!(!res.used_nv12_renderer);
+            assert!(res.gpu_timing.is_none());
+
+            let latest = surface.latest().expect("latest NV12 frame");
+            assert_eq!(latest.id, u64::from(id));
+            assert_eq!(latest.size, [64, 32]);
+            assert_eq!(latest.format, expected_fmt);
+            assert_eq!(latest.color, BT709_SRGB);
+        }
+
+        // Crossed quantization range on NV12 stays zero-copy (no wgpu NV12 fallback on macOS):
+        // Rune keeps the CVPixelBuffer's actual '420v'/'420f' format and applies BT709_SRGB.
+        for (id, backing_matrix, frame_matrix, expected_fmt) in [
+            (
+                3u32,
+                ColorMatrix::Bt709Video,
+                ColorMatrix::Bt709Full,
+                Format::Nv12Video,
+            ),
+            (
+                4u32,
+                ColorMatrix::Bt709Full,
+                ColorMatrix::Bt709Video,
+                Format::Nv12Full,
+            ),
+        ] {
+            let pb = MacPixelBuffer::new_nv12(64, 32, backing_matrix)
+                .expect("allocate crossed-range NV12 IOSurface");
+            let frame = VideoFrame {
+                frame_id: id,
+                width: 64,
+                height: 32,
+                pixel_format: PixelFormat::Nv12,
+                matrix: frame_matrix,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::MacPixelBuffer(pb),
+            };
+            let res = bridge
+                .push_frame(&surface, &frame)
+                .expect("crossed-range NV12 must stay zero-copy");
+            assert!(res.used_zero_copy);
+            assert!(!res.used_nv12_renderer);
+            let latest = surface.latest().expect("latest crossed-range NV12 frame");
+            assert_eq!(latest.id, u64::from(id));
+            assert_eq!(latest.format, expected_fmt);
+            assert_eq!(latest.color, BT709_SRGB);
+        }
+
+        // Wrong backing format families (P010 and unsupported P422_10) labelled as NV12 must fail
+        // with InvalidBacking and leave frame 4 intact.
+        for (id, backing_fmt) in [(5u32, PixelFormat::P010), (6u32, PixelFormat::P422_10)] {
+            let pb = MacPixelBuffer::new_with_format(64, 32, backing_fmt, ColorMatrix::Bt709Full)
+                .expect("allocate wrong-format IOSurface");
+            let frame = VideoFrame {
+                frame_id: id,
+                width: 64,
+                height: 32,
+                pixel_format: PixelFormat::Nv12,
+                matrix: ColorMatrix::Bt709Full,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::MacPixelBuffer(pb),
+            };
+            let FrameBacking::MacPixelBuffer(ref mac_pb) = frame.backing else {
+                unreachable!();
+            };
+            assert!(matches!(
+                RuneVideoBridge::try_push_mac_iosurface(&surface, &frame, mac_pb),
+                Err(MacZeroCopyError::InvalidBacking(_))
+            ));
+            let err = bridge
+                .push_frame(&surface, &frame)
+                .expect_err("wrong CVPixelBuffer format labelled as NV12 must fail");
+            assert!(err.contains("macOS Nv12 IOSurface rejected"), "got: {err}");
+            assert_eq!(latest_id(&surface), Some(4));
+        }
+
+        // Dimension mismatch between VideoFrame and NV12 CVPixelBuffer must fail with
+        // InvalidBacking and leave frame 4 intact.
+        let small_nv12 =
+            MacPixelBuffer::new_nv12(32, 16, ColorMatrix::Bt709Full).expect("allocate 32x16 NV12");
+        let bad_dims = VideoFrame {
+            frame_id: 7,
+            width: 64,
+            height: 32,
+            pixel_format: PixelFormat::Nv12,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::MacPixelBuffer(small_nv12),
+        };
+        let FrameBacking::MacPixelBuffer(ref mac_pb) = bad_dims.backing else {
+            unreachable!();
+        };
+        assert!(matches!(
+            RuneVideoBridge::try_push_mac_iosurface(&surface, &bad_dims, mac_pb),
+            Err(MacZeroCopyError::InvalidBacking(_))
+        ));
+        let err = bridge
+            .push_frame(&surface, &bad_dims)
+            .expect_err("mismatched NV12 dimensions must fail");
+        assert!(err.contains("macOS Nv12 IOSurface rejected"), "got: {err}");
+        assert_eq!(latest_id(&surface), Some(4));
+
+        // With a wgpu renderer configured: valid NV12 takes zero-copy with BT709_SRGB, and
+        // structurally invalid NV12 backings fail BEFORE wgpu fallback.
+        if let Some(mut gpu_bridge) =
+            gpu_bridge_or_skip("macos_nv12_iosurface_sets_srgb_passthrough")
+        {
+            let pb = MacPixelBuffer::new_nv12(64, 32, ColorMatrix::Bt709Full)
+                .expect("allocate NV12 IOSurface");
+            let frame = VideoFrame {
+                frame_id: 8,
+                width: 64,
+                height: 32,
+                pixel_format: PixelFormat::Nv12,
+                matrix: ColorMatrix::Bt709Full,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::MacPixelBuffer(pb),
+            };
+            let res = gpu_bridge
+                .push_frame(&surface, &frame)
+                .expect("NV12 IOSurface zero-copy with wgpu configured");
+            assert!(res.used_zero_copy);
+            assert!(!res.used_nv12_renderer);
+            assert!(res.gpu_timing.is_none());
+            let latest = surface.latest().expect("latest GPU-configured NV12 frame");
+            assert_eq!(latest.id, 8);
+            assert_eq!(latest.format, Format::Nv12Full);
+            assert_eq!(latest.color, BT709_SRGB);
+
+            let bad_gpu_dims = VideoFrame {
+                frame_id: 9,
+                width: 64,
+                height: 32,
+                pixel_format: PixelFormat::Nv12,
+                matrix: ColorMatrix::Bt709Full,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::MacPixelBuffer(
+                    MacPixelBuffer::new_nv12(32, 16, ColorMatrix::Bt709Full)
+                        .expect("allocate 32x16 NV12"),
+                ),
+            };
+            let err = gpu_bridge
+                .push_frame(&surface, &bad_gpu_dims)
+                .expect_err("wgpu-configured bridge must reject mismatched NV12 dims");
+            assert!(err.contains("macOS Nv12 IOSurface rejected"), "got: {err}");
+            assert_eq!(latest_id(&surface), Some(8));
+
+            let bad_gpu_fmt = VideoFrame {
+                frame_id: 10,
+                width: 64,
+                height: 32,
+                pixel_format: PixelFormat::Nv12,
+                matrix: ColorMatrix::Bt709Full,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::MacPixelBuffer(
+                    MacPixelBuffer::new_with_format(
+                        64,
+                        32,
+                        PixelFormat::P010,
+                        ColorMatrix::Bt709Full,
+                    )
+                    .expect("allocate P010"),
+                ),
+            };
+            let err = gpu_bridge
+                .push_frame(&surface, &bad_gpu_fmt)
+                .expect_err("wgpu-configured bridge must reject P010 labelled as NV12");
+            assert!(err.contains("macOS Nv12 IOSurface rejected"), "got: {err}");
+            assert_eq!(latest_id(&surface), Some(8));
         }
     }
 }
