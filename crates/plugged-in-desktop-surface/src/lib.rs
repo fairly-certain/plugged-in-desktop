@@ -685,17 +685,19 @@ impl PlaneRecycler for Nv12PlanePool {
     }
 }
 
-/// Maximum number of reusable packed BGRA8 buffers held in [`BgraPlanePool`] for CPU `P010`.
-const P010_BGRA_POOL_CAPACITY: usize = 4;
+/// Maximum number of reusable packed BGRA8 buffers held in [`BgraPlanePool`] for CPU
+/// `P010` / `P422_10` / `P444_8` conversions.
+const BGRA_POOL_CAPACITY: usize = 4;
 
-/// Upper bound on capacity for a single recycled CPU `P010` BGRA8 buffer (40 MiB).
+/// Upper bound on capacity for a single recycled CPU BGRA8 buffer (40 MiB).
 /// Covers both UHD 4K (`3840x2160x4` = ~31.6 MiB) and DCI 4K (`4096x2160x4` = ~33.8 MiB) while
 /// shedding 5K/8K spikes so a transient huge resize cannot pin large allocations forever.
-const P010_BGRA_POOL_MAX_BYTES: usize = 40 * 1024 * 1024;
+const BGRA_POOL_MAX_BYTES: usize = 40 * 1024 * 1024;
 
 /// Bounded pool of reusable packed BGRA8 buffers returned by Rune via [`PlaneRecycler`].
-/// Preserves `Vec::len()` across recycles so steady-state CPU `P010` conversions avoid both
-/// per-frame heap allocation and redundant zero-fill `memset`s before overwriting every pixel.
+/// Preserves `Vec::len()` across recycles so steady-state CPU `P010` / `P422_10` / `P444_8`
+/// conversions avoid both per-frame heap allocation and redundant zero-fill `memset`s before
+/// overwriting every pixel.
 struct BgraPlanePool {
     max_slots: usize,
     max_bytes: usize,
@@ -763,7 +765,7 @@ impl BgraPlanePool {
 
 impl Default for BgraPlanePool {
     fn default() -> Self {
-        Self::new(P010_BGRA_POOL_CAPACITY, P010_BGRA_POOL_MAX_BYTES)
+        Self::new(BGRA_POOL_CAPACITY, BGRA_POOL_MAX_BYTES)
     }
 }
 
@@ -790,6 +792,16 @@ impl PlaneRecycler for BgraPlanePool {
     }
 }
 
+#[cfg(target_os = "macos")]
+enum MacZeroCopyError {
+    /// Backing structurally disagrees with `VideoFrame` (wrong pixel format family or dimensions);
+    /// must fail directly without invoking fallback renderers.
+    InvalidBacking(String),
+    /// Backing is structurally valid `P010`, but zero-copy cannot honour `frame.matrix` or
+    /// `surface.push` failed; fall back to `wgpu` or CPU BGRA.
+    FallbackNeeded(String),
+}
+
 /// Stateful presenter bridging `plugged-in-media` frames + `plugged-in-wgpu::Nv12Renderer`
 /// into a Rune [`NativeSurface`].
 pub struct RuneVideoBridge {
@@ -803,9 +815,10 @@ pub struct RuneVideoBridge {
     surface_generation: u64,
     /// Bounded pool of reusable CPU NV12 `[Y, UV]` plane buffers recycled by Rune once frames drop.
     nv12_pool: Arc<Nv12PlanePool>,
-    /// Bounded pool of reusable packed BGRA8 buffers for CPU `P010` conversion, recycled by Rune
-    /// once frames drop so steady-state 4K `P010` avoids per-frame heap allocation and memset.
-    p010_bgra_pool: Arc<BgraPlanePool>,
+    /// Bounded pool of reusable packed BGRA8 buffers for CPU `P010` / `P422_10` / `P444_8`
+    /// conversion, recycled by Rune once frames drop so steady-state 4K frames avoid per-frame
+    /// heap allocation and memset.
+    bgra_pool: Arc<BgraPlanePool>,
     /// Explicit DRM modifiers rejected asynchronously by Rune's Vulkan importer, scoped to the
     /// current surface generation / compositor and expiring after [`DMABUF_REJECT_TTL`].
     #[cfg(target_os = "linux")]
@@ -836,7 +849,7 @@ impl RuneVideoBridge {
             renderer_init: init_bgra_renderer,
             surface_generation: 0,
             nv12_pool: Arc::new(Nv12PlanePool::default()),
-            p010_bgra_pool: Arc::new(BgraPlanePool::default()),
+            bgra_pool: Arc::new(BgraPlanePool::default()),
             #[cfg(target_os = "linux")]
             dmabuf_rejects: Arc::new(DmabufRejectTracker::default()),
             #[cfg(target_os = "linux")]
@@ -1195,63 +1208,79 @@ impl RuneVideoBridge {
         ))
     }
 
-    /// CPU path for 10-bit `P422_10` / `P010` and 8-bit `P444_8` when no `wgpu` renderer exists
-    /// (`without_wgpu()`): convert the CPU planes or locked macOS `IOSurface` planes to BGRA8 and
-    /// upload once.
-    fn push_p422_10_cpu(
-        &self,
+    /// Validate and push a macOS `IOSurface`-backed `CVPixelBuffer` (`Nv12` or `P010`) zero-copy
+    /// into Rune's Metal `NativeSurface`.
+    ///
+    /// Returns `Ok(res)` on zero-copy success, `Err(MacZeroCopyError::InvalidBacking(msg))` when
+    /// the backing structurally disagrees with `frame` (wrong pixel format family or dimensions;
+    /// must fail without invoking fallback renderers), or
+    /// `Err(MacZeroCopyError::FallbackNeeded(msg))` when the backing is structurally valid P010
+    /// but cannot use zero-copy directly (for example crossed full/video quantization range or
+    /// `surface.push` error).
+    #[cfg(target_os = "macos")]
+    fn try_push_mac_iosurface(
         surface: &NativeSurface,
         frame: &VideoFrame,
-    ) -> Result<SurfacePushResult, String> {
-        if frame.pixel_format == PixelFormat::P010 {
-            let pool = Arc::clone(&self.p010_bgra_pool);
-            let bgra = frame
-                .with_nv12_planes(|p| {
-                    if p.width != frame.width || p.height != frame.height {
-                        return Err(format!(
-                            "{:?} backing is {}x{} but the frame is {}x{}",
-                            frame.pixel_format, p.width, p.height, frame.width, frame.height
-                        ));
-                    }
-                    let planes = Nv12PlanesRef {
-                        matrix: frame.matrix,
-                        ..p
-                    };
-                    let out_len = convert::p010_output_len(planes)?;
-                    let mut out = pool.take(out_len);
-                    match convert::p010_to_bgra_into(planes, &mut out) {
-                        Ok(()) => Ok(out),
-                        Err(err) => {
-                            pool.recycle([out, Vec::new()]);
-                            Err(err)
-                        }
-                    }
-                })
-                .map_err(|e| format!("extract {:?} planes: {e}", frame.pixel_format))??;
-            let bf = ByteFrame {
-                width: frame.width,
-                height: frame.height,
-                format: Format::Bgra,
-                color: color_info_for_frame(frame),
-                planes: [bgra, Vec::new()],
-            };
-            surface.push_bytes_with_recycler(bf, u64::from(frame.frame_id), pool)?;
-            return Ok(SurfacePushResult {
-                used_zero_copy: false,
-                used_nv12_renderer: false,
-                gpu_timing: None,
-            });
+        pb: &plugged_in_media::apple::MacPixelBuffer,
+    ) -> Result<SurfacePushResult, MacZeroCopyError> {
+        // SAFETY: `pb.raw_pixel_buffer()` is a live `CVPixelBufferRef` produced by VideoToolbox
+        // (callers must not mutate the buffer after handing it to `push_frame`);
+        // `PixelBuffer::from_raw` retains it for Rune's GPU lifetime.
+        let mut rune_pb = unsafe {
+            rune_media_surface::native_surface::macos::PixelBuffer::from_raw(pb.raw_pixel_buffer())
         }
-        Self::push_p422_10_cpu_with(frame, |bytes, frame_id| surface.push_bytes(bytes, frame_id))
+        .map_err(MacZeroCopyError::InvalidBacking)?;
+        if frame.pixel_format == PixelFormat::P010 {
+            // Apply explicit color metadata matching `frame.matrix` so untagged <= 576p buffers
+            // never default to BT.601 and zero-copy matches the wgpu/CPU fallback color space.
+            rune_pb = rune_pb.with_color(color_info_for_frame(frame));
+            let fmt = rune_pb.format().map_err(MacZeroCopyError::InvalidBacking)?;
+            if !matches!(fmt, Format::P010Video | Format::P010Full) {
+                return Err(MacZeroCopyError::InvalidBacking(format!(
+                    "expected P010 CVPixelBuffer ('x420'/'xf20'), got {fmt:?}"
+                )));
+            }
+            let [w, h] = rune_pb.size().map_err(MacZeroCopyError::InvalidBacking)?;
+            if w != frame.width || h != frame.height {
+                return Err(MacZeroCopyError::InvalidBacking(format!(
+                    "P010 CVPixelBuffer size {w}x{h} does not match frame size {}x{}",
+                    frame.width, frame.height
+                )));
+            }
+            let expected_fmt = match frame.matrix {
+                ColorMatrix::Bt709Full => Format::P010Full,
+                ColorMatrix::Bt709Video => Format::P010Video,
+            };
+            if fmt != expected_fmt {
+                return Err(MacZeroCopyError::FallbackNeeded(format!(
+                    "P010 CVPixelBuffer range {fmt:?} disagrees with frame matrix {:?} (expected {expected_fmt:?})",
+                    frame.matrix
+                )));
+            }
+        }
+        surface
+            .push(rune_pb, u64::from(frame.frame_id))
+            .map_err(|err| {
+                if frame.pixel_format == PixelFormat::P010 {
+                    MacZeroCopyError::FallbackNeeded(err)
+                } else {
+                    MacZeroCopyError::InvalidBacking(err)
+                }
+            })?;
+        Ok(SurfacePushResult {
+            used_zero_copy: true,
+            used_nv12_renderer: false,
+            gpu_timing: None,
+        })
     }
 
-    /// [`Self::push_p422_10_cpu`] with the upload step passed in. `upload` receives exactly the
-    /// [`ByteFrame`] and frame id that go to `NativeSurface::push_bytes`, so tests can inspect
-    /// the submitted bytes.
-    fn push_p422_10_cpu_with(
+    /// Build a pooled BGRA8 [`ByteFrame`] from a CPU or locked `IOSurface` `P422_10` / `P010` /
+    /// `P444_8` frame. Shared by production [`Self::push_p422_10_cpu`] and test inspection paths
+    /// so byte-level tests exercise the exact same pooled conversion code.
+    fn build_cpu_bgra_frame(
+        pool: &Arc<BgraPlanePool>,
         frame: &VideoFrame,
-        upload: impl FnOnce(ByteFrame, u64) -> Result<(), String>,
-    ) -> Result<SurfacePushResult, String> {
+    ) -> Result<ByteFrame, String> {
         let bgra = frame
             .with_nv12_planes(|p| {
                 if p.width != frame.width || p.height != frame.height {
@@ -1262,46 +1291,73 @@ impl RuneVideoBridge {
                 }
                 // `plugged-in-media` builds these plane slices, so it owns the check that the
                 // backing really has this plane geometry. This bridge only sees the slices: it
-                // cross-checks the frame size above, and `convert::p422_10_to_bgra` checks the
+                // cross-checks the frame size above, and `convert::*_to_bgra_into` checks the
                 // lengths and strides it is handed.
-                // - CPU backing: `p.pixel_format` is the buffer's own format. It is kept (only
-                //   the matrix is overridden), so an 8-bit buffer labelled `P422_10` is refused.
-                // - macOS `IOSurface` backing: `p.pixel_format` is the frame's label and the
-                //   slice lengths are derived from it. `plugged-in-media` (`apple/codec.rs`)
-                //   validates the CoreVideo pixel format, plane count and plane heights before
-                //   it builds the slices, from the `plugged-in` pin that replaces `69584d4a`.
-                //   That pin must be promoted here before this path is relied on.
-                match frame.pixel_format {
-                    PixelFormat::P422_10 => convert::p422_10_to_bgra(Nv12PlanesRef {
-                        matrix: frame.matrix,
-                        ..p
-                    }),
-                    PixelFormat::P010 => {
-                        let mut out = Vec::new();
-                        convert::p010_to_bgra_into(
-                            Nv12PlanesRef {
-                                matrix: frame.matrix,
-                                ..p
-                            },
-                            &mut out,
-                        )?;
-                        Ok(out)
+                let planes = Nv12PlanesRef {
+                    matrix: frame.matrix,
+                    ..p
+                };
+                let out_len = match frame.pixel_format {
+                    PixelFormat::P422_10 => convert::p422_10_output_len(planes)?,
+                    PixelFormat::P010 => convert::p010_output_len(planes)?,
+                    PixelFormat::P444_8 => convert::p444_8_output_len(planes)?,
+                    other => {
+                        return Err(format!("CPU BGRA conversion does not support {other:?}"));
                     }
-                    PixelFormat::P444_8 => convert::p444_8_to_bgra(Nv12PlanesRef {
-                        matrix: frame.matrix,
-                        ..p
-                    }),
-                    other => Err(format!("CPU BGRA conversion does not support {other:?}")),
+                };
+                let mut out = pool.take(out_len);
+                let res = match frame.pixel_format {
+                    PixelFormat::P422_10 => convert::p422_10_to_bgra_into(planes, &mut out),
+                    PixelFormat::P010 => convert::p010_to_bgra_into(planes, &mut out),
+                    PixelFormat::P444_8 => convert::p444_8_to_bgra_into(planes, &mut out),
+                    _ => unreachable!("checked above"),
+                };
+                match res {
+                    Ok(()) => Ok(out),
+                    Err(err) => {
+                        pool.recycle([out, Vec::new()]);
+                        Err(err)
+                    }
                 }
             })
             .map_err(|e| format!("extract {:?} planes: {e}", frame.pixel_format))??;
-        let bf = ByteFrame {
+        Ok(ByteFrame {
             width: frame.width,
             height: frame.height,
             format: Format::Bgra,
             color: color_info_for_frame(frame),
             planes: [bgra, Vec::new()],
-        };
+        })
+    }
+
+    /// CPU path for 10-bit `P422_10` / `P010` and 8-bit `P444_8` when no `wgpu` renderer exists
+    /// (`without_wgpu()`): convert the CPU planes or locked macOS `IOSurface` planes to BGRA8 into
+    /// a pooled buffer and upload once with recycling.
+    fn push_p422_10_cpu(
+        &self,
+        surface: &NativeSurface,
+        frame: &VideoFrame,
+    ) -> Result<SurfacePushResult, String> {
+        let pool = Arc::clone(&self.bgra_pool);
+        let bf = Self::build_cpu_bgra_frame(&pool, frame)?;
+        surface.push_bytes_with_recycler(bf, u64::from(frame.frame_id), pool)?;
+        Ok(SurfacePushResult {
+            used_zero_copy: false,
+            used_nv12_renderer: false,
+            gpu_timing: None,
+        })
+    }
+
+    /// [`Self::push_p422_10_cpu`] with the upload step passed in. `upload` receives the exact
+    /// [`ByteFrame`] produced by [`Self::build_cpu_bgra_frame`] and frame id, so byte-level
+    /// tests exercise the production pooled conversion path directly.
+    #[cfg(test)]
+    fn push_p422_10_cpu_with(
+        frame: &VideoFrame,
+        upload: impl FnOnce(ByteFrame, u64) -> Result<(), String>,
+    ) -> Result<SurfacePushResult, String> {
+        let pool = Arc::new(BgraPlanePool::default());
+        let bf = Self::build_cpu_bgra_frame(&pool, frame)?;
         upload(bf, u64::from(frame.frame_id))?;
         Ok(SurfacePushResult {
             used_zero_copy: false,
@@ -1311,15 +1367,17 @@ impl RuneVideoBridge {
     }
 
     /// Push a decoded [`VideoFrame`] into `surface`:
-    /// - macOS 8-bit `Nv12` `IOSurface`: **zero-copy** directly into Rune's Metal `NativeSurface`.
+    /// - macOS 8-bit `Nv12` and 10-bit `P010` `IOSurface`: **zero-copy** directly into Rune's Metal
+    ///   `NativeSurface` (`P010` falls back gracefully to `wgpu` or CPU BGRA if rejected).
     /// - Linux 8-bit `Nv12` `DMA-BUF`: **zero-copy** directly into Rune's Vulkan `NativeSurface`
     ///   via `push_dmabuf` (holding `LinuxDmabufFrame` alive in `Dmabuf::on_read` until Rune's GPU
     ///   finishes reading), falling back lazily to `plugged-in-wgpu::Nv12Renderer` + `push_bytes`
     ///   if the modifier is `DRM_FORMAT_MOD_INVALID`, unsupported, or recently rejected.
-    /// - 10-bit `P422_10` (or Linux fallback) with a renderer: GPU-rendered via
-    ///   **`plugged-in-wgpu::Nv12Renderer`** and handed to Rune as packed BGRA8 (honestly marked
-    ///   `used_zero_copy: false`).
-    /// - 10-bit `P422_10` without a renderer (`without_wgpu()`): converted to BGRA8 on the CPU.
+    /// - 10-bit `P422_10` / `P010` and 8-bit `P444_8` (or Linux fallback) with a renderer:
+    ///   GPU-rendered via **`plugged-in-wgpu::Nv12Renderer`** and handed to Rune as packed BGRA8
+    ///   (honestly marked `used_zero_copy: false`).
+    /// - 10-bit `P422_10` / `P010` and 8-bit `P444_8` without a renderer (`without_wgpu()`):
+    ///   converted to BGRA8 on the CPU using pooled buffers.
     /// - Portable CPU NV12: uploaded once via `NativeSurface::push_bytes`.
     ///
     /// Renderer faults heal inside bounded budgets (see [`recovery`]). While a budget is spent
@@ -1356,25 +1414,33 @@ impl RuneVideoBridge {
     ) -> Result<SurfacePushResult, String> {
         let clock = advancing_clock(now);
 
-        // 1. Fast path: macOS 8-bit NV12 IOSurface -> Rune zero-copy CoreVideo PixelBuffer!
+        // 1. Fast path: macOS 8-bit NV12 / 10-bit P010 IOSurface -> Rune zero-copy CoreVideo PixelBuffer!
         #[cfg(target_os = "macos")]
-        if frame.pixel_format == PixelFormat::Nv12
+        if matches!(frame.pixel_format, PixelFormat::Nv12 | PixelFormat::P010)
             && let FrameBacking::MacPixelBuffer(pb) = &frame.backing
             && pb.has_iosurface()
         {
-            // SAFETY: `pb.raw_pixel_buffer()` is a live, immutable VideoToolbox-decoded
-            // `CVPixelBufferRef`; `PixelBuffer::from_raw` retains it for Rune's GPU lifetime.
-            let rune_pb = unsafe {
-                rune_media_surface::native_surface::macos::PixelBuffer::from_raw(
-                    pb.raw_pixel_buffer(),
-                )
-            }?;
-            surface.push(rune_pb, u64::from(frame.frame_id))?;
-            return Ok(SurfacePushResult {
-                used_zero_copy: true,
-                used_nv12_renderer: false,
-                gpu_timing: None,
-            });
+            match Self::try_push_mac_iosurface(surface, frame, pb) {
+                Ok(res) => return Ok(res),
+                Err(MacZeroCopyError::InvalidBacking(err)) => {
+                    return Err(format!(
+                        "macOS {:?} IOSurface rejected: {err}",
+                        frame.pixel_format
+                    ));
+                }
+                Err(MacZeroCopyError::FallbackNeeded(zc_err)) => {
+                    return if self.wgpu.is_configured() {
+                        self.render_with_recovery(surface, frame, &clock)
+                    } else {
+                        self.push_p422_10_cpu(surface, frame)
+                    }
+                    .map_err(|fb_err| {
+                        format!(
+                            "macOS P010 IOSurface zero-copy rejected ({zc_err}) and fallback failed: {fb_err}"
+                        )
+                    });
+                }
+            }
         }
 
         // 1b. Fast path: Linux 8-bit NV12 DMA-BUF -> Rune zero-copy Vulkan `push_dmabuf`!
@@ -3250,20 +3316,20 @@ mod tests {
         bridge
             .push_frame(&surface, &make_frame(1, 320, 240, ColorMatrix::Bt709Full))
             .expect("p010 frame 1");
-        assert_eq!(bridge.p010_bgra_pool.len(), 0);
+        assert_eq!(bridge.bgra_pool.len(), 0);
         bridge
             .push_frame(&surface, &make_frame(2, 320, 240, ColorMatrix::Bt709Video))
             .expect("p010 frame 2");
-        assert_eq!(bridge.p010_bgra_pool.len(), 1);
-        let buf_a = bridge.p010_bgra_pool.peek_all_ptrs_and_caps()[0];
+        assert_eq!(bridge.bgra_pool.len(), 1);
+        let buf_a = bridge.bgra_pool.peek_all_ptrs_and_caps()[0];
         assert_eq!(buf_a.1, bgra_small);
 
         // Frame 3 pops buffer A and recycles buffer B.
         bridge
             .push_frame(&surface, &make_frame(3, 320, 240, ColorMatrix::Bt709Full))
             .expect("p010 frame 3");
-        assert_eq!(bridge.p010_bgra_pool.len(), 1);
-        let buf_b = bridge.p010_bgra_pool.peek_all_ptrs_and_caps()[0];
+        assert_eq!(bridge.bgra_pool.len(), 1);
+        let buf_b = bridge.bgra_pool.peek_all_ptrs_and_caps()[0];
         assert_eq!(buf_b.1, bgra_small);
 
         // Steady state alternates A and B with zero reallocations for both Full and Video ranges.
@@ -3279,8 +3345,8 @@ mod tests {
             bridge
                 .push_frame(&surface, &make_frame(id, 320, 240, matrix))
                 .expect("steady p010 frame");
-            assert_eq!(bridge.p010_bgra_pool.len(), 1);
-            let recycled = bridge.p010_bgra_pool.peek_all_ptrs_and_caps()[0];
+            assert_eq!(bridge.bgra_pool.len(), 1);
+            let recycled = bridge.bgra_pool.peek_all_ptrs_and_caps()[0];
             assert!(
                 seen.contains(&recycled),
                 "steady-state P010 frame {id} must reuse warmed buffer pointer (got {recycled:?}, known {seen:?})"
@@ -3296,10 +3362,7 @@ mod tests {
         bridge
             .push_frame(&surface, &make_frame(14, 640, 480, ColorMatrix::Bt709Video))
             .expect("med frame 2");
-        assert_eq!(
-            bridge.p010_bgra_pool.peek_all_ptrs_and_caps()[0].1,
-            bgra_med
-        );
+        assert_eq!(bridge.bgra_pool.peek_all_ptrs_and_caps()[0].1, bgra_med);
 
         // Oversized buffer above cap is dropped on recycle; pool stays bounded at max_slots.
         let pool = BgraPlanePool::new(2, 1024);
@@ -3311,7 +3374,7 @@ mod tests {
         assert_eq!(pool.len(), 2);
 
         // Downsizing prunes all oversized idle buffers.
-        let multi_pool = BgraPlanePool::new(4, P010_BGRA_POOL_MAX_BYTES);
+        let multi_pool = BgraPlanePool::new(4, BGRA_POOL_MAX_BYTES);
         let large_4k = 3840 * 2160 * 4;
         for _ in 0..4 {
             multi_pool.recycle([Vec::with_capacity(large_4k), Vec::new()]);
@@ -3322,6 +3385,265 @@ mod tests {
         assert_eq!(small.capacity(), bgra_small);
 
         drop(surface);
-        assert_eq!(bridge.p010_bgra_pool.len(), 2);
+        assert_eq!(bridge.bgra_pool.len(), 2);
+    }
+
+    #[test]
+    fn cpu_p422_10_and_p444_8_reuse_bgra_pool_in_steady_state() {
+        for format in [PixelFormat::P422_10, PixelFormat::P444_8] {
+            let make_frame = |id: u32, matrix: ColorMatrix| {
+                let (buf, _) = generate_test_card_with_format(320, 240, id, format);
+                VideoFrame {
+                    frame_id: id,
+                    width: 320,
+                    height: 240,
+                    pixel_format: format,
+                    matrix,
+                    is_keyframe: true,
+                    capture_ts_us: 0,
+                    decode_done_us: 0,
+                    backing: FrameBacking::CpuNv12(buf),
+                }
+            };
+
+            let surface = NativeSurface::new();
+            let mut bridge = RuneVideoBridge::without_wgpu();
+            let bgra_len = 320 * 240 * 4;
+
+            bridge
+                .push_frame(&surface, &make_frame(1, ColorMatrix::Bt709Full))
+                .expect("frame 1");
+            assert_eq!(bridge.bgra_pool.len(), 0);
+            bridge
+                .push_frame(&surface, &make_frame(2, ColorMatrix::Bt709Video))
+                .expect("frame 2");
+            assert_eq!(bridge.bgra_pool.len(), 1);
+            let buf_a = bridge.bgra_pool.peek_all_ptrs_and_caps()[0];
+            assert_eq!(buf_a.1, bgra_len);
+
+            bridge
+                .push_frame(&surface, &make_frame(3, ColorMatrix::Bt709Full))
+                .expect("frame 3");
+            assert_eq!(bridge.bgra_pool.len(), 1);
+            let buf_b = bridge.bgra_pool.peek_all_ptrs_and_caps()[0];
+            assert_eq!(buf_b.1, bgra_len);
+
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(buf_a);
+            seen.insert(buf_b);
+            for id in 4..=10 {
+                let matrix = if id % 2 == 0 {
+                    ColorMatrix::Bt709Full
+                } else {
+                    ColorMatrix::Bt709Video
+                };
+                bridge
+                    .push_frame(&surface, &make_frame(id, matrix))
+                    .expect("steady frame");
+                assert_eq!(bridge.bgra_pool.len(), 1);
+                let recycled = bridge.bgra_pool.peek_all_ptrs_and_caps()[0];
+                assert!(
+                    seen.contains(&recycled),
+                    "steady-state {format:?} frame {id} must reuse pooled buffer pointer"
+                );
+                let latest = surface.latest().expect("latest frame");
+                assert_eq!(latest.format, Format::Bgra);
+                assert_eq!(latest.color, BT709_TRANSFER);
+            }
+
+            drop(surface);
+            assert_eq!(bridge.bgra_pool.len(), 2);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_p010_iosurface_uses_zero_copy_fast_path_and_rejects_mismatch() {
+        use plugged_in_media::apple::MacPixelBuffer;
+
+        let surface = NativeSurface::new();
+        let mut bridge = RuneVideoBridge::without_wgpu();
+
+        for (id, matrix, expected_fmt) in [
+            (1u32, ColorMatrix::Bt709Full, Format::P010Full),
+            (2u32, ColorMatrix::Bt709Video, Format::P010Video),
+        ] {
+            let pb = MacPixelBuffer::new_with_format(64, 32, PixelFormat::P010, matrix)
+                .expect("allocate P010 IOSurface");
+            assert!(pb.has_iosurface());
+            let frame = VideoFrame {
+                frame_id: id,
+                width: 64,
+                height: 32,
+                pixel_format: PixelFormat::P010,
+                matrix,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::MacPixelBuffer(pb),
+            };
+            let res = bridge
+                .push_frame(&surface, &frame)
+                .expect("P010 IOSurface zero-copy push");
+            assert!(res.used_zero_copy, "{matrix:?} P010 must use zero-copy");
+            assert!(!res.used_nv12_renderer);
+            assert!(res.gpu_timing.is_none());
+            let latest = surface.latest().expect("latest P010 frame");
+            assert_eq!(latest.id, u64::from(id));
+            assert_eq!(latest.size, [64, 32]);
+            assert_eq!(latest.format, expected_fmt);
+        }
+
+        // Mislabelled NV12 CVPixelBuffer presented as P010 must be rejected directly as invalid
+        // backing (never passed to a fallback renderer), leaving frame 2 intact.
+        let nv12_pb =
+            MacPixelBuffer::new_nv12(64, 32, ColorMatrix::Bt709Full).expect("allocate NV12");
+        let mislabelled = VideoFrame {
+            frame_id: 3,
+            width: 64,
+            height: 32,
+            pixel_format: PixelFormat::P010,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::MacPixelBuffer(nv12_pb),
+        };
+        let err = bridge
+            .push_frame(&surface, &mislabelled)
+            .expect_err("mislabelled NV12-as-P010 must fail");
+        assert!(
+            err.contains("macOS P010 IOSurface rejected"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(latest_id(&surface), Some(2));
+
+        // Dimension mismatch between VideoFrame and P010 CVPixelBuffer must also reject directly.
+        let small_p010 =
+            MacPixelBuffer::new_with_format(32, 16, PixelFormat::P010, ColorMatrix::Bt709Full)
+                .expect("allocate 32x16 P010");
+        let bad_dims = VideoFrame {
+            frame_id: 4,
+            width: 64,
+            height: 32,
+            pixel_format: PixelFormat::P010,
+            matrix: ColorMatrix::Bt709Full,
+            is_keyframe: true,
+            capture_ts_us: 0,
+            decode_done_us: 0,
+            backing: FrameBacking::MacPixelBuffer(small_p010),
+        };
+        let err = bridge
+            .push_frame(&surface, &bad_dims)
+            .expect_err("mismatched P010 dimensions must fail");
+        assert!(
+            err.contains("macOS P010 IOSurface rejected"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(latest_id(&surface), Some(2));
+
+        // Crossed quantization range (P010Video backing labelled Bt709Full, and vice versa) must
+        // NOT take zero-copy with the wrong range; it falls back to honour `frame.matrix`.
+        for (id, backing_matrix, frame_matrix) in [
+            (5u32, ColorMatrix::Bt709Video, ColorMatrix::Bt709Full),
+            (6u32, ColorMatrix::Bt709Full, ColorMatrix::Bt709Video),
+        ] {
+            let pb = MacPixelBuffer::new_with_format(64, 32, PixelFormat::P010, backing_matrix)
+                .expect("allocate crossed-range P010 IOSurface");
+            let frame = VideoFrame {
+                frame_id: id,
+                width: 64,
+                height: 32,
+                pixel_format: PixelFormat::P010,
+                matrix: frame_matrix,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::MacPixelBuffer(pb),
+            };
+            let res = bridge
+                .push_frame(&surface, &frame)
+                .expect("crossed-range P010 should fall back cleanly");
+            assert!(
+                !res.used_zero_copy,
+                "crossed-range P010 must not take zero-copy with mismatched range"
+            );
+            let latest = surface.latest().expect("latest fallback frame");
+            assert_eq!(latest.id, u64::from(id));
+            assert_eq!(latest.format, Format::Bgra);
+        }
+
+        // With a wgpu renderer configured: valid P010 takes zero-copy, and structurally invalid
+        // backing (mislabelled NV12 or mismatched dimensions) is rejected BEFORE wgpu fallback.
+        if let Some(mut gpu_bridge) =
+            gpu_bridge_or_skip("macos_p010_iosurface_uses_zero_copy_fast_path")
+        {
+            let pb =
+                MacPixelBuffer::new_with_format(64, 32, PixelFormat::P010, ColorMatrix::Bt709Full)
+                    .expect("allocate P010 IOSurface");
+            let frame = VideoFrame {
+                frame_id: 7,
+                width: 64,
+                height: 32,
+                pixel_format: PixelFormat::P010,
+                matrix: ColorMatrix::Bt709Full,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::MacPixelBuffer(pb),
+            };
+            let res = gpu_bridge
+                .push_frame(&surface, &frame)
+                .expect("P010 IOSurface zero-copy with wgpu configured");
+            assert!(res.used_zero_copy);
+            assert!(!res.used_nv12_renderer);
+            assert!(res.gpu_timing.is_none());
+            assert_eq!(latest_id(&surface), Some(7));
+
+            let bad_gpu_dims = VideoFrame {
+                frame_id: 8,
+                width: 64,
+                height: 32,
+                pixel_format: PixelFormat::P010,
+                matrix: ColorMatrix::Bt709Full,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::MacPixelBuffer(
+                    MacPixelBuffer::new_with_format(
+                        32,
+                        16,
+                        PixelFormat::P010,
+                        ColorMatrix::Bt709Full,
+                    )
+                    .expect("allocate 32x16 P010"),
+                ),
+            };
+            let err = gpu_bridge
+                .push_frame(&surface, &bad_gpu_dims)
+                .expect_err("wgpu-configured bridge must still reject mismatched P010 dims");
+            assert!(err.contains("macOS P010 IOSurface rejected"), "got: {err}");
+            assert_eq!(latest_id(&surface), Some(7));
+
+            let bad_gpu_fmt = VideoFrame {
+                frame_id: 9,
+                width: 64,
+                height: 32,
+                pixel_format: PixelFormat::P010,
+                matrix: ColorMatrix::Bt709Full,
+                is_keyframe: true,
+                capture_ts_us: 0,
+                decode_done_us: 0,
+                backing: FrameBacking::MacPixelBuffer(
+                    MacPixelBuffer::new_nv12(64, 32, ColorMatrix::Bt709Full)
+                        .expect("allocate NV12"),
+                ),
+            };
+            let err = gpu_bridge
+                .push_frame(&surface, &bad_gpu_fmt)
+                .expect_err("wgpu-configured bridge must still reject NV12 labelled as P010");
+            assert!(err.contains("macOS P010 IOSurface rejected"), "got: {err}");
+            assert_eq!(latest_id(&surface), Some(7));
+        }
     }
 }

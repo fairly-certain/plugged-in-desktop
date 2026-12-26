@@ -629,14 +629,16 @@ fn required_plane_len(rows: usize, stride: usize, row_bytes: usize) -> Option<us
         .checked_add(row_bytes)
 }
 
-/// Convert `P422_10` planes to tightly packed BGRA8 (`width * height * 4` bytes, alpha 255)
-/// using the BT.709 full-range or video-range matrix in `planes.matrix`.
-///
-/// Returns an error, without panicking, for a non-`P422_10` format, a zero dimension, an odd
-/// width (4:2:2 chroma pairs need an even width), strides shorter than one row, or planes shorter
-/// than the dimensions need. An odd height is valid because 4:2:2 has one chroma row per luma
-/// row.
-pub(crate) fn p422_10_to_bgra(planes: Nv12PlanesRef<'_>) -> Result<Vec<u8>, String> {
+/// Validated geometry and output size for a `P422_10` CPU conversion.
+struct ValidatedP422_10 {
+    width: usize,
+    height: usize,
+    layout: PlaneLayout,
+    out_len: usize,
+    full: bool,
+}
+
+fn validate_p422_10(planes: Nv12PlanesRef<'_>) -> Result<ValidatedP422_10, String> {
     if planes.pixel_format != PixelFormat::P422_10 {
         return Err(format!(
             "P422_10 CPU conversion got {:?} planes",
@@ -692,26 +694,65 @@ pub(crate) fn p422_10_to_bgra(planes: Nv12PlanesRef<'_>) -> Result<Vec<u8>, Stri
         ));
     };
 
-    let layout = PlaneLayout {
-        y_stride: planes.y_stride,
-        uv_stride: planes.uv_stride,
-        y_row_bytes: row_bytes,
-        uv_row_bytes: row_bytes,
-        out_row_bytes,
-    };
-    let mut out = vec![0u8; out_len];
-    let format = StripeFormat::P422_10 {
+    Ok(ValidatedP422_10 {
+        width,
+        height,
+        layout: PlaneLayout {
+            y_stride: planes.y_stride,
+            uv_stride: planes.uv_stride,
+            y_row_bytes: row_bytes,
+            uv_row_bytes: row_bytes,
+            out_row_bytes,
+        },
+        out_len,
         full: matches!(planes.matrix, ColorMatrix::Bt709Full),
+    })
+}
+
+/// Validate `P422_10` planes and return the required tightly packed BGRA8 byte length.
+pub(crate) fn p422_10_output_len(planes: Nv12PlanesRef<'_>) -> Result<usize, String> {
+    validate_p422_10(planes).map(|validated| validated.out_len)
+}
+
+/// Convert `P422_10` planes into tightly packed BGRA8 (`width * height * 4` bytes, alpha 255)
+/// written directly into `dst`, using the BT.709 full-range or video-range matrix in
+/// `planes.matrix`.
+///
+/// Reuses `dst`'s existing allocation without reallocating (or zero-filling when `dst.len()`
+/// already equals `width * height * 4`). Returns an error, without panicking or modifying `dst`,
+/// for a non-`P422_10` format, a zero dimension, an odd width (4:2:2 chroma pairs need an even
+/// width), strides shorter than one row, or planes shorter than the dimensions need. An odd
+/// height is valid because 4:2:2 has one chroma row per luma row.
+pub(crate) fn p422_10_to_bgra_into(
+    planes: Nv12PlanesRef<'_>,
+    dst: &mut Vec<u8>,
+) -> Result<(), String> {
+    let validated = validate_p422_10(planes)?;
+    if dst.len() != validated.out_len {
+        dst.clear();
+        dst.resize(validated.out_len, 0);
+    }
+    let format = StripeFormat::P422_10 {
+        full: validated.full,
     };
     run_row_stripes(
         format,
-        width,
-        height,
-        layout,
+        validated.width,
+        validated.height,
+        validated.layout,
         planes.y_plane,
         planes.uv_plane,
-        &mut out,
+        dst,
     );
+    Ok(())
+}
+
+/// Convert `P422_10` planes to tightly packed BGRA8 (`width * height * 4` bytes, alpha 255).
+/// Thin wrapper around [`p422_10_to_bgra_into`] retained for tests.
+#[cfg(test)]
+pub(crate) fn p422_10_to_bgra(planes: Nv12PlanesRef<'_>) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    p422_10_to_bgra_into(planes, &mut out)?;
     Ok(out)
 }
 
@@ -841,9 +882,16 @@ pub(crate) fn p010_to_bgra(planes: Nv12PlanesRef<'_>, out: &mut Vec<u8>) -> Resu
     p010_to_bgra_into(planes, out)
 }
 
-/// Convert 8-bit 4:4:4 biplanar `P444_8` (`'444f'`) planes to tightly packed BGRA8
-/// (`width * height * 4` bytes, alpha 255) using the BT.709 matrix in `planes.matrix`.
-pub(crate) fn p444_8_to_bgra(planes: Nv12PlanesRef<'_>) -> Result<Vec<u8>, String> {
+/// Validated geometry and output size for a `P444_8` CPU conversion.
+struct ValidatedP444_8 {
+    width: usize,
+    height: usize,
+    layout: PlaneLayout,
+    out_len: usize,
+    full: bool,
+}
+
+fn validate_p444_8(planes: Nv12PlanesRef<'_>) -> Result<ValidatedP444_8, String> {
     if planes.pixel_format != PixelFormat::P444_8 {
         return Err(format!(
             "P444_8 CPU conversion got {:?} planes",
@@ -899,26 +947,64 @@ pub(crate) fn p444_8_to_bgra(planes: Nv12PlanesRef<'_>) -> Result<Vec<u8>, Strin
         ));
     };
 
-    let layout = PlaneLayout {
-        y_stride: planes.y_stride,
-        uv_stride: planes.uv_stride,
-        y_row_bytes,
-        uv_row_bytes,
-        out_row_bytes,
-    };
-    let mut out = vec![0u8; out_len];
-    let format = StripeFormat::P444_8 {
+    Ok(ValidatedP444_8 {
+        width,
+        height,
+        layout: PlaneLayout {
+            y_stride: planes.y_stride,
+            uv_stride: planes.uv_stride,
+            y_row_bytes,
+            uv_row_bytes,
+            out_row_bytes,
+        },
+        out_len,
         full: matches!(planes.matrix, ColorMatrix::Bt709Full),
+    })
+}
+
+/// Validate `P444_8` planes and return the required tightly packed BGRA8 byte length.
+pub(crate) fn p444_8_output_len(planes: Nv12PlanesRef<'_>) -> Result<usize, String> {
+    validate_p444_8(planes).map(|validated| validated.out_len)
+}
+
+/// Convert 8-bit 4:4:4 biplanar `P444_8` (`'444f'`) planes into tightly packed BGRA8
+/// (`width * height * 4` bytes, alpha 255) written directly into `dst`, using the BT.709 matrix
+/// in `planes.matrix`.
+///
+/// Reuses `dst`'s existing allocation without reallocating (or zero-filling when `dst.len()`
+/// already equals `width * height * 4`). Returns an error without panicking or modifying `dst`
+/// for a non-`P444_8` format, zero dimensions, short strides, or truncated planes.
+pub(crate) fn p444_8_to_bgra_into(
+    planes: Nv12PlanesRef<'_>,
+    dst: &mut Vec<u8>,
+) -> Result<(), String> {
+    let validated = validate_p444_8(planes)?;
+    if dst.len() != validated.out_len {
+        dst.clear();
+        dst.resize(validated.out_len, 0);
+    }
+    let format = StripeFormat::P444_8 {
+        full: validated.full,
     };
     run_row_stripes(
         format,
-        width,
-        height,
-        layout,
+        validated.width,
+        validated.height,
+        validated.layout,
         planes.y_plane,
         planes.uv_plane,
-        &mut out,
+        dst,
     );
+    Ok(())
+}
+
+/// Convert 8-bit 4:4:4 biplanar `P444_8` (`'444f'`) planes to tightly packed BGRA8
+/// (`width * height * 4` bytes, alpha 255). Thin wrapper around [`p444_8_to_bgra_into`] retained
+/// for tests.
+#[cfg(test)]
+pub(crate) fn p444_8_to_bgra(planes: Nv12PlanesRef<'_>) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    p444_8_to_bgra_into(planes, &mut out)?;
     Ok(out)
 }
 
@@ -1917,6 +2003,74 @@ mod tests {
                 dst, reference,
                 "frame {frame_id} ({matrix:?}) must be bit-identical to p010_to_bgra"
             );
+        }
+    }
+
+    #[test]
+    fn p422_10_and_p444_8_to_bgra_into_reuse_dst_and_preserve_on_error() {
+        let (width, height) = (320u32, 240u32);
+        let expected_len = (width * height * 4) as usize;
+
+        for format in [PixelFormat::P422_10, PixelFormat::P444_8] {
+            let (first, _) = generate_test_card_with_format(width, height, 1, format);
+            let out_len = match format {
+                PixelFormat::P422_10 => p422_10_output_len(first.planes()).expect("p422 len"),
+                PixelFormat::P444_8 => p444_8_output_len(first.planes()).expect("p444 len"),
+                _ => unreachable!(),
+            };
+            assert_eq!(out_len, expected_len);
+
+            let mut dst = Vec::with_capacity(out_len);
+            match format {
+                PixelFormat::P422_10 => {
+                    p422_10_to_bgra_into(first.planes(), &mut dst).expect("warm p422");
+                }
+                PixelFormat::P444_8 => {
+                    p444_8_to_bgra_into(first.planes(), &mut dst).expect("warm p444");
+                }
+                _ => unreachable!(),
+            }
+            let warm_ptr = dst.as_ptr() as usize;
+            let warm_cap = dst.capacity();
+
+            for (frame_id, matrix) in [(2, ColorMatrix::Bt709Full), (3, ColorMatrix::Bt709Video)] {
+                let (card, _) = generate_test_card_with_format(width, height, frame_id, format);
+                let planes = Nv12PlanesRef {
+                    matrix,
+                    ..card.planes()
+                };
+                let reference = match format {
+                    PixelFormat::P422_10 => p422_10_to_bgra(planes).expect("ref p422"),
+                    PixelFormat::P444_8 => p444_8_to_bgra(planes).expect("ref p444"),
+                    _ => unreachable!(),
+                };
+                match format {
+                    PixelFormat::P422_10 => {
+                        p422_10_to_bgra_into(planes, &mut dst).expect("reuse p422");
+                    }
+                    PixelFormat::P444_8 => {
+                        p444_8_to_bgra_into(planes, &mut dst).expect("reuse p444");
+                    }
+                    _ => unreachable!(),
+                }
+                assert_eq!(dst.as_ptr() as usize, warm_ptr, "{format:?} reused ptr");
+                assert_eq!(dst.capacity(), warm_cap, "{format:?} reused cap");
+                assert_eq!(dst, reference, "{format:?} matches reference");
+            }
+
+            // Validation error must leave `dst` untouched.
+            let snapshot = dst.clone();
+            let bad = Nv12PlanesRef {
+                pixel_format: PixelFormat::Nv12,
+                ..first.planes()
+            };
+            let res = match format {
+                PixelFormat::P422_10 => p422_10_to_bgra_into(bad, &mut dst),
+                PixelFormat::P444_8 => p444_8_to_bgra_into(bad, &mut dst),
+                _ => unreachable!(),
+            };
+            assert!(res.is_err(), "{format:?} must reject NV12 planes");
+            assert_eq!(dst, snapshot, "{format:?} error must leave dst intact");
         }
     }
 }
