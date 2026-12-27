@@ -122,15 +122,36 @@ jobs:
             libxkbcommon-dev libwayland-dev libx11-dev \
             libpipewire-0.3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libopus-dev libasound2-dev
-      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+      - id: mbx
+        uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
         with:
           save-on-workflow-dispatch: true
-      - name: Clippy (all targets, -D warnings)
-        run: mbx clippy --workspace --all-targets -- -D warnings
-      - name: Unit & integration tests
+      - name: Install sccache (cross-host Coreload fallback on cold mbx box)
+        if: steps.mbx.outputs.cache-hit != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: sccache
+      - name: Clippy and tests (mbx on warm host, Coreload sccache fallback on cold host)
+        shell: bash
         env:
           RUST_MIN_STACK: "8388608"
-        run: mbx test --workspace
+          MBX_CACHE_HIT: ${{ steps.mbx.outputs.cache-hit }}
+          SCCACHE_WEBDAV_ENDPOINT: https://app.coreload.com/v2/remotecache/sccache
+          SCCACHE_WEBDAV_TOKEN: ${{ secrets.CORELOAD_SCCACHE_TOKEN }}
+          SCCACHE_WEBDAV_DISABLE_CREATE_DIR: "true"
+          SCCACHE_IDLE_TIMEOUT: "0"
+        run: |
+          set -euo pipefail
+          if [[ "$MBX_CACHE_HIT" != "true" && -n "${SCCACHE_WEBDAV_TOKEN:-}" ]] && command -v sccache >/dev/null 2>&1; then
+            export RUSTC_WRAPPER=sccache
+            export CARGO_INCREMENTAL=0
+            cargo clippy --workspace --all-targets -- -D warnings
+            cargo test --workspace
+            sccache --show-stats
+          else
+            mbx clippy --workspace --all-targets -- -D warnings
+            mbx test --workspace
+          fi
 
   macos-check:
     if: needs.guards.outputs.code == 'true'
