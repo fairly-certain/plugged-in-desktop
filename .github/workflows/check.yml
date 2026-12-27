@@ -21,10 +21,78 @@ jobs:
   guards:
     runs-on: coreload-lite-4vcpu-8gb
     timeout-minutes: 10
+    outputs:
+      code: ${{ steps.changes.outputs.code }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Classify changed paths
+        id: changes
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          force_true() {
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "classifier: $1 -> code=true"
+            exit 0
+          }
+          if [[ "$EVENT_NAME" != "push" && "$EVENT_NAME" != "pull_request" ]]; then
+            force_true "event=$EVENT_NAME"
+          fi
+          if [[ "$REF_NAME" == refs/tags/* ]]; then
+            force_true "tag=$REF_NAME"
+          fi
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ -z "$BEFORE_SHA" || "$BEFORE_SHA" =~ ^0+$ ]]; then
+              force_true "initial/zero before sha"
+            fi
+            if ! git fetch --no-tags --depth=1 origin "$BEFORE_SHA" 2>/dev/null; then
+              force_true "could not fetch before sha $BEFORE_SHA"
+            fi
+            if ! changed="$(git diff --name-only "$BEFORE_SHA" "$AFTER_SHA" 2>/dev/null)"; then
+              force_true "git diff failed"
+            fi
+          else
+            if [[ -z "$PR_BASE_SHA" ]]; then
+              force_true "missing PR base sha"
+            fi
+            if ! git fetch --no-tags --depth=1 origin "$PR_BASE_SHA" 2>/dev/null; then
+              force_true "could not fetch PR base sha $PR_BASE_SHA"
+            fi
+            if ! changed="$(git diff --name-only "$PR_BASE_SHA" HEAD 2>/dev/null)"; then
+              force_true "git diff failed"
+            fi
+          fi
+          python3 - "$changed" <<'PY'
+          import os, sys
+          files = [line.strip() for line in sys.argv[1].splitlines() if line.strip()]
+          if not files:
+              code = True
+          else:
+              always_all = {
+                  ".github/workflows/check.yml",
+                  "Cargo.toml",
+                  "Cargo.lock",
+                  "rust-toolchain.toml",
+              }
+              if any(p in always_all or p.startswith("scripts/") for p in files):
+                  code = True
+              else:
+                  code = any(
+                      not (p.endswith(".md") or p.startswith("docs/") or p.startswith("LICENSE"))
+                      for p in files
+                  )
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"code={str(code).lower()}\n")
+          print(f"classifier: {len(files)} files -> code={str(code).lower()}")
+          PY
       - name: Verify plugged-in and Rune git pins
         run: python3 scripts/check-pins.py
       - name: Verify macOS codesign contract
@@ -35,6 +103,7 @@ jobs:
           bash scripts/ast-grep.sh
 
   linux-check:
+    if: needs.guards.outputs.code == 'true'
     needs: guards
     runs-on: coreload-fast-4core-4thread-16gb
     timeout-minutes: 25
@@ -62,8 +131,9 @@ jobs:
         run: mbx test --workspace
 
   macos-check:
+    if: needs.guards.outputs.code == 'true'
     needs: guards
-    runs-on: groundbox-macos
+    runs-on: groundbox-macos-6vcpu
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -73,7 +143,7 @@ jobs:
         with:
           components: clippy, rustfmt
       - name: Install macOS build dependencies
-        run: brew install opus pkg-config
+        run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install opus pkg-config
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       - name: Clippy (all targets, -D warnings)
         run: mbx clippy --workspace --all-targets -- -D warnings
