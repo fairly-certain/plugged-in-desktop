@@ -387,7 +387,6 @@ jobs:
             exit 1
           fi
           short_sha="${BUILD_SHA:0:7}"
-          bundle_id="dev.fairlycertain.plugged-in"
           app="$RUNNER_TEMP/bundle/Plugged-In.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
           install -m 0755 "target/${RUST_TARGET}/release/plugged-in-desktop" "$app/Contents/MacOS/plugged-in-desktop"
@@ -399,7 +398,7 @@ jobs:
             <key>CFBundleDevelopmentRegion</key><string>en</string>
             <key>CFBundleDisplayName</key><string>Plugged-In</string>
             <key>CFBundleExecutable</key><string>plugged-in-desktop</string>
-            <key>CFBundleIdentifier</key><string>${bundle_id}</string>
+            <key>CFBundleIdentifier</key><string>dev.fairlycertain.plugged-in</string>
             <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
             <key>CFBundleName</key><string>Plugged-In</string>
             <key>CFBundlePackageType</key><string>APPL</string>
@@ -421,10 +420,10 @@ jobs:
             cp -L "$opus_root/lib/libopus.0.dylib" "$opus_lib"
             chmod 0755 "$opus_lib"
             cp "$opus_root/COPYING" "$app/Contents/Resources/Opus-COPYING.txt"
-            codesign --force --sign "$IDENTITY" "$opus_lib"
+            codesign --force --options runtime --timestamp --sign "$IDENTITY" "$opus_lib"
           fi
 
-          codesign --force --deep --options runtime --timestamp --identifier "$bundle_id" --sign "$IDENTITY" "$app"
+          codesign --force --deep --options runtime --timestamp --identifier dev.fairlycertain.plugged-in --sign "$IDENTITY" "$app"
           codesign --verify --deep --strict "$app"
 
           zip="dist/plugged-in-desktop-${VERSION}-${TARGET}.zip"
@@ -518,7 +517,7 @@ jobs:
           if [[ "$REQUIRED" == "true" ]]; then args+=(--required); fi
           python3 -I -B scripts/test_release_catalog.py
           python3 -I -B scripts/release-catalog.py "${args[@]}"
-          (cd dist && sha256sum --check SHA256SUMS)
+          (cd dist && sha256sum --check --strict SHA256SUMS)
           cat dist/clients-plugged-in-desktop.json
           cat dist/suite-entry-plugged-in-desktop.json
 
@@ -528,12 +527,15 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          (cd dist && sha256sum --check SHA256SUMS)
+          (cd dist && sha256sum --check --strict SHA256SUMS)
           assets=()
-          while IFS= read -r line; do
-            [[ -n "$line" ]] || continue
-            filename="${line#*  }"
-            if [[ "$filename" == "$line" || "$filename" == */* || "$filename" == "." || "$filename" == ".." ]]; then
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            if [[ ! "$line" =~ ^[0-9a-f]{64}\ \ ([^/[:space:]]+)$ ]]; then
+              echo "::error::Malformed line in SHA256SUMS: ${line}" >&2
+              exit 1
+            fi
+            filename="${BASH_REMATCH[1]}"
+            if [[ "$filename" == "." || "$filename" == ".." || "$filename" == *..* ]]; then
               echo "::error::Invalid filename in SHA256SUMS: ${line}" >&2
               exit 1
             fi
