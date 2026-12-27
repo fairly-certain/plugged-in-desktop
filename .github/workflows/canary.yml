@@ -1,0 +1,612 @@
+name: Canary Release (Plugged-In Desktop)
+
+# Nightly and manual signed canary prerelease builder for Plugged-In Desktop.
+#
+# Required signing secrets and variables:
+# - Linux: RELEASE_ED25519_PRIVATE_KEY (PEM) produces <artifact>.sig (raw 64-byte Ed25519
+#   signature over "fairlycertain.plugged-in-desktop.linux-artifact.v1\n<sha256>\n"), and
+#   vars.RELEASE_ED25519_PUBLIC_KEY must be configured.
+# - macOS: APPLE_DEVELOPER_ID_CERT (base64 .p12), APPLE_DEVELOPER_ID_CERT_PASSWORD,
+#   APPLE_DEVELOPER_ID_IDENTITY, APPLE_ID, APPLE_TEAM_ID (secret or variable), and
+#   APPLE_APP_PASSWORD for Developer ID signing and notarisation, plus
+#   RELEASE_ED25519_PRIVATE_KEY for <zip>.sig (raw 64-byte Ed25519 signature over
+#   "fairlycertain.plugged-in-desktop.macos-artifact.v1\n<sha256>\n").
+#   Missing credentials fail closed; unsigned or ad-hoc canary builds are never published.
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      rollout_percent:
+        description: Share of clients offered this canary release (0-100)
+        default: '100'
+      min_daemon_api:
+        description: Oldest daemon API contract version this release works with (blank for none)
+        default: ''
+      seat_wire_protocol:
+        description: Seat wire protocol version advertised in catalog (blank for none)
+        default: ''
+      required:
+        description: Clients older than this release must update
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  check-changes:
+    name: check changes since last canary
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    outputs:
+      should_run: ${{ steps.check.outputs.should_run }}
+      sha: ${{ steps.check.outputs.sha }}
+      base_version: ${{ steps.check.outputs.base_version }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Decide whether to build a canary
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          head_sha="$(git rev-parse --verify 'HEAD^{commit}')"
+          if [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::HEAD did not resolve to a 40-char commit SHA ($head_sha)" >&2
+            exit 1
+          fi
+          base_version="$(python3 -I -B -c '
+          import pathlib, tomllib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          print(data["package"]["version"])
+          ')"
+          if [[ ! "$base_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Cargo.toml version '$base_version' must be strict MAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          if [[ ! "$RUN_NUMBER" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::RUN_NUMBER '$RUN_NUMBER' must be a non-negative canonical integer" >&2
+            exit 1
+          fi
+          short_sha="${head_sha:0:9}"
+          version="${base_version}-canary.${RUN_NUMBER}.${short_sha}"
+          tag="v${version}"
+          if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-canary\.(0|[1-9][0-9]*)\.[0-9a-f]{7,40}$ ]]; then
+            echo "::error::computed canary tag '$tag' does not match expected format" >&2
+            exit 1
+          fi
+          should_run="true"
+
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            latest_tag="$(gh api --paginate "repos/${REPO}/releases?per_page=100" | python3 -I -B -c '
+          import json, re, sys
+          tag_re = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-canary\.(0|[1-9][0-9]*)\.[0-9a-f]{7,40}$")
+          raw = sys.stdin.read()
+          decoder = json.JSONDecoder()
+          idx = 0
+          length = len(raw)
+          matches = []
+          while idx < length:
+              while idx < length and raw[idx].isspace():
+                  idx += 1
+              if idx >= length:
+                  break
+              page, idx = decoder.raw_decode(raw, idx)
+              if not isinstance(page, list):
+                  raise SystemExit(f"expected JSON array page from releases API, got {type(page).__name__}")
+              for item in page:
+                  if item.get("draft") is True:
+                      continue
+                  tag_name = item.get("tag_name", "")
+                  if tag_re.fullmatch(tag_name):
+                      matches.append(item)
+          if matches:
+              latest = max(matches, key=lambda r: r.get("published_at") or r.get("created_at") or "")
+              print(latest["tag_name"])
+          ')"
+            if [[ -n "$latest_tag" ]]; then
+              ref_json="$(gh api "repos/${REPO}/git/ref/tags/${latest_tag}")"
+              obj_type="$(jq -r '.object.type // empty' <<<"$ref_json")"
+              obj_sha="$(jq -r '.object.sha // empty' <<<"$ref_json")"
+              hops=0
+              while [[ "$obj_type" == "tag" ]]; do
+                hops=$((hops + 1))
+                if [[ "$hops" -gt 5 ]]; then
+                  echo "::error::tag ${latest_tag} exceeded annotated tag dereference limit" >&2
+                  exit 1
+                fi
+                if [[ ! "$obj_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                  echo "::error::annotated tag ${latest_tag} has invalid SHA: ${obj_sha}" >&2
+                  exit 1
+                fi
+                tag_json="$(gh api "repos/${REPO}/git/tags/${obj_sha}")"
+                obj_type="$(jq -r '.object.type // empty' <<<"$tag_json")"
+                obj_sha="$(jq -r '.object.sha // empty' <<<"$tag_json")"
+              done
+              if [[ "$obj_type" != "commit" || ! "$obj_sha" =~ ^[0-9a-f]{40}$ ]]; then
+                echo "::error::could not resolve tag ${latest_tag} to a full 40-hex commit SHA (type=${obj_type}, sha=${obj_sha})" >&2
+                exit 1
+              fi
+              if [[ "$obj_sha" == "$head_sha" ]]; then
+                echo "::notice::Skipping scheduled canary: main ($head_sha) unchanged since ${latest_tag}."
+                should_run="false"
+              fi
+            fi
+          fi
+
+          {
+            echo "should_run=${should_run}"
+            echo "sha=${head_sha}"
+            echo "base_version=${base_version}"
+            echo "version=${version}"
+            echo "tag=${tag}"
+          } >> "$GITHUB_OUTPUT"
+
+  guards:
+    needs: check-changes
+    if: needs.check-changes.outputs.should_run == 'true'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.check-changes.outputs.sha }}
+          persist-credentials: false
+      - name: Check required signing and notarisation credentials
+        env:
+          HAS_APPLE_DEVELOPER_ID_CERT: ${{ secrets.APPLE_DEVELOPER_ID_CERT != '' }}
+          HAS_APPLE_DEVELOPER_ID_CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD != '' }}
+          HAS_APPLE_DEVELOPER_ID_IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY != '' }}
+          HAS_APPLE_ID: ${{ secrets.APPLE_ID != '' }}
+          HAS_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID != '' || vars.APPLE_TEAM_ID != '' }}
+          HAS_APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD != '' }}
+          HAS_RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY != '' }}
+          HAS_RELEASE_ED25519_PUBLIC_KEY: ${{ vars.RELEASE_ED25519_PUBLIC_KEY != '' }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for name in \
+            APPLE_DEVELOPER_ID_CERT \
+            APPLE_DEVELOPER_ID_CERT_PASSWORD \
+            APPLE_DEVELOPER_ID_IDENTITY \
+            APPLE_ID \
+            APPLE_TEAM_ID \
+            APPLE_APP_PASSWORD \
+            RELEASE_ED25519_PRIVATE_KEY \
+            RELEASE_ED25519_PUBLIC_KEY; do
+            var="HAS_${name}"
+            if [[ "${!var}" != "true" ]]; then
+              echo "::error::Missing required signing credential/variable: ${name}" >&2
+              missing=1
+            fi
+          done
+          if [[ "$missing" -ne 0 ]]; then
+            exit 1
+          fi
+      - name: Verify macOS codesign contract
+        run: python3 -B scripts/check-codesign.py
+      - name: Verify plugged-in and Rune git pins
+        run: python3 -B scripts/check-pins.py
+      - name: Test release catalog emitter
+        run: python3 -I -B scripts/test_release_catalog.py
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: [check-changes, guards]
+    if: needs.check-changes.outputs.should_run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: macos-arm64, os: blacksmith-6vcpu-macos-15, rust: aarch64-apple-darwin }
+          - { target: linux-x64, os: blacksmith-8vcpu-ubuntu-2404, rust: x86_64-unknown-linux-gnu }
+          - { target: linux-arm64, os: blacksmith-8vcpu-ubuntu-2404-arm, rust: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.check-changes.outputs.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          targets: ${{ matrix.rust }}
+
+      - name: Install Linux native build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config cmake clang libclang-dev mold \
+            libxkbcommon-dev libwayland-dev libx11-dev \
+            libpipewire-0.3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libopus-dev libasound2-dev
+
+      - name: Install macOS build dependencies
+        if: runner.os == 'macOS'
+        run: brew install opus pkg-config openssl@3
+
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+
+      - name: Build plugged-in-desktop (release)
+        env:
+          RUST_TARGET: ${{ matrix.rust }}
+        run: |
+          set -euo pipefail
+          env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+            mbx build --locked --release --target "$RUST_TARGET" --bin plugged-in-desktop
+
+      - name: Package and sign Linux binary
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ needs.check-changes.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          RUST_TARGET: ${{ matrix.rust }}
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          out="dist/plugged-in-desktop-${VERSION}-${TARGET}"
+          install -m 0755 "target/${RUST_TARGET}/release/plugged-in-desktop" "$out"
+          if [[ -z "${RELEASE_ED25519_PRIVATE_KEY:-}" ]]; then
+            echo "::error::RELEASE_ED25519_PRIVATE_KEY is required to sign ${out}; refusing unsigned canary artifact." >&2
+            exit 1
+          fi
+          OPENSSL_BIN="$(command -v openssl)"
+          if [[ ! -x "$OPENSSL_BIN" ]]; then
+            echo "::error::OpenSSL binary not found or not executable" >&2
+            exit 1
+          fi
+          openssl_ver="$("$OPENSSL_BIN" version)"
+          if [[ ! "$openssl_ver" =~ ^OpenSSL\ 3\. ]]; then
+            echo "::error::Expected OpenSSL 3+, got: ${openssl_ver}" >&2
+            exit 1
+          fi
+          umask 077
+          key_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$key_dir"' EXIT
+          printf '%s\n' "$RELEASE_ED25519_PRIVATE_KEY" > "$key_dir/key.pem"
+          unset RELEASE_ED25519_PRIVATE_KEY
+          sha="$(sha256sum "$out" | awk '{print $1}')"
+          printf 'fairlycertain.plugged-in-desktop.linux-artifact.v1\n%s\n' "$sha" > "$key_dir/msg"
+          "$OPENSSL_BIN" pkeyutl -sign -inkey "$key_dir/key.pem" -rawin -in "$key_dir/msg" -out "${out}.sig"
+          "$OPENSSL_BIN" pkey -in "$key_dir/key.pem" -pubout -out "$key_dir/pub.pem"
+          "$OPENSSL_BIN" pkeyutl -verify -pubin -inkey "$key_dir/pub.pem" -rawin -in "$key_dir/msg" -sigfile "${out}.sig" >/dev/null
+          if [[ "$(wc -c < "${out}.sig" | tr -d ' ')" != "64" ]]; then
+            echo "::error::unexpected signature length for ${out}.sig" >&2
+            exit 1
+          fi
+          echo "signed ${out} (${sha})"
+
+      - name: Import Developer ID certificate
+        id: apple
+        if: runner.os == 'macOS'
+        env:
+          CERT: ${{ secrets.APPLE_DEVELOPER_ID_CERT }}
+          CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          IDENTITY: ${{ secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${CERT:-}" || -z "${CERT_PASSWORD:-}" || -z "${IDENTITY:-}" ]]; then
+            echo "::error::Missing required macOS signing secrets (APPLE_DEVELOPER_ID_CERT, APPLE_DEVELOPER_ID_CERT_PASSWORD, APPLE_DEVELOPER_ID_IDENTITY)." >&2
+            exit 1
+          fi
+          OPENSSL_BIN="$(brew --prefix openssl@3)/bin/openssl"
+          if [[ ! -x "$OPENSSL_BIN" ]]; then
+            echo "::error::Homebrew OpenSSL 3 not found at ${OPENSSL_BIN}" >&2
+            exit 1
+          fi
+          umask 077
+          p12="$RUNNER_TEMP/cert.p12"
+          trap 'rm -f -- "$p12"' EXIT
+          keychain="$RUNNER_TEMP/canary.keychain-db"
+          kc_pass="$("$OPENSSL_BIN" rand -hex 24)"
+          printf '%s' "$CERT" | base64 --decode > "$p12"
+          security create-keychain -p "$kc_pass" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          security unlock-keychain -p "$kc_pass" "$keychain"
+          security import "$p12" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$kc_pass" "$keychain" >/dev/null
+          kc_args=(list-keychains -d user -s "$keychain")
+          while IFS= read -r line; do
+            trimmed="$(printf '%s' "$line" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//')"
+            if [[ -n "$trimmed" ]]; then
+              kc_args+=("$trimmed")
+            fi
+          done < <(security list-keychains -d user)
+          security "${kc_args[@]}"
+          rm -f -- "$p12"
+          echo "identity=$IDENTITY" >> "$GITHUB_OUTPUT"
+
+      - name: Bundle, sign and notarise Plugged-In.app
+        if: runner.os == 'macOS'
+        env:
+          BASE_VERSION: ${{ needs.check-changes.outputs.base_version }}
+          VERSION: ${{ needs.check-changes.outputs.version }}
+          BUILD_SHA: ${{ needs.check-changes.outputs.sha }}
+          TARGET: ${{ matrix.target }}
+          RUST_TARGET: ${{ matrix.rust }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          IDENTITY: ${{ steps.apple.outputs.identity }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          RELEASE_ED25519_PRIVATE_KEY: ${{ secrets.RELEASE_ED25519_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${IDENTITY:-}" || "$IDENTITY" == "-" ]]; then
+            echo "::error::Developer ID signing identity is required; refusing ad-hoc macOS canary build." >&2
+            exit 1
+          fi
+          if [[ -z "${APPLE_ID:-}" || -z "${APPLE_TEAM_ID:-}" || -z "${APPLE_APP_PASSWORD:-}" ]]; then
+            echo "::error::APPLE_ID, APPLE_TEAM_ID, and APPLE_APP_PASSWORD are required for macOS canary notarisation." >&2
+            exit 1
+          fi
+          if [[ -z "${RELEASE_ED25519_PRIVATE_KEY:-}" ]]; then
+            echo "::error::RELEASE_ED25519_PRIVATE_KEY is required to sign the macOS canary archive." >&2
+            exit 1
+          fi
+          if [[ ! "$BASE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::BASE_VERSION '$BASE_VERSION' must be strict MAJOR.MINOR.PATCH" >&2
+            exit 1
+          fi
+          if [[ ! "$BUILD_NUMBER" =~ ^[0-9]+$ || "$BUILD_NUMBER" -lt 1 ]]; then
+            echo "::error::BUILD_NUMBER '$BUILD_NUMBER' must be a positive integer" >&2
+            exit 1
+          fi
+          OPENSSL_BIN="$(brew --prefix openssl@3)/bin/openssl"
+          if [[ ! -x "$OPENSSL_BIN" ]]; then
+            echo "::error::Homebrew OpenSSL 3 not found at ${OPENSSL_BIN}" >&2
+            exit 1
+          fi
+          openssl_ver="$("$OPENSSL_BIN" version)"
+          if [[ ! "$openssl_ver" =~ ^OpenSSL\ 3\. ]]; then
+            echo "::error::Expected OpenSSL 3+, got: ${openssl_ver}" >&2
+            exit 1
+          fi
+          short_sha="${BUILD_SHA:0:7}"
+          bundle_id="dev.fairlycertain.plugged-in"
+          app="$RUNNER_TEMP/bundle/Plugged-In.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+          install -m 0755 "target/${RUST_TARGET}/release/plugged-in-desktop" "$app/Contents/MacOS/plugged-in-desktop"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key><string>en</string>
+            <key>CFBundleDisplayName</key><string>Plugged-In</string>
+            <key>CFBundleExecutable</key><string>plugged-in-desktop</string>
+            <key>CFBundleIdentifier</key><string>${bundle_id}</string>
+            <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+            <key>CFBundleName</key><string>Plugged-In</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>${BASE_VERSION}</string>
+            <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
+            <key>SWBuildSHA</key><string>${short_sha}</string>
+            <key>PluggedInBuildSHA</key><string>${short_sha}</string>
+            <key>LSMinimumSystemVersion</key><string>14.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+            <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+          </dict>
+          </plist>
+          PLIST
+
+          opus_root=/opt/homebrew/opt/opus
+          if [[ -f "$opus_root/lib/libopus.0.dylib" && -f "$opus_root/COPYING" ]]; then
+            mkdir -p "$app/Contents/Frameworks"
+            opus_lib="$app/Contents/Frameworks/libopus.0.dylib"
+            cp -L "$opus_root/lib/libopus.0.dylib" "$opus_lib"
+            chmod 0755 "$opus_lib"
+            cp "$opus_root/COPYING" "$app/Contents/Resources/Opus-COPYING.txt"
+            codesign --force --sign "$IDENTITY" "$opus_lib"
+          fi
+
+          codesign --force --deep --options runtime --timestamp --identifier "$bundle_id" --sign "$IDENTITY" "$app"
+          codesign --verify --deep --strict "$app"
+
+          zip="dist/plugged-in-desktop-${VERSION}-${TARGET}.zip"
+          ditto -c -k --keepParent "$app" "$zip"
+          xcrun notarytool submit "$zip" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
+          xcrun stapler staple "$app"
+          rm -f "$zip"
+          ditto -c -k --keepParent "$app" "$zip"
+
+          umask 077
+          key_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$key_dir"' EXIT
+          printf '%s\n' "$RELEASE_ED25519_PRIVATE_KEY" > "$key_dir/key.pem"
+          unset RELEASE_ED25519_PRIVATE_KEY
+          sha="$(shasum -a 256 "$zip" | awk '{print $1}')"
+          printf 'fairlycertain.plugged-in-desktop.macos-artifact.v1\n%s\n' "$sha" > "$key_dir/msg"
+          "$OPENSSL_BIN" pkeyutl -sign -inkey "$key_dir/key.pem" -rawin -in "$key_dir/msg" -out "${zip}.sig"
+          "$OPENSSL_BIN" pkey -in "$key_dir/key.pem" -pubout -out "$key_dir/pub.pem"
+          "$OPENSSL_BIN" pkeyutl -verify -pubin -inkey "$key_dir/pub.pem" -rawin -in "$key_dir/msg" -sigfile "${zip}.sig" >/dev/null
+          if [[ "$(wc -c < "${zip}.sig" | tr -d ' ')" != "64" ]]; then
+            echo "::error::unexpected signature length for ${zip}.sig" >&2
+            exit 1
+          fi
+          echo "signed ${zip} (${sha})"
+
+      - name: Remove canary keychain
+        if: always() && runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/canary.keychain-db"
+          if [[ -f "$keychain" ]]; then
+            security delete-keychain "$keychain"
+          fi
+          rm -f -- "$RUNNER_TEMP/cert.p12"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [check-changes, guards, build]
+    if: needs.check-changes.outputs.should_run == 'true'
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      SHA: ${{ needs.check-changes.outputs.sha }}
+      VERSION: ${{ needs.check-changes.outputs.version }}
+      TAG: ${{ needs.check-changes.outputs.tag }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.check-changes.outputs.sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Emit release catalog, suite entry and checksums
+        env:
+          REPO: ${{ github.repository }}
+          ROLLOUT: ${{ github.event.inputs.rollout_percent || '100' }}
+          MIN_API: ${{ github.event.inputs.min_daemon_api || '' }}
+          SEAT_WIRE: ${{ github.event.inputs.seat_wire_protocol || '' }}
+          REQUIRED: ${{ github.event.inputs.required || 'false' }}
+        run: |
+          set -euo pipefail
+          args=(
+            --dist dist
+            --version "$VERSION"
+            --repo "$REPO"
+            --tag "$TAG"
+            --channel canary
+            --commit "$SHA"
+            --notes-url "https://github.com/${REPO}/releases/tag/${TAG}"
+            --rollout-percent "$ROLLOUT"
+            --expected-targets "macos-arm64,linux-x64,linux-arm64"
+            --require-signatures
+            --out dist/clients-plugged-in-desktop.json
+            --suite-entry-out dist/suite-entry-plugged-in-desktop.json
+          )
+          if [[ -n "$MIN_API" ]]; then args+=(--min-daemon-api "$MIN_API"); fi
+          if [[ -n "$SEAT_WIRE" ]]; then args+=(--seat-wire-protocol "$SEAT_WIRE"); fi
+          if [[ "$REQUIRED" == "true" ]]; then args+=(--required); fi
+          python3 -I -B scripts/test_release_catalog.py
+          python3 -I -B scripts/release-catalog.py "${args[@]}"
+          (cd dist && sha256sum --check SHA256SUMS)
+          cat dist/clients-plugged-in-desktop.json
+          cat dist/suite-entry-plugged-in-desktop.json
+
+      - name: Publish canary prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum --check SHA256SUMS)
+          assets=()
+          while IFS= read -r line; do
+            [[ -n "$line" ]] || continue
+            filename="${line#*  }"
+            if [[ "$filename" == "$line" || "$filename" == */* || "$filename" == "." || "$filename" == ".." ]]; then
+              echo "::error::Invalid filename in SHA256SUMS: ${line}" >&2
+              exit 1
+            fi
+            if [[ ! -f "dist/${filename}" || -L "dist/${filename}" ]]; then
+              echo "::error::Missing or non-regular asset listed in SHA256SUMS: ${filename}" >&2
+              exit 1
+            fi
+            assets+=("dist/${filename}")
+          done < dist/SHA256SUMS
+          for meta in clients-plugged-in-desktop.json suite-entry-plugged-in-desktop.json SHA256SUMS; do
+            if [[ ! -f "dist/${meta}" || -L "dist/${meta}" ]]; then
+              echo "::error::Missing or non-regular metadata asset: dist/${meta}" >&2
+              exit 1
+            fi
+            assets+=("dist/${meta}")
+          done
+          if [[ "${#assets[@]}" -eq 0 ]]; then
+            echo "::error::No verified assets to upload" >&2
+            exit 1
+          fi
+
+          release_err="$(mktemp)"
+          expected_assets="$(mktemp)"
+          actual_assets="$(mktemp)"
+          trap 'rm -f -- "$release_err" "$expected_assets" "$actual_assets"' EXIT
+
+          for asset in "${assets[@]}"; do
+            basename -- "$asset"
+          done | LC_ALL=C sort >"$expected_assets"
+          if [[ -n "$(LC_ALL=C uniq -d "$expected_assets")" ]]; then
+            echo "::error::Duplicate asset basenames in upload list" >&2
+            exit 1
+          fi
+
+          if release_json="$(gh release view "$TAG" --repo "$REPO" --json isDraft,targetCommitish 2>"$release_err")"; then
+            is_draft="$(jq -r '.isDraft' <<<"$release_json")"
+            target_commit="$(jq -r '.targetCommitish // empty' <<<"$release_json")"
+            if [[ "$is_draft" != "true" ]]; then
+              echo "::error::Release ${TAG} is already published; refusing to mutate immutable assets" >&2
+              exit 1
+            fi
+            if [[ "$target_commit" != "$SHA" ]]; then
+              echo "::error::Draft release ${TAG} targets ${target_commit}, expected ${SHA}; refusing to overwrite" >&2
+              exit 1
+            fi
+            remote_assets="$(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')"
+            while IFS= read -r remote_asset; do
+              [[ -n "$remote_asset" ]] || continue
+              if ! grep -Fxq -- "$remote_asset" "$expected_assets"; then
+                echo "Deleting stale asset from draft ${TAG}: ${remote_asset}"
+                gh release delete-asset "$TAG" "$remote_asset" --yes --repo "$REPO"
+              fi
+            done <<<"$remote_assets"
+          else
+            if ! grep -qi "release not found" "$release_err"; then
+              cat "$release_err" >&2
+              echo "::error::Failed to inspect release ${TAG}" >&2
+              exit 1
+            fi
+            gh release create "$TAG" \
+              --repo "$REPO" \
+              --draft \
+              --prerelease \
+              --target "$SHA" \
+              --title "Plugged-In Desktop ${VERSION}" \
+              --generate-notes
+          fi
+
+          gh release upload "$TAG" "${assets[@]}" --clobber --repo "$REPO"
+          gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name' \
+            | LC_ALL=C sort >"$actual_assets"
+          if ! diff -u "$expected_assets" "$actual_assets" >&2; then
+            echo "::error::Draft release ${TAG} asset set does not match verified upload list; refusing to publish" >&2
+            exit 1
+          fi
+          gh release edit "$TAG" --repo "$REPO" --draft=false --prerelease
