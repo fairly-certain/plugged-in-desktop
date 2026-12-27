@@ -19,7 +19,7 @@ env:
 
 jobs:
   guards:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: coreload-lite-4vcpu-8gb
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -36,7 +36,7 @@ jobs:
 
   linux-check:
     needs: guards
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: coreload-fast-4core-4thread-16gb
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -63,7 +63,7 @@ jobs:
 
   macos-check:
     needs: guards
-    runs-on: blacksmith-6vcpu-macos-15
+    runs-on: groundbox-macos
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6

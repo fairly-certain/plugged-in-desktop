@@ -145,7 +145,7 @@ cat >"$STAGE_APP/Contents/Info.plist" <<EOF
 	<key>PluggedInBuildSHA</key>
 	<string>${GIT_SHA}</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
+	<string>26.0</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
