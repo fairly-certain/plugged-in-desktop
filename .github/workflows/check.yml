@@ -123,6 +123,8 @@ jobs:
             libpipewire-0.3-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
             libopus-dev libasound2-dev
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          save-on-workflow-dispatch: true
       - name: Clippy (all targets, -D warnings)
         run: mbx clippy --workspace --all-targets -- -D warnings
       - name: Unit & integration tests
@@ -145,6 +147,8 @@ jobs:
       - name: Install macOS build dependencies
         run: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install opus pkg-config
       - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          save-on-workflow-dispatch: true
       - name: Clippy (all targets, -D warnings)
         run: mbx clippy --workspace --all-targets -- -D warnings
       - name: Unit & integration tests
