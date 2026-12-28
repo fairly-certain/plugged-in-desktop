@@ -14,10 +14,17 @@ rune-media-surface = { git = "https://github.com/fairly-certain/rune.git", rev =
 [dev-dependencies]
 tokio = { version = "1", features = ["rt"] }
 
+# Isolated FFI boundary: keeps `unsafe_code = "deny"` (instead of workspace `forbid`) while
+# inheriting the same strict safety and clippy posture as the rest of the workspace.
 [lints.rust]
+unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
 
 [lints.clippy]
-undocumented_unsafe_blocks = "deny"
+unwrap_used = "deny"
 dbg_macro = "deny"
 todo = "deny"
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+allow_attributes_without_reason = "deny"

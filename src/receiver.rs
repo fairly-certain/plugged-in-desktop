@@ -2241,7 +2241,10 @@ fn harness_or_notice<'a>(session: &'a SessionHandle, what: &str) -> Option<&'a S
 
 /// Dispatch a UI-originated `SessionCommand` into the authorized pinned viewer, the optional CLI
 /// harness session, or `plugged-in-agent` over `seat.sock`.
-#[allow(clippy::too_many_lines)]
+#[allow(
+    clippy::too_many_lines,
+    reason = "single top-level SessionCommand dispatcher mirroring every UI command arm"
+)]
 pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
     let seat_client = session.seat_client.as_ref();
     let handle = &session.app;

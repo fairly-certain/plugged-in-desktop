@@ -91,16 +91,20 @@ rune-perf-monitor = { git = "https://github.com/fairly-certain/rune.git", rev = 
 rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev = "d9c629c66866426ab648b6879f629832bda90752" }
 tokio = { version = "1", default-features = false, features = ["rt"] }
 
-[lints.rust]
+[workspace.lints.rust]
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
 
-[lints.clippy]
+[workspace.lints.clippy]
 unwrap_used = "deny"
 dbg_macro = "deny"
 todo = "deny"
 undocumented_unsafe_blocks = "deny"
 await_holding_lock = "deny"
+allow_attributes_without_reason = "deny"
+
+[lints]
+workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 plugged-in-transport = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "af0a6d3cb0061702021820f7a835113f32e43800" }

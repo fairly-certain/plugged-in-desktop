@@ -426,7 +426,10 @@ fn detect_launch_media_env_hint() -> &'static str {
     }
 }
 
-#[cfg_attr(not(any(test, target_os = "linux")), allow(dead_code))]
+#[cfg_attr(
+    not(any(test, target_os = "linux")),
+    allow(dead_code, reason = "Linux-only helper exercised in tests")
+)]
 #[must_use]
 fn classify_linux_media_env_hint(
     vendor_amdgpu_present: bool,

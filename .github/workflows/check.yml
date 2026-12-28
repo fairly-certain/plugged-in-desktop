@@ -97,9 +97,19 @@ jobs:
         run: python3 scripts/check-pins.py
       - name: Verify macOS codesign contract
         run: python3 scripts/check-codesign.py
+      - name: Install uv for script tests
+        uses: astral-sh/setup-uv@v6
+      - name: Run Python script test suites
+        run: |
+          python3 scripts/test_check_codesign.py
+          python3 scripts/test_release_catalog.py
+          python3 scripts/test_rune_smoke.py
+          python3 scripts/test_score_camera.py
+          uv run --no-project --python 3.14 --with numpy --with scipy --with matplotlib --with loguru scripts/test_camera_av_eval.py
+          uv run --no-project --python 3.14 --with numpy --with matplotlib --with loguru --with pytest scripts/test_kvm_motion_eval.py
       - name: Install and run ast-grep structural rules
         run: |
-          npm install -g @ast-grep/cli@0.51.1
+          npm install -g @ast-grep/cli@0.51.4
           bash scripts/ast-grep.sh
 
   linux-check:
@@ -131,6 +141,8 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: sccache
+      - name: Check formatting
+        run: cargo fmt --all -- --check
       - name: Clippy and tests (mbx on warm host, Coreload sccache fallback on cold host)
         shell: bash
         env:

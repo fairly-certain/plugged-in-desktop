@@ -1,8 +1,9 @@
 //! Isolated zero-copy `VideoFrame` + [`plugged_in_wgpu::HeadlessVideoRenderer`] (`Nv12Renderer`)
 //! bridge into Rune's [`rune_media_surface::NativeSurface`].
 //!
-//! Keeping this bridge in its own tiny crate allows `plugged-in-desktop` itself to stay
-//! `#![forbid(unsafe_code)]` while still pushing zero-copy macOS `IOSurface` frames, zero-copy
+//! Keeping this bridge in its own tiny crate (`unsafe_code = "deny"`) allows the parent
+//! `plugged-in-desktop` binary to stay `#![forbid(unsafe_code)]` while still pushing zero-copy
+//! macOS `IOSurface` frames, zero-copy
 //! Linux Vulkan `DMA-BUF` NV12 frames, and GPU-rendered `plugged-in-wgpu::Nv12Renderer` fallback
 //! frames (10-bit `P422_10` / `P010`, 8-bit `P444_8`, or unsupported Linux `DMA-BUF` modifiers).
 //!

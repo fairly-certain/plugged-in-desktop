@@ -1,6 +1,6 @@
 # Plugged-In Desktop (Rune) — macOS & Linux client.
 
-.PHONY: run build check pins fmt codesign ast-grep clippy test hooks qa-remote install install-dev open clean
+.PHONY: run build check pins scripts-test fmt codesign ast-grep clippy test hooks qa-remote install install-dev open clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -8,7 +8,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
 # pure local development goals. Stock Rust, empty goals, build/install/install-dev/codesign/
 # qa-remote/hooks/open/clean, and mixed invocations are left untouched.
-OHM_DEV_GOALS := run check pins fmt ast-grep clippy test
+OHM_DEV_GOALS := run check pins scripts-test fmt ast-grep clippy test
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -45,6 +45,14 @@ pins:
 	python3 scripts/check-pins.py --self-test
 	python3 scripts/check-pins.py
 
+scripts-test:
+	python3 scripts/test_check_codesign.py
+	python3 scripts/test_release_catalog.py
+	python3 scripts/test_rune_smoke.py
+	python3 scripts/test_score_camera.py
+	uv run --no-project --python 3.14 --with numpy --with scipy --with matplotlib --with loguru scripts/test_camera_av_eval.py
+	uv run --no-project --python 3.14 --with numpy --with matplotlib --with loguru --with pytest scripts/test_kvm_motion_eval.py
+
 fmt:
 	$(CARGO) fmt --all -- --check
 
@@ -60,7 +68,7 @@ codesign:
 ast-grep:
 	bash scripts/ast-grep.sh
 
-check: pins fmt codesign ast-grep clippy test
+check: pins scripts-test fmt codesign ast-grep clippy test
 
 hooks:
 	@current="$$(git config --get core.hooksPath || true)"; \

@@ -2824,7 +2824,10 @@ fn topology_view(state: &ViewerState, p: Paint) -> El {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pure render helper taking unpacked topology geometry and display state"
+)]
 fn topology_view_inner(
     topo: &crate::state::TopologyState,
     has_local_dims: bool,

@@ -12,8 +12,7 @@
 - Gate telemetry/HUD/waterfall rebuilds on rendered visibility (`!immersive_fullscreen && st.show_hud` / `st.waterfall.visible` on the Viewer tab); hidden HUD and immersive fullscreen steady-state ticks must trigger zero redundant `view()` rebuilds.
 
 ## Pin & Dependency Hygiene
-- Keep every `fairly-certain/plugged-in` git dependency in `Cargo.toml` and `crates/plugged-in-desktop-surface/Cargo.toml` pinned to one exact 40-char SHA, matching `Cargo.lock`.
-- Keep all `anomalyco/rune` `[patch.crates-io]` patches pinned to one exact 40-char SHA.
+- Keep every `fairly-certain/plugged-in`, `fairly-certain/io-fabric`, and `fairly-certain/rune` git dependency pinned to one exact 40-char SHA across all workspace manifests, matching `Cargo.lock` (no `[patch.crates-io]` overrides).
 - Always run `python3 scripts/check-pins.py` and `python3 scripts/check-codesign.py` after updating manifests or signing scripts.
 
 ## 120 Hz ProMotion & Viewer Invariants
