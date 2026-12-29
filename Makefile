@@ -1,14 +1,14 @@
 # Plugged-In Desktop (Rune) — macOS & Linux client.
 
-.PHONY: run build check pins scripts-test fmt codesign ast-grep clippy test hooks qa-remote install install-dev open clean
+.PHONY: run build check pins scripts-test fmt codesign ast-grep clippy test hooks qa-remote install install-release install-dev open clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
 DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
-# pure local development goals. Stock Rust, empty goals, build/install/install-dev/codesign/
+# pure local development goals. Stock Rust, empty goals, build/install/install-release/codesign/
 # qa-remote/hooks/open/clean, and mixed invocations are left untouched.
-OHM_DEV_GOALS := run check pins scripts-test fmt ast-grep clippy test
+OHM_DEV_GOALS := run check pins scripts-test fmt ast-grep clippy test install-dev
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -20,9 +20,9 @@ endif
 endif
 endif
 ifeq ($(UNAME_S),Linux)
-# Only add /usr/lib/x86_64-linux-gnu for local dev/run/build/test goals so install and
-# install-dev run scripts/install-linux.sh with the caller's unmodified LD_LIBRARY_PATH.
-ifeq ($(filter install install-dev,$(MAKECMDGOALS)),)
+# Only add /usr/lib/x86_64-linux-gnu for local dev/run/build/test goals so install,
+# install-release, and install-dev run scripts/install-linux.sh with the caller's unmodified LD_LIBRARY_PATH.
+ifeq ($(filter install install-release install-dev,$(MAKECMDGOALS)),)
 ifneq ($(wildcard /usr/lib/x86_64-linux-gnu),)
 export LD_LIBRARY_PATH := $(if $(LD_LIBRARY_PATH),$(if $(filter /usr/lib/x86_64-linux-gnu,$(subst :, ,$(LD_LIBRARY_PATH))),$(LD_LIBRARY_PATH),$(LD_LIBRARY_PATH):/usr/lib/x86_64-linux-gnu),/usr/lib/x86_64-linux-gnu)
 endif
@@ -88,16 +88,23 @@ qa-remote:
 
 install:
 ifeq ($(UNAME_S),Linux)
-	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --no-deps
+	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --profile fast-release --no-deps
+else
+	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile fast-release --dir "$(INSTALL_DIR)"
+endif
+
+install-release:
+ifeq ($(UNAME_S),Linux)
+	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --profile release --no-deps
 else
 	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile release --dir "$(INSTALL_DIR)"
 endif
 
 install-dev:
 ifeq ($(UNAME_S),Linux)
-	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --no-deps
+	bash scripts/install-linux.sh --profile dev --no-deps
 else
-	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile dev --dir "$(INSTALL_DIR)"
+	bash scripts/install-macos.sh --profile dev --dir "$(INSTALL_DIR)"
 endif
 
 open:

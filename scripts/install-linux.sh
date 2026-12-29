@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Build and install ~/.local/bin/plugged-in-desktop on Linux.
 #
-# Usage: install-linux.sh [--no-deps]
+# Usage: install-linux.sh [--profile fast-release|release|dev] [--no-deps]
+#   --profile P     build profile: fast-release (default), release, or dev
 #   --no-deps       skip installing Linux build dependencies before building
-#   PROFILE=dev     build a debug binary (default: release)
+#   PROFILE=P       fallback env var for --profile (default: fast-release)
 
 set -euo pipefail
 
@@ -12,29 +13,38 @@ if [[ "$(uname -s)" != "Linux" ]]; then
   exit 1
 fi
 
-PROFILE="${PROFILE:-release}"
+PROFILE="${PROFILE:-fast-release}"
 BIN_DIR="${HOME}/.local/bin"
 install_deps=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --profile)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Missing value for --profile" >&2
+        exit 2
+      fi
+      PROFILE="$2"
+      shift 2
+      ;;
     --no-deps)
       install_deps=0
       shift
       ;;
     -h | --help)
-      sed -n '2,6p' "${BASH_SOURCE[0]}"
+      sed -n '2,7p' "${BASH_SOURCE[0]}"
       exit 0
       ;;
     *)
-      echo "Usage: $0 [--no-deps]" >&2
+      echo "Usage: $0 [--profile fast-release|release|dev] [--no-deps]" >&2
       exit 2
       ;;
   esac
 done
 
 ensure_linux_build_deps() {
-  if command -v pkg-config >/dev/null 2>&1 &&
+  if command -v mold >/dev/null 2>&1 &&
+    command -v pkg-config >/dev/null 2>&1 &&
     pkg-config --atleast-version=0.3.40 libpipewire-0.3 2>/dev/null &&
     pkg-config --exists xkbcommon wayland-client x11 2>/dev/null; then
     return 0
@@ -43,18 +53,18 @@ ensure_linux_build_deps() {
   local pm="" hint=""
   if command -v apt-get >/dev/null 2>&1; then
     pm="apt"
-    hint="sudo apt-get update && sudo apt-get install -y libpipewire-0.3-dev pkg-config libxkbcommon-dev libwayland-dev libx11-dev"
+    hint="sudo apt-get update && sudo apt-get install -y mold libpipewire-0.3-dev pkg-config libxkbcommon-dev libwayland-dev libx11-dev"
   elif command -v dnf >/dev/null 2>&1; then
     pm="dnf"
-    hint="sudo dnf install -y pipewire-devel pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel"
+    hint="sudo dnf install -y mold pipewire-devel pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel"
   elif command -v pacman >/dev/null 2>&1; then
     pm="pacman"
-    hint="sudo pacman -S --needed --noconfirm pipewire pkgconf libxkbcommon wayland libx11"
+    hint="sudo pacman -S --needed --noconfirm mold pipewire pkgconf libxkbcommon wayland libx11"
   elif command -v zypper >/dev/null 2>&1; then
     pm="zypper"
-    hint="sudo zypper install -y pipewire-devel pkg-config libxkbcommon-devel wayland-devel libX11-devel"
+    hint="sudo zypper install -y mold pipewire-devel pkg-config libxkbcommon-devel wayland-devel libX11-devel"
   else
-    echo "Warning: missing Linux build libraries (libpipewire-0.3 >= 0.3.40, pkg-config, xkbcommon, wayland, x11)." >&2
+    echo "Warning: missing Linux build libraries (mold, libpipewire-0.3 >= 0.3.40, pkg-config, xkbcommon, wayland, x11)." >&2
     echo "Install your distro's development packages for native remote cursor shapes and display support." >&2
     return 0
   fi
@@ -85,19 +95,19 @@ ensure_linux_build_deps() {
   case "$pm" in
     apt)
       run_root apt-get update &&
-        run_root apt-get install -y libpipewire-0.3-dev pkg-config libxkbcommon-dev libwayland-dev libx11-dev &&
+        run_root apt-get install -y mold libpipewire-0.3-dev pkg-config libxkbcommon-dev libwayland-dev libx11-dev &&
         ok=1 || true
       ;;
     dnf)
-      run_root dnf install -y pipewire-devel pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel &&
+      run_root dnf install -y mold pipewire-devel pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel &&
         ok=1 || true
       ;;
     pacman)
-      run_root pacman -S --needed --noconfirm pipewire pkgconf libxkbcommon wayland libx11 &&
+      run_root pacman -S --needed --noconfirm mold pipewire pkgconf libxkbcommon wayland libx11 &&
         ok=1 || true
       ;;
     zypper)
-      run_root zypper install -y pipewire-devel pkg-config libxkbcommon-devel wayland-devel libX11-devel &&
+      run_root zypper install -y mold pipewire-devel pkg-config libxkbcommon-devel wayland-devel libX11-devel &&
         ok=1 || true
       ;;
   esac
@@ -115,15 +125,37 @@ if [[ "$install_deps" == 1 ]]; then
   ensure_linux_build_deps
 fi
 
-CARGO_FLAGS=(--release)
-TARGET_SUBDIR="release"
-if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-  CARGO_FLAGS=()
-  TARGET_SUBDIR="debug"
+case "$PROFILE" in
+  fast-release)
+    CARGO_PROFILE="fast-release"
+    TARGET_SUBDIR="fast-release"
+    ;;
+  release)
+    CARGO_PROFILE="release"
+    TARGET_SUBDIR="release"
+    ;;
+  dev | debug)
+    CARGO_PROFILE="dev"
+    TARGET_SUBDIR="debug"
+    ;;
+  *)
+    echo "Unsupported profile: $PROFILE (use fast-release, release, or dev)" >&2
+    exit 2
+    ;;
+esac
+
+CARGO_CONFIG_ARGS=()
+if [[ -f "$REPO_DIR/.cargo/config.toml" ]]; then
+  CARGO_CONFIG_ARGS=(--config "$REPO_DIR/.cargo/config.toml")
 fi
 
 echo "Building plugged-in-desktop ($PROFILE)..."
-cargo build --manifest-path "$REPO_DIR/Cargo.toml" "${CARGO_FLAGS[@]}"
+if [[ "$CARGO_PROFILE" == "dev" ]]; then
+  cargo build "${CARGO_CONFIG_ARGS[@]}" --manifest-path "$REPO_DIR/Cargo.toml" --profile "$CARGO_PROFILE"
+else
+  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+    cargo build "${CARGO_CONFIG_ARGS[@]}" --manifest-path "$REPO_DIR/Cargo.toml" --profile "$CARGO_PROFILE"
+fi
 
 LIB_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/plugged-in-desktop"
 mkdir -p "$BIN_DIR"
