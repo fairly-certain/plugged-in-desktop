@@ -1224,15 +1224,19 @@ impl RuneVideoBridge {
         frame: &VideoFrame,
         pb: &plugged_in_media::apple::MacPixelBuffer,
     ) -> Result<SurfacePushResult, MacZeroCopyError> {
-        // SAFETY: `pb.raw_pixel_buffer()` is a live `CVPixelBufferRef` produced by VideoToolbox
-        // (callers must not mutate the buffer after handing it to `push_frame`);
-        // `PixelBuffer::from_raw` retains it for Rune's GPU lifetime.
         #[expect(
             unsafe_code,
             reason = "isolated macOS CoreVideo FFI boundary retaining a live CVPixelBufferRef"
         )]
-        let rune_pb = unsafe {
-            rune_media_surface::native_surface::macos::PixelBuffer::from_raw(pb.raw_pixel_buffer())
+        let rune_pb = {
+            // SAFETY: `pb.raw_pixel_buffer()` is a live `CVPixelBufferRef` produced by VideoToolbox
+            // (callers must not mutate the buffer after handing it to `push_frame`);
+            // `PixelBuffer::from_raw` retains it for Rune's GPU lifetime.
+            unsafe {
+                rune_media_surface::native_surface::macos::PixelBuffer::from_raw(
+                    pb.raw_pixel_buffer(),
+                )
+            }
         }
         .map_err(MacZeroCopyError::InvalidBacking)?
         // Attach explicit ColorInfo for both NV12 and P010: prevents untagged <= 576p frames from
@@ -3685,15 +3689,17 @@ mod tests {
         ] {
             let pb = MacPixelBuffer::new_nv12(64, 32, matrix).expect("allocate NV12 IOSurface");
             assert!(pb.has_iosurface());
-            // SAFETY: `pb` is a live, immutable CVPixelBuffer owned by this test.
             #[expect(
                 unsafe_code,
                 reason = "macOS test verifying raw CVPixelBuffer ColorInfo wrapping"
             )]
-            let raw_pb = unsafe {
-                rune_media_surface::native_surface::macos::PixelBuffer::from_raw(
-                    pb.raw_pixel_buffer(),
-                )
+            let raw_pb = {
+                // SAFETY: `pb` is a live, immutable CVPixelBuffer owned by this test.
+                unsafe {
+                    rune_media_surface::native_surface::macos::PixelBuffer::from_raw(
+                        pb.raw_pixel_buffer(),
+                    )
+                }
             }
             .expect("wrap raw NV12 CVPixelBuffer");
             assert_eq!(raw_pb.format().expect("raw format"), expected_fmt);
