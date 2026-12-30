@@ -1,0 +1,90 @@
+# Verified operational invariants for `plugged-in-desktop`, consumed locally by Offcut.
+
+[[artifacts]]
+ecosystem = "repo"
+name = "plugged-in-desktop"
+version = "local"
+knowledge_class = "private-org"
+
+[[notes]]
+target = "repo:plugged-in-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "clippy.toml bans std::thread::sleep, std::thread::spawn, and std::process::Command::new in production code (allow-unwrap-in-tests = true)."
+fix = "Use Condvar/channel wait_timeout, named Builder threads with stop/join, and bounded subprocess helpers; annotate true homes with #[expect(clippy::disallowed_methods, reason = \"home(...): ...\")]."
+path_globs = ["clippy.toml", "src/**", "crates/**"]
+error_regex = "clippy::disallowed[_-]methods"
+trust = "human-authored"
+
+[[notes]]
+target = "repo:plugged-in-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Never reassign any *_guard RAII field (e.g. handle._poll_guard = ...); dropping the previous guard immediately trips the shared shutdown latch and fails ast-grep no-poll-guard-overwrite."
+fix = "Construct SessionHandle::_poll_guard and other #[must_use] *_guard fields once with the shared stop latch."
+error_needle = "no-poll-guard-overwrite"
+path_globs = ["src/**", "crates/**", "lint/ast-grep/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:plugged-in-desktop@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Default to handle.update_if(...) so steady-state ticks skip view() rebuilds; ast-grep no-unconditional-ui-update enforces this in receiver.rs and screen_viewer_host.rs."
+fix = "Return true from update_if only on rendered change, or add // ast-grep-ignore: no-unconditional-ui-update -- <why>."
+error_needle = "no-unconditional-ui-update"
+path_globs = ["src/receiver.rs", "src/receiver/**", "src/ui.rs", "lint/ast-grep/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:plugged-in-desktop@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Gate telemetry, HUD, and waterfall rebuilds on rendered visibility (!immersive_fullscreen && st.show_hud / st.waterfall.visible on the Viewer tab) so hidden ticks cause zero view() rebuilds."
+fix = "Skip HUD and waterfall state updates when hidden or in immersive fullscreen."
+path_globs = ["src/link_hud.rs", "src/receiver.rs", "src/receiver/**", "src/ui.rs", "src/state.rs"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:plugged-in-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Keep every fairly-certain/plugged-in, io-fabric, and rune git dependency pinned to one exact 40-char SHA matching Cargo.lock, with no [patch.crates-io] overrides."
+fix = "Update pins across all workspace manifests together and run python3 scripts/check-pins.py && python3 scripts/check-codesign.py."
+path_globs = ["Cargo.toml", "Cargo.lock", "crates/*/Cargo.toml", "scripts/check-pins.py", "scripts/check-codesign.py"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:plugged-in-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Never hard-clamp negotiated receiver max_fps to 60 on seat offers or harness paths; 1..=120 is supported (120 advertised) to preserve macOS 120 Hz ProMotion cadence."
+fix = "Allow max_fps 1..=120 and preserve CAFrameRateRange (present_call_to_vsync max <= 8.5 ms)."
+path_globs = ["src/main.rs", "src/receiver.rs", "src/receiver/**", "src/capture.rs", "src/state.rs"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:plugged-in-desktop@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "On macOS zero-copy NV12/P010 paths, validate CVPixelBuffer format family and dimensions before falling back, pass .with_color(color_info_for_frame(frame)), and keep push_bytes_with_recycler."
+fix = "Keep format/range/size checks, .with_color(...), and pooled recycler fallbacks in plugged-in-desktop-surface."
+path_globs = ["crates/plugged-in-desktop-surface/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:plugged-in-desktop@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Prefix stock-Cargo commands with env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR, set RUST_MIN_STACK=8388608 on Linux, and gate macOS-only RT tap helpers cleanly for zero warnings."
+fix = "Use RUSTUP_TOOLCHAIN=ohm make check locally or match DIST_CARGO_ENV in Makefile for stock Cargo; isolate CARGO_TARGET_DIR per agent."
+path_globs = ["Makefile", "Cargo.toml", "src/**"]
+trust = "human-authored"
