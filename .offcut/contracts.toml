@@ -11,9 +11,9 @@ target = "repo:plugged-in-desktop@local"
 kind = "repo_override"
 severity = 3
 knowledge_class = "private-org"
-fact = "clippy.toml bans std::thread::sleep, std::thread::spawn, and std::process::Command::new in production code (allow-unwrap-in-tests = true)."
-fix = "Use Condvar/channel wait_timeout, named Builder threads with stop/join, and bounded subprocess helpers; annotate true homes with #[expect(clippy::disallowed_methods, reason = \"home(...): ...\")]."
-path_globs = ["clippy.toml", "src/**", "crates/**"]
+fact = "clippy.toml bans std::thread::sleep, std::thread::spawn, and std::process::Command::new in production code (allow-unwrap/expect-in-tests = true); bash lint/planted/check.sh proves every entry fires."
+fix = "Use Condvar/channel wait_timeout, named Builder threads with stop/join, and bounded subprocess helpers in canonical owners (receiver/capture/io-fabric bridge); annotate true homes with #[expect(clippy::disallowed_methods, reason = \"home(...): ...\")]."
+path_globs = ["clippy.toml", "lint/planted/**", "src/**", "crates/**"]
 error_regex = "clippy::disallowed[_-]methods"
 trust = "human-authored"
 
