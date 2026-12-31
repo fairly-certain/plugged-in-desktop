@@ -14,6 +14,7 @@ use plugged_in_protocol::{
     RELAYED_MAX_FPS, RelayFallbackPolicy, StressDirective, StressPreset,
     is_capped_recovery_relayed,
 };
+use plugged_in_session::stress::WATERFALL_CAPACITY;
 use plugged_in_session::telemetry::TraceEvent;
 use plugged_in_session::{
     FlightBundleInput, SessionTransportKind, StressController, StressSnapshot, StressStage,
@@ -36,6 +37,17 @@ const CAP_KBPS_EPSILON: u32 = 50;
 const CAP_FPS_EPSILON: f32 = 0.05;
 /// Relay fallback policy this viewer runs (Locked Decision 3 default).
 const RELAY_POLICY: RelayFallbackPolicy = RelayFallbackPolicy::CappedRecovery;
+/// Fixed banner text while capped. Kept as a `'static` literal so painting the banner does not
+/// allocate a `String` on every frame; the values match [`CAPPED_RECOVERY_MAX_MBPS`] /
+/// [`CAPPED_RECOVERY_MAX_FPS`].
+const CAP_BANNER_TEXT: &str = "Relayed · Low-Bandwidth: media is relayed and capped at 1.5 Mbps / 30 fps until a direct path is back.";
+/// Stack scratch capacity for RTT percentiles: the recorder's full 60 s ring, so even a
+/// full-window summary needs no heap allocation.
+const RTT_SCRATCH_CAPACITY: usize = WATERFALL_CAPACITY;
+/// Samples kept in the HUD's local view ring. The 10 Hz gate allows at most
+/// `WATERFALL_VIEW_WINDOW_US / 100 ms + 1 = 51` samples in the 5 s window, which is
+/// [`WATERFALL_VIEW_BINS`] plus one boundary sample.
+const VIEW_RING_CAPACITY: usize = WATERFALL_VIEW_BINS + 1;
 
 /// Live media route: carrier tier, canonical network path, and whether `CappedRecovery`
 /// (`Relayed · Low-Bandwidth`) is active.
@@ -98,12 +110,12 @@ impl LinkRoute {
     /// Banner text shown on the viewer while capped, `None` otherwise: what the cap is, and
     /// that it lifts by itself.
     #[must_use]
-    pub(crate) fn cap_banner(&self) -> Option<String> {
-        self.is_capped_recovery().then(|| {
-            format!(
-                "{RELAYED_LOW_BANDWIDTH_LABEL}: media is relayed and capped at {CAPPED_RECOVERY_MAX_MBPS:.1} Mbps / {CAPPED_RECOVERY_MAX_FPS:.0} fps until a direct path is back."
-            )
-        })
+    pub(crate) const fn cap_banner(&self) -> Option<&'static str> {
+        if self.relayed_low_bandwidth {
+            Some(CAP_BANNER_TEXT)
+        } else {
+            None
+        }
     }
 
     /// Pill text shown while capped, `None` otherwise.
@@ -226,11 +238,49 @@ impl FlightBundleSnapshot {
     }
 }
 
+/// Small local mirror of the last visible-window samples so the 10 Hz HUD does not copy the
+/// full 60 s recorder ring on every paint tick.
+#[derive(Debug)]
+struct ViewRing {
+    buf: [WaterfallSnapshot; VIEW_RING_CAPACITY],
+    head: usize,
+    len: usize,
+}
+
+impl Default for ViewRing {
+    fn default() -> Self {
+        Self {
+            buf: [WaterfallSnapshot::default(); VIEW_RING_CAPACITY],
+            head: 0,
+            len: 0,
+        }
+    }
+}
+
+impl ViewRing {
+    fn push(&mut self, sample: WaterfallSnapshot) {
+        if self.len < VIEW_RING_CAPACITY {
+            let idx = (self.head + self.len) % VIEW_RING_CAPACITY;
+            self.buf[idx] = sample;
+            self.len += 1;
+        } else {
+            self.buf[self.head] = sample;
+            self.head = (self.head + 1) % VIEW_RING_CAPACITY;
+        }
+    }
+
+    fn get(&self, offset: usize) -> WaterfallSnapshot {
+        self.buf[(self.head + offset) % VIEW_RING_CAPACITY]
+    }
+}
+
 /// Toggleable 10 Hz waterfall diagnostics and stress HUD.
 #[derive(Debug)]
 pub(crate) struct WaterfallHud {
     pub(crate) visible: bool,
     recorder: WaterfallRecorder,
+    /// Last [`VIEW_RING_CAPACITY`] recorded samples, oldest first, for cheap view sampling.
+    view_ring: ViewRing,
     /// Local mirror of the stress run (the host applies the `STRS` directive itself).
     stress: Arc<StressController>,
 }
@@ -240,6 +290,7 @@ impl Default for WaterfallHud {
         Self {
             visible: false,
             recorder: WaterfallRecorder::default(),
+            view_ring: ViewRing::default(),
             stress: StressController::new_shared(),
         }
     }
@@ -255,21 +306,34 @@ impl WaterfallHud {
     pub(crate) fn record(&mut self, mut sample: WaterfallSnapshot) -> bool {
         self.stress.tick(sample.ts_us);
         sample.active_stress_stage = self.stress_stage();
-        self.recorder.record(sample)
+        let stored = self.recorder.record(sample);
+        if stored {
+            self.view_ring.push(sample);
+        }
+        stored
     }
 
     /// The last [`WATERFALL_VIEW_BINS`] samples within [`WATERFALL_VIEW_WINDOW_US`] of the
     /// newest sample, oldest first.
     #[must_use]
     pub(crate) fn samples(&self) -> Vec<WaterfallSnapshot> {
-        let mut all = self.recorder.to_vec();
-        if let Some(latest_ts) = all.last().map(|s| s.ts_us) {
-            let cutoff = latest_ts.saturating_sub(WATERFALL_VIEW_WINDOW_US);
-            all.retain(|s| s.ts_us >= cutoff);
+        let len = self.view_ring.len;
+        if len == 0 {
+            return Vec::new();
         }
-        let skip = all.len().saturating_sub(WATERFALL_VIEW_BINS);
-        all.drain(..skip);
-        all
+        let latest_ts = self.view_ring.get(len - 1).ts_us;
+        let cutoff = latest_ts.saturating_sub(WATERFALL_VIEW_WINDOW_US);
+        let mut start = 0;
+        while start < len && self.view_ring.get(start).ts_us < cutoff {
+            start += 1;
+        }
+        let start = start.max(len.saturating_sub(WATERFALL_VIEW_BINS));
+        let out_len = len - start;
+        let mut out = Vec::with_capacity(out_len);
+        for offset in start..len {
+            out.push(self.view_ring.get(offset));
+        }
+        out
     }
 
     #[cfg(test)]
@@ -290,27 +354,50 @@ impl WaterfallHud {
         if n == 0 {
             return WaterfallSummary::default();
         }
-        let mut rtts: Vec<u32> = samples
-            .iter()
-            .map(|s| s.wire_rtt_us)
-            .filter(|&us| us > 0)
-            .collect();
-        rtts.sort_unstable();
-        let pct = |q: f64| -> Option<f64> {
-            let idx = (rtts.len().checked_sub(1)? as f64 * q).round() as usize;
-            Some(f64::from(rtts[idx]) / 1000.0)
+        let mut fps_sum = 0.0_f64;
+        let mut bitrate_peak_mbps = 0.0_f64;
+        let mut cap_breaches = 0_usize;
+        let mut idle_bins = 0_usize;
+        let mut rtt_scratch = [0_u32; RTT_SCRATCH_CAPACITY];
+        let mut rtt_len = 0_usize;
+        let mut rtt_heap: Vec<u32> = Vec::new();
+        for sample in samples {
+            fps_sum += f64::from(sample.fps);
+            let mbps = f64::from(sample.bitrate_kbps) / 1000.0;
+            if mbps > bitrate_peak_mbps {
+                bitrate_peak_mbps = mbps;
+            }
+            if breaches_cap(sample) {
+                cap_breaches += 1;
+            }
+            if sample.bitrate_kbps == 0 {
+                idle_bins += 1;
+            }
+            if sample.wire_rtt_us > 0 {
+                if rtt_len < RTT_SCRATCH_CAPACITY {
+                    rtt_scratch[rtt_len] = sample.wire_rtt_us;
+                    rtt_len += 1;
+                } else {
+                    if rtt_heap.is_empty() {
+                        rtt_heap.extend_from_slice(&rtt_scratch[..rtt_len]);
+                    }
+                    rtt_heap.push(sample.wire_rtt_us);
+                }
+            }
+        }
+        let (rtt_p50_ms, rtt_p99_ms) = if rtt_heap.is_empty() {
+            select_rtt_percentiles(&mut rtt_scratch[..rtt_len])
+        } else {
+            select_rtt_percentiles(&mut rtt_heap)
         };
         WaterfallSummary {
             samples: n,
-            fps_mean: samples.iter().map(|s| f64::from(s.fps)).sum::<f64>() / n as f64,
-            bitrate_peak_mbps: samples
-                .iter()
-                .map(|s| f64::from(s.bitrate_kbps) / 1000.0)
-                .fold(0.0, f64::max),
-            rtt_p50_ms: pct(0.50),
-            rtt_p99_ms: pct(0.99),
-            cap_breaches: samples.iter().filter(|s| breaches_cap(s)).count(),
-            idle_bins: samples.iter().filter(|s| s.bitrate_kbps == 0).count(),
+            fps_mean: fps_sum / n as f64,
+            bitrate_peak_mbps,
+            rtt_p50_ms,
+            rtt_p99_ms,
+            cap_breaches,
+            idle_bins,
         }
     }
 
@@ -354,6 +441,29 @@ impl WaterfallHud {
             last_present_ms: None,
         }
     }
+}
+
+/// Returns `(p50, p99)` in ms without fully sorting: only the two order statistics are
+/// selected in linear time via `select_nth_unstable`. Uses the same `(len - 1) * q` rounded
+/// index as the previous sorted implementation.
+fn select_rtt_percentiles(rtts: &mut [u32]) -> (Option<f64>, Option<f64>) {
+    let len = rtts.len();
+    if len == 0 {
+        return (None, None);
+    }
+    let last = (len - 1) as f64;
+    let p50_idx = (last * 0.50).round() as usize;
+    let p99_idx = (last * 0.99).round() as usize;
+    // `p99_idx >= p50_idx` for every `len >= 1`.
+    let (_, p99, _) = rtts.select_nth_unstable(p99_idx);
+    let p99 = *p99;
+    let p50 = if p50_idx == p99_idx {
+        p99
+    } else {
+        let (_, p50, _) = rtts[..p99_idx].select_nth_unstable(p50_idx);
+        *p50
+    };
+    (Some(f64::from(p50) / 1000.0), Some(f64::from(p99) / 1000.0))
 }
 
 /// Tri-state operator answer keeping unknown states explicit rather than defaulting to false.
@@ -813,6 +923,147 @@ mod tests {
         assert_eq!(v["carrier_tier"]["capped_recovery"], true);
         assert_eq!(v["waterfall"].as_array().map(Vec::len), Some(20));
         assert_eq!(v["metrics"]["relayed_low_bandwidth_samples"], 20);
+    }
+
+    /// Reference implementation of the pre-optimisation summary (full sort + heap `Vec`).
+    fn legacy_summarise(samples: &[WaterfallSnapshot]) -> WaterfallSummary {
+        let n = samples.len();
+        if n == 0 {
+            return WaterfallSummary::default();
+        }
+        let mut rtts: Vec<u32> = samples
+            .iter()
+            .map(|s| s.wire_rtt_us)
+            .filter(|&us| us > 0)
+            .collect();
+        rtts.sort_unstable();
+        let pct = |q: f64| -> Option<f64> {
+            let idx = (rtts.len().checked_sub(1)? as f64 * q).round() as usize;
+            Some(f64::from(rtts[idx]) / 1000.0)
+        };
+        WaterfallSummary {
+            samples: n,
+            fps_mean: samples.iter().map(|s| f64::from(s.fps)).sum::<f64>() / n as f64,
+            bitrate_peak_mbps: samples
+                .iter()
+                .map(|s| f64::from(s.bitrate_kbps) / 1000.0)
+                .fold(0.0, f64::max),
+            rtt_p50_ms: pct(0.50),
+            rtt_p99_ms: pct(0.99),
+            cap_breaches: samples.iter().filter(|s| breaches_cap(s)).count(),
+            idle_bins: samples.iter().filter(|s| s.bitrate_kbps == 0).count(),
+        }
+    }
+
+    fn assert_summary_matches_legacy(samples: &[WaterfallSnapshot]) {
+        let optimised = WaterfallHud::summarise(samples);
+        let legacy = legacy_summarise(samples);
+        assert_eq!(optimised.samples, legacy.samples);
+        assert_eq!(optimised.fps_mean, legacy.fps_mean);
+        assert_eq!(optimised.bitrate_peak_mbps, legacy.bitrate_peak_mbps);
+        assert_eq!(optimised.rtt_p50_ms, legacy.rtt_p50_ms);
+        assert_eq!(optimised.rtt_p99_ms, legacy.rtt_p99_ms);
+        assert_eq!(optimised.cap_breaches, legacy.cap_breaches);
+        assert_eq!(optimised.idle_bins, legacy.idle_bins);
+    }
+
+    #[test]
+    fn summary_matches_legacy_on_empty_single_and_unsorted_samples() {
+        assert_summary_matches_legacy(&[]);
+        assert_summary_matches_legacy(&[sample(0, 0, 0.0, false)]);
+        assert_summary_matches_legacy(&[sample(0, 1000, 60.0, false)]);
+
+        // Unsorted RTTs, mixed idle/breach flags, and duplicate values.
+        let mut samples = Vec::new();
+        let rtts_us = [7000u32, 500, 0, 3200, 1200, 9900, 1200, 40000, 0, 2500];
+        for (i, &rtt) in rtts_us.iter().enumerate() {
+            let mut s = sample(
+                i as u64 * 100,
+                (i as u32 * 700) % 2500,
+                (i % 4) as f32 * 15.0,
+                i % 2 == 0,
+            );
+            s.wire_rtt_us = rtt;
+            samples.push(s);
+        }
+        assert_summary_matches_legacy(&samples);
+        let summary = WaterfallHud::summarise(&samples);
+        assert!(summary.rtt_p50_ms.is_some());
+        assert!(summary.rtt_p99_ms >= summary.rtt_p50_ms);
+    }
+
+    #[test]
+    fn summary_matches_legacy_on_full_window_and_heap_fallback() {
+        // Full 50-bin HUD window with unsorted RTTs.
+        let window: Vec<WaterfallSnapshot> = (0..WATERFALL_VIEW_BINS as u64)
+            .map(|i| {
+                let mut s = sample(
+                    i * 100,
+                    (i as u32 * 37) % 4000,
+                    (i % 7) as f32 * 10.0,
+                    i % 3 == 0,
+                );
+                s.wire_rtt_us = ((i as u32 * 977) % 25_000) + 1;
+                s
+            })
+            .collect();
+        assert_summary_matches_legacy(&window);
+
+        // Full 60 s recorder capacity plus overflow past the stack scratch array.
+        let full: Vec<WaterfallSnapshot> = (0..(RTT_SCRATCH_CAPACITY + 17) as u64)
+            .map(|i| {
+                let mut s = sample(
+                    i * 100,
+                    (i as u32 * 53) % 5000,
+                    (i % 5) as f32 * 12.0,
+                    i % 4 == 0,
+                );
+                s.wire_rtt_us = if i % 11 == 0 {
+                    0
+                } else {
+                    ((i as u32 * 7919) % 80_000) + 1
+                };
+                s
+            })
+            .collect();
+        assert_summary_matches_legacy(&full);
+
+        // All-zero RTTs still yield no percentile.
+        let zero_rtt: Vec<WaterfallSnapshot> = (0..WATERFALL_VIEW_BINS as u64)
+            .map(|i| {
+                let mut s = sample(i * 100, 500, 30.0, false);
+                s.wire_rtt_us = 0;
+                s
+            })
+            .collect();
+        assert_summary_matches_legacy(&zero_rtt);
+        assert_eq!(WaterfallHud::summarise(&zero_rtt).rtt_p50_ms, None);
+    }
+
+    #[test]
+    fn view_ring_samples_match_full_recorder_filter() {
+        let mut hud = WaterfallHud::default();
+        // Irregular spacing plus a long run beyond the 50-bin view and the 51-slot ring.
+        let mut ts_ms = 0_u64;
+        for i in 0..120_u64 {
+            hud.record(sample(ts_ms, 1000 + i as u32, 30.0, i % 2 == 0));
+            ts_ms += if i % 9 == 0 { 1000 } else { 100 };
+        }
+        // 1 Hz background samples still obey the 5 s window, not 50 bins.
+        let mut slow = WaterfallHud::default();
+        for s in 0..20_u64 {
+            slow.record(sample(s * 1000, 1000, 30.0, false));
+        }
+        for h in [&hud, &slow] {
+            let mut expected = h.recorder.to_vec();
+            if let Some(latest_ts) = expected.last().map(|s| s.ts_us) {
+                let cutoff = latest_ts.saturating_sub(WATERFALL_VIEW_WINDOW_US);
+                expected.retain(|s| s.ts_us >= cutoff);
+            }
+            let skip = expected.len().saturating_sub(WATERFALL_VIEW_BINS);
+            expected.drain(..skip);
+            assert_eq!(h.samples(), expected);
+        }
     }
 
     #[test]

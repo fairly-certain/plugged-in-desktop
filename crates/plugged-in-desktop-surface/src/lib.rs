@@ -17,7 +17,10 @@ pub mod capture;
 mod convert;
 pub mod cursor;
 pub mod geometry;
+pub mod keymap;
+pub mod push_errors;
 pub mod recovery;
+pub mod rune_trace;
 pub mod wheel;
 
 use std::sync::atomic::{AtomicU64, Ordering};

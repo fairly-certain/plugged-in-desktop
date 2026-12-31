@@ -2571,8 +2571,12 @@ name = "plugged-in-desktop-surface"
 version = "0.2.0"
 dependencies = [
  "plugged-in-media",
+ "plugged-in-protocol",
  "plugged-in-wgpu",
+ "rune",
  "rune-media-surface",
+ "rune-perf-monitor",
+ "serde_json",
  "tokio",
 ]
 

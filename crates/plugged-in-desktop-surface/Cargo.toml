@@ -8,10 +8,14 @@ description = "Isolated zero-copy VideoFrame & plugged-in-wgpu::Nv12Renderer bri
 
 [dependencies]
 plugged-in-media = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "af0a6d3cb0061702021820f7a835113f32e43800" }
+plugged-in-protocol = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "af0a6d3cb0061702021820f7a835113f32e43800" }
 plugged-in-wgpu = { git = "https://github.com/fairly-certain/plugged-in.git", rev = "af0a6d3cb0061702021820f7a835113f32e43800" }
+rune = { git = "https://github.com/fairly-certain/rune.git", rev = "d9c629c66866426ab648b6879f629832bda90752", default-features = false }
 rune-media-surface = { git = "https://github.com/fairly-certain/rune.git", rev = "d9c629c66866426ab648b6879f629832bda90752", default-features = false, features = ["metal-backend"] }
+rune-perf-monitor = { git = "https://github.com/fairly-certain/rune.git", rev = "d9c629c66866426ab648b6879f629832bda90752" }
 
 [dev-dependencies]
+serde_json = "1"
 tokio = { version = "1", features = ["rt"] }
 
 # Isolated FFI boundary: keeps `unsafe_code = "deny"` (instead of workspace `forbid`) while
