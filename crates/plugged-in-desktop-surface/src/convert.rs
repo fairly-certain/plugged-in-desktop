@@ -170,6 +170,10 @@ impl ConvertPool {
 fn spawn_convert_worker(index: usize) -> Option<ConvertWorker> {
     let (work_tx, work_rx) = mpsc::sync_channel::<StripeWork>(1);
     let (done_tx, done_rx) = mpsc::sync_channel::<StripeResult>(1);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(convert::spawn_convert_worker): `pi-yuv-convert-N` stripe worker lives as long as its work channel; the JoinHandle is dropped and the worker exits when `work_tx` closes"
+    )]
     let spawned = std::thread::Builder::new()
         .name(format!("pi-yuv-convert-{index}"))
         .spawn(move || {

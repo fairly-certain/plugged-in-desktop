@@ -1,6 +1,6 @@
 # Plugged-In Desktop (Rune) — macOS & Linux client.
 
-.PHONY: run build check pins scripts-test fmt codesign ast-grep clippy test hooks qa-remote install install-release install-dev open clean
+.PHONY: run build check pins scripts-test fmt codesign path-deps lint-scopes ast-grep lint-planted deny clippy test hooks qa-remote install install-release install-dev open clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -8,7 +8,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for
 # pure local development goals. Stock Rust, empty goals, build/install/install-release/codesign/
 # qa-remote/hooks/open/clean, and mixed invocations are left untouched.
-OHM_DEV_GOALS := run check pins scripts-test fmt ast-grep clippy test install-dev
+OHM_DEV_GOALS := run check pins scripts-test fmt path-deps lint-scopes ast-grep lint-planted deny clippy test install-dev
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -65,10 +65,30 @@ test:
 codesign:
 	python3 scripts/check-codesign.py
 
-ast-grep:
+ast-grep: lint-scopes
 	bash scripts/ast-grep.sh
 
-check: pins scripts-test fmt codesign ast-grep clippy test
+# Every ast-grep rule's `files:` scope matches a tracked file and every rule has one test file.
+lint-scopes:
+	python3 scripts/check-lint-scopes.py --self-test
+	python3 scripts/check-lint-scopes.py
+
+# No Cargo path dependency or file:// git source may leave the checkout.
+path-deps:
+	python3 scripts/check-path-deps.py --self-test
+	python3 scripts/check-path-deps.py
+
+# Proof that every clippy.toml disallowed-methods path actually fires.
+lint-planted:
+	bash lint/planted/check.sh
+
+# Licences, advisories, bans and git sources (install with `cargo install cargo-deny`).
+# `--deny advisory-not-detected --deny unnecessary-skip` turns a stale `ignore`/`skip` entry in
+# deny.toml (an advisory that no longer applies) into a failure instead of a silent no-op.
+deny:
+	cargo deny check --deny advisory-not-detected --deny unnecessary-skip
+
+check: pins scripts-test fmt codesign path-deps ast-grep lint-planted deny clippy test
 
 hooks:
 	@current="$$(git config --get core.hooksPath || true)"; \

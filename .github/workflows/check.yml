@@ -103,6 +103,10 @@ jobs:
         run: python3 scripts/check-pins.py
       - name: Verify macOS codesign contract
         run: python3 scripts/check-codesign.py
+      - name: Verify no out-of-checkout path dependencies
+        run: python3 scripts/check-path-deps.py
+      - name: Verify ast-grep rule scopes and test parity
+        run: python3 scripts/check-lint-scopes.py
       - name: Install uv for script tests
         uses: astral-sh/setup-uv@v6
       - name: Run Python script test suites
@@ -117,6 +121,17 @@ jobs:
         run: |
           npm install -g @ast-grep/cli@0.51.4
           bash scripts/ast-grep.sh
+      - uses: dtolnay/rust-toolchain@d5e4d57b030548f435d0befec15ff413a2c60eff # 1.100.0
+        with:
+          components: clippy
+      - name: Prove every clippy.toml ban fires (planted)
+        run: bash lint/planted/check.sh
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Check licences, advisories, bans and git sources
+        run: cargo deny check --deny advisory-not-detected --deny unnecessary-skip
 
   linux-check:
     if: needs.guards.outputs.code == 'true'

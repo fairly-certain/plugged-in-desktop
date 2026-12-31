@@ -171,9 +171,15 @@ impl FocusSync {
             .peer_daemon_id
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map_or_else(|| target.peer_label.to_owned(), str::to_owned);
-        let transition = (target.focus_remote, peer_key);
-        if !force && self.last.as_ref() == Some(&transition) {
+            .unwrap_or(target.peer_label);
+        // Compare the borrowed transition before allocating: steady-state ticks are the common
+        // case and must not build a throwaway `String` per seat update.
+        let unchanged = !force
+            && self
+                .last
+                .as_ref()
+                .is_some_and(|(remote, key)| *remote == target.focus_remote && key == peer_key);
+        if unchanged {
             return None;
         }
         let status = status?;
@@ -184,7 +190,7 @@ impl FocusSync {
             target.peer_daemon_id,
         )?;
         let was_unsynced = self.last.is_none();
-        self.last = Some(transition);
+        self.last = Some((target.focus_remote, peer_key.to_owned()));
         // Only suppress a redundant RPC on initial sync when no prior FocusPeer could be in flight.
         if !force && was_unsynced && status.focused_peer == peer_id {
             return None;
@@ -514,6 +520,42 @@ mod tests {
             sync.sync(true, Some(local_target), Some(&stale), false),
             Some(local)
         );
+    }
+
+    #[test]
+    fn focus_sync_steady_state_ticks_return_none_and_keep_cache() {
+        let status = make_status("local", vec![make_peer("mac", None, None)], Vec::new());
+        let mut sync = FocusSync::default();
+        let first = sync.sync(
+            true,
+            Some(FocusSyncTarget {
+                focus_remote: true,
+                peer_label: "mac",
+                peer_daemon_id: None,
+            }),
+            Some(&status),
+            false,
+        );
+        assert_eq!(first, Some(PeerId::new("mac").expect("valid peer id")));
+        let cached = sync.last().cloned();
+        assert_eq!(cached, Some((true, "mac".to_owned())));
+
+        // Each later tick builds an equal-but-distinct label buffer. An unchanged transition must
+        // short-circuit on the borrowed key, emit nothing, and leave the cached entry untouched
+        // (a missing status must not disturb it either). Whether that short-circuit stays
+        // allocation-free is measured in `tests/focus_alloc.rs`, which counts heap allocations
+        // through an instrumented global allocator; this test only pins the return values.
+        for _ in 0..64 {
+            let label = String::from("mac");
+            let target = FocusSyncTarget {
+                focus_remote: true,
+                peer_label: label.as_str(),
+                peer_daemon_id: Some("   "),
+            };
+            assert_eq!(sync.sync(true, Some(target), Some(&status), false), None);
+            assert_eq!(sync.sync(true, Some(target), None, false), None);
+        }
+        assert_eq!(sync.last().cloned(), cached);
     }
 
     #[test]

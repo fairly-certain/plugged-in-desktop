@@ -83,6 +83,10 @@ pub(crate) fn spawn(handle: AppHandle<ViewerState>) -> IoFabricWorkerHandle {
     let stop_bg = Arc::clone(&stop);
     let label_bg = socket_label.clone();
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(io_fabric_worker::spawn): `plugged-in-io-fabric` poll loop with an Arc<AtomicBool> stop latch"
+    )]
     let _ = std::thread::Builder::new()
         .name("plugged-in-io-fabric".into())
         .spawn(move || {

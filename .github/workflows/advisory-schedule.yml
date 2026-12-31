@@ -1,0 +1,37 @@
+name: Advisory Sweep (Plugged-In Desktop)
+
+# Daily RustSec sweep over the committed lockfile. The `guards` job in check.yml only sees a
+# new advisory when code changes, so an upstream advisory would otherwise sit unnoticed until
+# the next commit. This runs `cargo deny check advisories bans sources` (no licence re-check)
+# and fails loudly, which notifies the repository watchers. `--deny advisory-not-detected
+# --deny unnecessary-skip` also fails when a deny.toml ignore/skip entry stops matching.
+
+on:
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  advisories:
+    runs-on: coreload-lite-4vcpu-8gb
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - name: Check advisories, bans and git sources
+        run: cargo deny check advisories bans sources --deny advisory-not-detected --deny unnecessary-skip

@@ -117,6 +117,11 @@ pub const fn keycode_to_hid(code: PhysicalKeyCode) -> Option<u8> {
     }
 }
 
+// Ratchet: these two calls only compile while `keycode_to_hid` stays a `const fn`, so a future
+// refactor cannot silently push the HID table back into runtime-only code.
+const _: Option<u8> = keycode_to_hid(PhysicalKeyCode::KeyA);
+const _: Option<u8> = keycode_to_hid(PhysicalKeyCode::F12);
+
 #[cfg(test)]
 mod tests {
     use super::*;

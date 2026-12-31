@@ -1567,6 +1567,10 @@ fn append_disconnect_lease_warning(
 }
 
 impl DisconnectContext {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(state::DisconnectContext::spawn_lease_stop_worker): `plugged-in-disconnect-seat-stop` worker whose join handle the disconnect cleanup owns"
+    )]
     fn spawn_lease_stop_worker(
         &self,
         f: impl FnOnce() + Send + 'static,
@@ -3072,6 +3076,10 @@ impl SessionHandle {
         // dropping it inline (which could leave a decode callback holding the final clone).
         let slot = Arc::new(Mutex::new(Some(viewer)));
         let joiner = Arc::clone(&slot);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(state::retire_viewer): `plugged-in-viewer-retire` joiner keeps the handle until the viewer's threads end"
+        )]
         let spawned = std::thread::Builder::new()
             .name("plugged-in-viewer-retire".into())
             .spawn(move || {
@@ -3464,6 +3472,10 @@ pub(crate) fn make_pinned_viewer_file_drop_sink_with_callbacks(
         let on_status = Arc::clone(&on_status);
         let on_progress = Arc::clone(&on_progress);
         let on_finish = Arc::clone(&on_finish);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(state::make_pinned_viewer_file_drop_sink_with_callbacks): `plugged-in-pifs-outcome` worker drives the current-thread runtime off the drop path"
+        )]
         let spawned = std::thread::Builder::new()
             .name("plugged-in-pifs-outcome".into())
             .spawn(move || {
@@ -4305,6 +4317,10 @@ impl ViewerState {
             session: Some(session),
             ..Self::default()
         };
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(state::live): `plugged-in-perms-init` probe started once at app start"
+        )]
         let _ = std::thread::Builder::new()
             .name("plugged-in-perms-init".into())
             .spawn(move || {

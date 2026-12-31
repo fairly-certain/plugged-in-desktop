@@ -281,6 +281,10 @@ impl RuneScreenShareHost {
                 // Linux DMA-BUF cache asynchronously once the bridge lock becomes available.
                 let bridge = Arc::clone(&self.bridge);
                 let surface_gen = self.surface_gen;
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "home(receiver::clear_dmabuf_cache_if_current): one-shot `pi-dmabuf-clear` thread retires the Linux DMA-BUF cache off teardown"
+                )]
                 let _ = std::thread::Builder::new()
                     .name("pi-dmabuf-clear".into())
                     .spawn(move || {
@@ -1767,6 +1771,10 @@ where
     let mut waiting = 0_u8;
     if let Some(client) = seat_client {
         let done = done.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(receiver::run_exit_teardown): `plugged-in-exit-seat-stop` thread bounded by the exit teardown budget"
+        )]
         let spawned = std::thread::Builder::new()
             .name("plugged-in-exit-seat-stop".into())
             .spawn(move || {
@@ -1789,6 +1797,10 @@ where
     // leaked instead of joined inline.
     let slot = Arc::new(Mutex::new(Some(viewer)));
     let joiner = Arc::clone(&slot);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(receiver::run_exit_teardown): `plugged-in-exit-viewer-join` thread joins the viewer outside its slot"
+    )]
     let spawned = std::thread::Builder::new()
         .name("plugged-in-exit-viewer-join".into())
         .spawn(move || {
@@ -1832,6 +1844,7 @@ fn spawn_seat_poller(
     shutdown: Arc<AtomicBool>,
     poll_stop: Arc<WanHudStop>,
 ) {
+    #[expect(clippy::disallowed_methods, reason = "home(receiver::spawn_seat_poller): `plugged-in-seat-poll` loop with shared shutdown and WanHudStop")]
     let _ = std::thread::Builder::new()
         .name("plugged-in-seat-poll".into())
         .spawn(move || {
@@ -1943,6 +1956,10 @@ fn spawn_harness_wan_hud_ticker(
     shutdown: Arc<AtomicBool>,
     poll_stop: Arc<WanHudStop>,
 ) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(receiver::spawn_harness_wan_hud_ticker): `plugged-in-wan-hud` harness ticker with shared shutdown"
+    )]
     let _ = std::thread::Builder::new()
         .name("plugged-in-wan-hud".into())
         .spawn(move || {
@@ -1985,6 +2002,10 @@ pub(crate) fn spawn_viewer_wan_hud_ticker(
     handle: AppHandle<ViewerState>,
 ) {
     let thread_stop = Arc::clone(&stop);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(receiver::spawn_viewer_wan_hud_ticker): `plugged-in-wan-hud` viewer ticker with ViewerWanHudExitGuard"
+    )]
     let spawned = std::thread::Builder::new()
         .name("plugged-in-wan-hud".into())
         .spawn(move || {
@@ -2067,6 +2088,10 @@ pub(crate) fn spawn_idle_cursor_worker(
     handle: AppHandle<ViewerState>,
 ) {
     let worker = Arc::clone(&schedule);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(receiver::spawn_idle_cursor_worker): `plugged-in-idle-cursor` worker with IdleCursorExitGuard"
+    )]
     let spawned = std::thread::Builder::new()
         .name("plugged-in-idle-cursor".into())
         .spawn(move || {
@@ -2322,6 +2347,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
             telemetry,
         } => {
             let h = handle.clone();
+            #[expect(clippy::disallowed_methods, reason = "home(receiver::dispatch_command): one-shot `plugged-in-flight-bundle` diagnostic bundle writer")]
             let _ = std::thread::Builder::new()
                 .name("plugged-in-flight-bundle".into())
                 .spawn(move || {
@@ -2355,6 +2381,10 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
         SessionCommand::RequestSeatFocus(remote) => {
             let client = seat_client.cloned();
             let h = handle.clone();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "home(receiver::dispatch_command): one-shot `plugged-in-seat-focus` RPC off the UI thread"
+            )]
             let _ = std::thread::Builder::new()
                 .name("plugged-in-seat-focus".into())
                 .spawn(move || {
@@ -2389,6 +2419,10 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
         SessionCommand::StopSeatSession(session_id) => {
             let client = seat_client.cloned();
             let h = handle.clone();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "home(receiver::dispatch_command): one-shot `plugged-in-seat-stop` RPC off the UI thread"
+            )]
             let _ = std::thread::Builder::new()
                 .name("plugged-in-seat-stop".into())
                 .spawn(move || {
@@ -2425,6 +2459,10 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
             let retired_scope = session.retire_pinned_viewer();
             let client = seat_client.cloned();
             let h = handle.clone();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "home(receiver::dispatch_command): one-shot `plugged-in-seat-screen-stop` RPC off the UI thread"
+            )]
             let _ = std::thread::Builder::new()
                 .name("plugged-in-seat-screen-stop".into())
                 .spawn(move || {
@@ -2434,6 +2472,10 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
         SessionCommand::RefreshSeat => {
             let client = seat_client.cloned();
             let h = handle.clone();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "home(receiver::dispatch_command): one-shot `plugged-in-seat-refresh` RPC off the UI thread"
+            )]
             let _ = std::thread::Builder::new()
                 .name("plugged-in-seat-refresh".into())
                 .spawn(move || match client.as_ref().map(SeatClient::status) {
@@ -2485,6 +2527,10 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
             };
             if owner_route {
                 // The signalling owner talks to the agent and the peer: off the UI thread.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "home(receiver::dispatch_command): `plugged-in-viewer-reconnect` worker reporting completion"
+                )]
                 let spawned = std::thread::Builder::new()
                     .name("plugged-in-viewer-reconnect".into())
                     .spawn(move || {
@@ -2507,6 +2553,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
         SessionCommand::RequestPermission(kind) => {
             let client = seat_client.cloned();
             let h = handle.clone();
+            #[expect(clippy::disallowed_methods, reason = "home(receiver::dispatch_command): one-shot `plugged-in-perms-request` RPC off the UI thread")]
             let _ = std::thread::Builder::new()
                 .name("plugged-in-perms-request".into())
                 .spawn(move || {
@@ -2581,6 +2628,7 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
         SessionCommand::RevealAgentInFinder => {
             let client = seat_client.cloned();
             let h = handle.clone();
+            #[expect(clippy::disallowed_methods, reason = "home(receiver::dispatch_command): one-shot `plugged-in-reveal-finder` RPC off the UI thread")]
             let _ = std::thread::Builder::new()
                 .name("plugged-in-reveal-finder".into())
                 .spawn(move || {
@@ -2606,6 +2654,10 @@ pub(crate) fn dispatch_command(session: &SessionHandle, cmd: SessionCommand) {
         }
         SessionCommand::RelaunchApp => {
             let h = handle.clone();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "home(receiver::dispatch_command): one-shot `plugged-in-relaunch` off the UI thread"
+            )]
             let _ = std::thread::Builder::new()
                 .name("plugged-in-relaunch".into())
                 .spawn(move || {

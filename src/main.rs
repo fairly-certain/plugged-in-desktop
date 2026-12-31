@@ -409,7 +409,7 @@ fn run_synthetic_input_workload(
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "home(bench): CLI bench harness settle/duration/flush waits"
+    reason = "home(bench): `plugged-in-input-driver` and `plugged-in-bench-timer` named thread spawns plus their settle/duration/flush sleeps; the timer joins the driver"
 )]
 fn spawn_bench_harness(
     bench_duration: Option<Duration>,

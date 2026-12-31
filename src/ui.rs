@@ -674,6 +674,7 @@ fn top_bar(state: &ViewerState, p: Paint) -> El {
                     Button::new("Share sound")
                         .variant(ButtonVariant::Neutral)
                         .on_press(|s: &mut ViewerState| {
+                            #[expect(clippy::disallowed_methods, reason = "home(ui::top_bar): one-shot `plugged-in-share-sound` worker behind the Share sound button")]
                             if let Err(err) = std::thread::Builder::new()
                                 .name("plugged-in-share-sound".into())
                                 .spawn(|| {

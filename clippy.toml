@@ -8,5 +8,6 @@ allow-expect-in-tests = true
 disallowed-methods = [
     { path = "std::thread::sleep", reason = "use Condvar/channel wait_timeout so background loops wake immediately on stop" },
     { path = "std::thread::spawn", reason = "name the thread via std::thread::Builder::new().name(...) with explicit shutdown/join" },
+    { path = "std::thread::Builder::spawn", reason = "every thread spawn must name its home with #[expect(clippy::disallowed_methods, reason = \"home(...): <purpose>\")] so unnamed or unjoined threads stay visible in review" },
     { path = "std::process::Command::new", reason = "use a bounded subprocess helper with explicit timeout and error check" },
 ]

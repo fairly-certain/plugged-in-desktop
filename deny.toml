@@ -1,0 +1,81 @@
+# cargo-deny over Plugged-In Desktop (aligned with Fairly Certain conventions).
+# Checks licenses, advisories, bans, and sources: `cargo deny check`.
+# CI runs it in the `guards` job; `.github/workflows/advisory-schedule.yml` re-runs the
+# advisory sweep daily so a new RustSec entry fails without waiting for a code change.
+
+[graph]
+# Check every feature, so the opt-in `macos-fast-udp` deps are covered too.
+all-features = true
+
+[advisories]
+# Every advisory is denied: vulnerabilities always, and unmaintained, unsound and yanked
+# crates too. An exception names the advisory and its reason here.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = [
+    # heapless 0.7.17 is the last release that postcard 1.2.0 accepts (`heapless ^0.7`), and
+    # postcard 1.x is what plugged-in-protocol and iroh-relay 1.7 use for wire codecs. The
+    # fixes live in heapless 0.9.4 / postcard 2.x, so these cannot be resolved here.
+    "RUSTSEC-2026-0574", # FindMutView::pop use-after-free
+    "RUSTSEC-2026-0575", # Spsc::peek Relaxed instead of Acquire
+    "RUSTSEC-2026-0576", # IndexMap::truncate inconsistent state
+    "RUSTSEC-2026-0577", # panicking Drop implementation
+    "RUSTSEC-2026-0578", # SortedLinkedList::zeroize inconsistent state
+    "RUSTSEC-2026-0579", # TryFrom<Deque> when full
+    "RUSTSEC-2026-0580", # treiber stack race condition
+    "RUSTSEC-2026-0581", # Deque::make_contiguous broken invariants
+    "RUSTSEC-2026-0582", # IndexMap::insert on u16::MAX-element maps
+    # atomic-polyfill is only reached through the same heapless 0.7.17 -> postcard 1.2.0 edge.
+    "RUSTSEC-2023-0089",
+    # chrono 0.4.46 arrives only on the Windows target edge of iroh 1.7.0 -> netwatch 0.20.3
+    # -> wmi 0.18.4. Plugged-In Desktop ships for macOS and Linux only.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained chrono on the Windows-only netwatch 0.20.3 -> wmi 0.18.4 edge in iroh 1.7.0; no macOS/Linux code path" },
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "BSL-1.0",
+    "CC0-1.0",
+]
+confidence-threshold = 0.9
+exceptions = [
+    # Mozilla root certificates as data, pulled by rustls-webpki-roots / iroh 1.7.
+    { crate = "webpki-root-certs", allow = ["CDLA-Permissive-2.0"] },
+    { crate = "webpki-roots", allow = ["CDLA-Permissive-2.0"] },
+    # OSI-approved Unlicense (public-domain dedication) on wasm32-only WebSocket helpers in
+    # iroh-relay 1.7.0's target graph.
+    { crate = "ws_stream_wasm", allow = ["Unlicense"] },
+    { crate = "async_io_stream", allow = ["Unlicense"] },
+    { crate = "pharos", allow = ["Unlicense"] },
+    # Embedded font assets in Rune use SIL Open Font License 1.1 (OSI approved).
+    { crate = "rune-text-fonts", allow = ["OFL-1.1"] },
+]
+
+# The workspace's own crates are `publish = false` and Apache-2.0, and the pinned
+# `fairly-certain/*` git sources are in-tree forks rather than registry releases.
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace members depend on each other by path without a version.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = [
+    "https://github.com/fairly-certain/io-fabric.git",
+    "https://github.com/fairly-certain/plugged-in.git",
+    "https://github.com/fairly-certain/rune.git",
+]

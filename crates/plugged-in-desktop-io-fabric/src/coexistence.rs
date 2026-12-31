@@ -247,6 +247,10 @@ impl ScreenShareAudioCoordinator {
         let active_bg = Arc::clone(&active);
         let stopped_bg = Arc::clone(&stopped);
         let suspended_bg = Arc::clone(&suspended_peer);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(coexistence::with_timings): `io-fabric-audio-coex` worker with a stop flag, dropped with the coordinator"
+        )]
         let worker = std::thread::Builder::new()
             .name("io-fabric-audio-coex".into())
             .spawn(move || {

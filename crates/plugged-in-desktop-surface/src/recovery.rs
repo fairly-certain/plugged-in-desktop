@@ -378,6 +378,10 @@ impl<R: Send + 'static> RendererSlot<R> {
         }
 
         let (send, result) = mpsc::sync_channel(1);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(recovery::acquire): `pi-wgpu-init` worker reports one result through a sync_channel and exits; the JoinHandle is dropped, and the result receiver is kept in `InFlightInit`"
+        )]
         let spawned = std::thread::Builder::new()
             .name("pi-wgpu-init".to_owned())
             .spawn(move || {

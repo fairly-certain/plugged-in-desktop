@@ -31,6 +31,7 @@ use std::time::Duration;
 
 pub fn time_std_thread_sleep() { std::thread::sleep(Duration::ZERO); }
 pub fn spawn_std_thread() { drop(std::thread::spawn(|| {})); }
+pub fn spawn_named_thread() { drop(std::thread::Builder::new().spawn(|| {})); }
 pub fn process_std() { let _ = std::process::Command::new("true"); }
 
 /// A marked site: the expectation is fulfilled, so nothing is reported here.

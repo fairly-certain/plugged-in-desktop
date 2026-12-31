@@ -11,7 +11,7 @@ target = "repo:plugged-in-desktop@local"
 kind = "repo_override"
 severity = 3
 knowledge_class = "private-org"
-fact = "clippy.toml bans std::thread::sleep, std::thread::spawn, and std::process::Command::new in production code (allow-unwrap/expect-in-tests = true); bash lint/planted/check.sh proves every entry fires."
+fact = "clippy.toml bans std::thread::sleep, std::thread::spawn, std::thread::Builder::spawn, and std::process::Command::new in production code (allow-unwrap/expect-in-tests = true); bash lint/planted/check.sh proves every entry fires."
 fix = "Use Condvar/channel wait_timeout, named Builder threads with stop/join, and bounded subprocess helpers in canonical owners (receiver/capture/io-fabric bridge); annotate true homes with #[expect(clippy::disallowed_methods, reason = \"home(...): ...\")]."
 path_globs = ["clippy.toml", "lint/planted/**", "src/**", "crates/**"]
 error_regex = "clippy::disallowed[_-]methods"
@@ -33,7 +33,7 @@ target = "repo:plugged-in-desktop@local"
 kind = "repo_override"
 severity = 2
 knowledge_class = "private-org"
-fact = "Default to handle.update_if(...) so steady-state ticks skip view() rebuilds; ast-grep no-unconditional-ui-update enforces this in receiver.rs and screen_viewer_host.rs."
+fact = "Default to handle.update_if(...) so steady-state ticks skip view() rebuilds; ast-grep no-unconditional-ui-update enforces this across src/receiver.rs, src/receiver/**, and crates/**."
 fix = "Return true from update_if only on rendered change, or add // ast-grep-ignore: no-unconditional-ui-update -- <why>."
 error_needle = "no-unconditional-ui-update"
 path_globs = ["src/receiver.rs", "src/receiver/**", "src/ui.rs", "lint/ast-grep/**"]
@@ -84,7 +84,7 @@ target = "repo:plugged-in-desktop@local"
 kind = "repo_override"
 severity = 2
 knowledge_class = "private-org"
-fact = "Prefix stock-Cargo commands with env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR, set RUST_MIN_STACK=8388608 on Linux, and gate macOS-only RT tap helpers cleanly for zero warnings."
-fix = "Use RUSTUP_TOOLCHAIN=ohm make check locally or match DIST_CARGO_ENV in Makefile for stock Cargo; isolate CARGO_TARGET_DIR per agent."
+fact = "Prefix stock-Cargo commands with env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR (DIST_CARGO_ENV in the Makefile), set RUST_MIN_STACK=8388608 on Linux, and gate macOS-only RT tap helpers cleanly for zero warnings."
+fix = "Use RUSTUP_TOOLCHAIN=ohm make check locally or DIST_CARGO_ENV for stock Cargo; isolate CARGO_TARGET_DIR per agent."
 path_globs = ["Makefile", "Cargo.toml", "src/**"]
 trust = "human-authored"

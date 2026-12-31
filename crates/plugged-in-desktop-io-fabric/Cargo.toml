@@ -15,6 +15,7 @@ rune-theme-opencode = { git = "https://github.com/fairly-certain/rune.git", rev 
 
 [dev-dependencies]
 serde_json = "1"
+stats_alloc = "0.1"
 
 [lints]
 workspace = true
