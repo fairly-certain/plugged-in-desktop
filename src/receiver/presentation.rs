@@ -3,10 +3,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
+pub(crate) use plugged_in_desktop_surface::presentation::PresentationConfirmation;
+use plugged_in_desktop_surface::presentation::{CompletedPresentation, PresentationLedger};
 pub(super) use plugged_in_desktop_surface::push_errors::PushErrorSnapshot;
 use plugged_in_desktop_surface::push_errors::PushErrorTracker;
 
-const LIMIT: usize = 128;
+const LIMIT: usize = plugged_in_desktop_surface::presentation::MAX_PENDING_PRESENTATIONS;
 
 type NotifyFn = Arc<dyn Fn(u32, u64) + Send + Sync>;
 
@@ -37,47 +39,14 @@ impl PendingBind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PresentedFrame {
-    at_us: u64,
-    epoch: u64,
-    present_us: u64,
-    seq: u64,
-}
-
-struct Pending {
-    id: u32,
-    seq: u64,
-    start: Instant,
-    accepted: bool,
-    early: Option<PresentedFrame>,
-    epoch: u64,
-}
-
-/// Session-scoped compositor GPU completion counters and validated submit-to-completion timing,
-/// isolated from prior peers and pre-recovery frame submissions.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct PresentationConfirmation {
-    pub(crate) session_completed: u64,
-    pub(crate) recovery_epoch: u64,
-    pub(crate) recovery_completed: u64,
-    /// Submit-to-GPU-completion duration (µs) of the last validated current-epoch frame (`0` unset).
-    pub(crate) last_present_us: u64,
-}
-
 #[derive(Default)]
 pub(super) struct Presentations {
-    pending: VecDeque<Pending>,
+    ledger: PresentationLedger,
     // A static screen can finish its only draw before spawn returns the session handle.
     awaiting_handle: VecDeque<(u32, u64)>,
     notify: Option<NotifyFn>,
     pub(super) completed: u64,
-    session_completed: u64,
-    recovery_epoch: u64,
-    recovery_completed: u64,
-    last_present_us: u64,
-    next_seq: u64,
-    last_present_seq: u64,
+    last_begun: Option<u32>,
     stopped: bool,
     push_errors: PushErrorTracker,
 }
@@ -102,30 +71,18 @@ impl Presentations {
     }
 
     pub(super) fn disconnect(&mut self) {
-        self.pending.clear();
+        self.ledger.reset_session();
         self.awaiting_handle.clear();
         self.push_errors.clear_session();
-        self.session_completed = 0;
-        self.recovery_epoch = 0;
-        self.recovery_completed = 0;
-        self.last_present_us = 0;
-        self.last_present_seq = 0;
+        self.last_begun = None;
     }
 
     pub(super) fn begin_recovery(&mut self) {
-        self.recovery_epoch = self.recovery_epoch.saturating_add(1);
-        self.recovery_completed = 0;
-        self.last_present_us = 0;
-        self.last_present_seq = 0;
+        self.ledger.begin_recovery();
     }
 
     pub(super) fn confirmation_snapshot(&self) -> PresentationConfirmation {
-        PresentationConfirmation {
-            session_completed: self.session_completed,
-            recovery_epoch: self.recovery_epoch,
-            recovery_completed: self.recovery_completed,
-            last_present_us: self.last_present_us,
-        }
+        self.ledger.confirmation_snapshot()
     }
 
     pub(super) fn stop(&mut self) {
@@ -155,38 +112,23 @@ impl Presentations {
     // until the push succeeds. Do not hold this lock across the renderer call.
     pub(super) fn begin(&mut self, id: u32, warmup: bool, start: Instant) {
         if self.stopped || warmup || id == 0 {
+            self.last_begun = None;
             return;
         }
-        if self.pending.len() == LIMIT {
-            self.pending.pop_front();
-        }
-        self.next_seq = self.next_seq.saturating_add(1);
-        self.pending.push_back(Pending {
-            id,
-            seq: self.next_seq,
-            start,
-            accepted: false,
-            early: None,
-            epoch: self.recovery_epoch,
-        });
+        let epoch = self.ledger.recovery_epoch();
+        self.ledger.begin(id, start, 0, epoch);
+        self.last_begun = Some(id);
     }
 
     pub(super) fn finish(&mut self, success: bool) -> Option<PresentConfirm> {
-        let last = self.pending.back_mut()?;
-        if last.accepted {
+        let id = self.last_begun.take()?;
+        if !success {
+            self.ledger.failed_unaccepted(id);
             return None;
         }
-        if !success {
-            self.pending.pop_back();
-            None
-        } else if let Some(presented) = last.early {
-            let id = last.id;
-            self.pending.pop_back();
-            self.confirm(id, presented)
-        } else {
-            last.accepted = true;
-            None
-        }
+        let presented = self.ledger.accepted(id)?;
+        self.completed = self.ledger.completed();
+        self.deliver(presented)
     }
 
     pub(super) fn complete(
@@ -199,51 +141,24 @@ impl Presentations {
         if self.stopped || completed < drawn {
             return None;
         }
-        // Scan newest-first so steady-state 120 Hz completion is O(1) even when skipped frames
-        // sit at the front of the bounded queue.
-        let index = self
-            .pending
-            .iter()
-            .rposition(|p| p.id == id && drawn >= p.start)?;
-        let present_us = u64::try_from(completed.saturating_duration_since(drawn).as_micros())
-            .unwrap_or(u64::MAX);
-        let presented = PresentedFrame {
-            at_us: at,
-            epoch: self.pending[index].epoch,
-            present_us,
-            seq: self.pending[index].seq,
-        };
-        if self.pending[index].accepted {
-            self.pending.remove(index);
-            self.confirm(id, presented)
-        } else {
-            self.pending[index].early.get_or_insert(presented);
-            None
-        }
+        let presented = self.ledger.complete_with_at_us(id, drawn, completed, at)?;
+        self.completed = self.ledger.completed();
+        self.deliver(presented)
     }
 
-    fn confirm(&mut self, id: u32, presented: PresentedFrame) -> Option<PresentConfirm> {
-        self.completed += 1;
-        self.session_completed = self.session_completed.saturating_add(1);
-        let valid_epoch = presented.epoch == self.recovery_epoch;
-        if self.recovery_epoch > 0 && valid_epoch {
-            self.recovery_completed = self.recovery_completed.saturating_add(1);
-        }
-        if valid_epoch && !self.stopped && presented.seq > self.last_present_seq {
-            self.last_present_seq = presented.seq;
-            self.last_present_us = presented.present_us;
-        }
+    fn deliver(&mut self, presented: CompletedPresentation) -> Option<PresentConfirm> {
         if let Some(notify) = &self.notify {
             Some(PresentConfirm {
                 notify: Arc::clone(notify),
-                frame_id: id,
+                frame_id: presented.id,
                 present_ts_us: presented.at_us,
             })
         } else {
-            if self.awaiting_handle.len() == LIMIT {
+            if self.awaiting_handle.len() >= LIMIT {
                 self.awaiting_handle.pop_front();
             }
-            self.awaiting_handle.push_back((id, presented.at_us));
+            self.awaiting_handle
+                .push_back((presented.id, presented.at_us));
             None
         }
     }
@@ -389,7 +304,7 @@ mod tests {
             frames.begin(id, false, t);
             assert!(frames.finish(true).is_none());
         }
-        assert_eq!(frames.pending.len(), LIMIT);
+        assert_eq!(frames.ledger.pending_len(), LIMIT);
         assert!(frames.complete(1, t, t, 1).is_none());
         assert_eq!(frames.completed, 0);
         for id in (1..=300).rev() {

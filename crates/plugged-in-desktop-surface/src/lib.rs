@@ -18,6 +18,7 @@ mod convert;
 pub mod cursor;
 pub mod geometry;
 pub mod keymap;
+pub mod presentation;
 pub mod push_errors;
 pub mod recovery;
 pub mod rune_trace;
