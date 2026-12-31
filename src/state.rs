@@ -58,7 +58,7 @@ use crate::receiver::{
     ViewerExit, ViewerScope, run_exit_teardown,
 };
 use plugged_in_desktop_io_fabric::{
-    IoFabricAction, IoFabricPanelState, ScreenShareAudioCoordinator, resolve_focus_peer_id,
+    FocusSync, FocusSyncTarget, IoFabricAction, IoFabricPanelState, ScreenShareAudioCoordinator,
 };
 use plugged_in_desktop_surface::geometry::{fit_rect, local_to_stream_norm};
 
@@ -3960,7 +3960,7 @@ pub(crate) struct ViewerState {
     pub(crate) session: Option<SessionHandle>,
     pub(crate) io_fabric: IoFabricPanelState,
     pub(crate) io_fabric_worker: Option<IoFabricWorkerHandle>,
-    pub(crate) io_fabric_last_synced_focus: Option<(bool, String)>,
+    pub(crate) io_fabric_last_synced_focus: FocusSync,
     pub(crate) rune_trace: Option<crate::rune_trace::RuneTraceHandle>,
 }
 
@@ -4053,7 +4053,7 @@ impl Default for ViewerState {
             session: None,
             io_fabric: IoFabricPanelState::default(),
             io_fabric_worker: None,
-            io_fabric_last_synced_focus: None,
+            io_fabric_last_synced_focus: FocusSync::default(),
             rune_trace: None,
         };
         state.sync_cursor_offset();
@@ -5994,42 +5994,31 @@ impl ViewerState {
     /// `follow_mouse_focus` is enabled. Non-blocking and deduplicated via
     /// `io_fabric_last_synced_focus` unless `force` is `true`.
     pub(crate) fn sync_io_fabric_focus_target(&mut self, focus_remote: bool, force: bool) {
-        if !self.io_fabric.follow_mouse_focus {
-            self.io_fabric_last_synced_focus = None;
-            return;
-        }
-        let Some(active) = self.active_seat_session() else {
-            self.io_fabric_last_synced_focus = None;
+        let follow_mouse_focus = self.io_fabric.follow_mouse_focus;
+        let active = self
+            .active_seat_session()
+            .map(|active| (active.peer_label.clone(), active.peer_daemon_id.clone()));
+        let peer_id = match active {
+            Some((peer_label, peer_daemon_id)) => self.io_fabric_last_synced_focus.sync(
+                follow_mouse_focus,
+                Some(FocusSyncTarget {
+                    focus_remote,
+                    peer_label: &peer_label,
+                    peer_daemon_id: peer_daemon_id.as_deref(),
+                }),
+                self.io_fabric.status.as_ref(),
+                force,
+            ),
+            None => self.io_fabric_last_synced_focus.sync(
+                follow_mouse_focus,
+                None,
+                self.io_fabric.status.as_ref(),
+                force,
+            ),
+        };
+        let Some(peer_id) = peer_id else {
             return;
         };
-        let peer_label = active.peer_label.clone();
-        let peer_daemon_id = active.peer_daemon_id.clone();
-        let peer_key = peer_daemon_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map_or_else(|| peer_label.clone(), str::to_owned);
-        let transition = (focus_remote, peer_key);
-        if !force && self.io_fabric_last_synced_focus.as_ref() == Some(&transition) {
-            return;
-        }
-        let Some(status) = self.io_fabric.status.as_ref() else {
-            return;
-        };
-        let Some(peer_id) = resolve_focus_peer_id(
-            status,
-            focus_remote,
-            Some(peer_label.as_str()),
-            peer_daemon_id.as_deref(),
-        ) else {
-            return;
-        };
-        let was_unsynced = self.io_fabric_last_synced_focus.is_none();
-        self.io_fabric_last_synced_focus = Some(transition);
-        // Only suppress a redundant RPC on initial sync when no prior FocusPeer could be in flight.
-        if !force && was_unsynced && status.focused_peer == peer_id {
-            return;
-        }
         if let Some(worker) = &self.io_fabric_worker {
             worker.send(IoFabricAction::FocusPeer(peer_id));
         } else {
@@ -6040,7 +6029,7 @@ impl ViewerState {
 
     pub(crate) fn sync_io_fabric_focus_from_seat(&mut self, force: bool) {
         let Some(focus_remote) = self.active_seat_session().map(|s| s.focus_remote) else {
-            self.io_fabric_last_synced_focus = None;
+            self.io_fabric_last_synced_focus.clear();
             return;
         };
         self.sync_io_fabric_focus_target(focus_remote, force);
@@ -6052,7 +6041,7 @@ impl ViewerState {
                 if self.io_fabric.follow_mouse_focus {
                     self.sync_io_fabric_focus_from_seat(true);
                 } else {
-                    self.io_fabric_last_synced_focus = None;
+                    self.io_fabric_last_synced_focus.clear();
                 }
             }
             return;

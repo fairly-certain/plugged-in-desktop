@@ -1043,17 +1043,19 @@ impl ScreenShareHost for RuneScreenShareHost {
             }
             None => bridge.push_frame(&self.surface, frame),
         };
-        if let Err(err) = &result
-            && err.starts_with(STALE_SURFACE_GENERATION_ERROR)
-        {
-            // A late frame from a viewer that has been replaced. The bridge left the surface
-            // and its own state alone. Drop the frame quietly: it is not a presentation error,
-            // so it adds no error count, drop count, notice or disconnect reason.
-            self.frames().finish(false);
-            return FramePresentation::default();
-        }
+        let stale = matches!(
+            &result,
+            Err(err) if err.starts_with(STALE_SURFACE_GENERATION_ERROR)
+        );
         let (confirm, push_notice, cleared_notice) = {
             let mut frames = self.frames();
+            if stale {
+                // A late frame from a viewer that has been replaced. The bridge left the surface
+                // and its own state alone. Drop the frame quietly: it is not a presentation error,
+                // so it adds no error count, drop count, notice or disconnect reason.
+                frames.finish(false);
+                return FramePresentation::default();
+            }
             let confirm = frames.finish(result.is_ok());
             match &result {
                 Ok(_) => (confirm, None, frames.record_push_success()),
@@ -1389,7 +1391,7 @@ pub(crate) fn apply_seat_descriptor(st: &mut ViewerState, desc: SeatDescriptor) 
         if st.seat_descriptor.take().is_some() {
             changed = true;
         }
-        st.io_fabric_last_synced_focus = None;
+        st.io_fabric_last_synced_focus.clear();
         return changed;
     }
     if !st.seat_agent_connected {

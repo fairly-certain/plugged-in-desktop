@@ -6,9 +6,10 @@
 mod coexistence;
 mod focus;
 mod peer_card;
+mod queue;
 
 pub use coexistence::{ScreenShareAudioCoordinator, resolve_connected_audio_peer_id};
-pub use focus::resolve_focus_peer_id;
+pub use focus::{FocusSync, FocusSyncTarget, resolve_focus_peer_id};
 pub use io_fabric_client::{
     ClientError, FabricClient, FakeFabricClient, UnixFabricClient, default_socket_path,
 };
@@ -16,6 +17,7 @@ pub use io_fabric_protocol::{
     DaemonStatus, EndpointDescriptor, EndpointDirection, EndpointId, EndpointKind,
     PeerAudioSuspension, PeerId, PeerLinkSnapshot, PeerLinkSpec, PeerLinkState, TrustedPeerRecord,
 };
+pub use queue::{IO_FABRIC_QUEUE_CAP, IoFabricQueue, IoFabricTask};
 
 use peer_card::{
     body_font, endpoint_row, endpoint_row_with_action, mono_font, peer_card, pill, section_font,
@@ -23,6 +25,14 @@ use peer_card::{
 };
 use rune::{El, LiveRegion, col, row, text};
 use rune_kit::{Button, ButtonVariant, Kit};
+
+/// Human-readable label for the default user `io-fabric` Unix socket.
+///
+/// Falls back to `"io-fabric.sock"` when the user socket path cannot be resolved.
+#[must_use]
+pub fn default_socket_label() -> String {
+    default_socket_path().map_or_else(|| "io-fabric.sock".to_owned(), |p| p.display().to_string())
+}
 
 /// Pure UI state snapshot for the shared I/O Routing panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,7 +58,7 @@ impl Default for IoFabricPanelState {
             error: None,
             busy: false,
             last_action: None,
-            socket_label: String::new(),
+            socket_label: default_socket_label(),
             preferred_out_device: None,
             preferred_mic_device: None,
             preferred_system_audio_target: None,
@@ -136,6 +146,92 @@ impl IoFabricPanelState {
             | IoFabricAction::DisconnectPeer(_)
             | IoFabricAction::ConnectTrusted { .. } => false,
         }
+    }
+
+    /// Apply a background status-poll outcome and report whether visible state changed.
+    ///
+    /// Updates `socket_label`, `status`, `error`, and clears `busy`. Returns `false` when the
+    /// snapshot is identical to the current state so hosts can skip a UI update.
+    pub fn apply_poll_result(
+        &mut self,
+        socket_label: String,
+        result: Result<DaemonStatus, String>,
+    ) -> bool {
+        let mut changed = false;
+        if self.socket_label != socket_label {
+            self.socket_label = socket_label;
+            changed = true;
+        }
+        if self.busy {
+            self.busy = false;
+            changed = true;
+        }
+        match result {
+            Ok(status) => {
+                if self.status.as_ref() != Some(&status) {
+                    self.status = Some(status);
+                    changed = true;
+                }
+                if self.error.take().is_some() {
+                    changed = true;
+                }
+            }
+            Err(err) => {
+                if self.status.take().is_some() {
+                    changed = true;
+                }
+                if self.error.as_deref() != Some(err.as_str()) {
+                    self.error = Some(err);
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Apply a background action outcome and report whether visible state changed.
+    ///
+    /// Updates `socket_label`, clears `busy`, and applies the status/note or error diff. When a
+    /// focus action fails, callers must clear their focus latch (`FocusSync::clear`) separately.
+    pub fn apply_action_result(
+        &mut self,
+        socket_label: String,
+        _was_focus: bool,
+        result: Result<(DaemonStatus, Option<String>), String>,
+    ) -> bool {
+        let mut changed = false;
+        if self.socket_label != socket_label {
+            self.socket_label = socket_label;
+            changed = true;
+        }
+        if self.busy {
+            self.busy = false;
+            changed = true;
+        }
+        match result {
+            Ok((status, note)) => {
+                if self.status.as_ref() != Some(&status) {
+                    self.status = Some(status);
+                    changed = true;
+                }
+                if self.error.take().is_some() {
+                    changed = true;
+                }
+                if self.last_action != note {
+                    self.last_action = note;
+                    changed = true;
+                }
+            }
+            Err(err) => {
+                // `_was_focus` is part of the contract so hosts can clear their focus latch; the
+                // panel state itself only tracks the visible error diff.
+                if self.error.as_deref() != Some(err.as_str()) {
+                    self.error = Some(err);
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     /// Apply an in-memory action against a [`FakeFabricClient`] (used in headless preview scenes).
@@ -954,5 +1050,122 @@ mod tests {
                 s.apply_preview_action(&act);
             });
         }
+    }
+
+    #[test]
+    fn default_socket_label_uses_default_panel_state() {
+        let state = IoFabricPanelState::default();
+        assert_eq!(state.socket_label, default_socket_label());
+        assert!(!state.socket_label.is_empty());
+    }
+
+    #[test]
+    fn apply_poll_result_reports_only_visible_changes() {
+        let mut state = IoFabricPanelState::default();
+        let status = FakeFabricClient::sample_desk()
+            .status()
+            .expect("sample desk status");
+
+        // First successful poll updates label/status/error/busy.
+        state.busy = true;
+        state.error = Some("old".to_owned());
+        assert!(state.apply_poll_result("sock-a".to_owned(), Ok(status.clone())));
+        assert_eq!(state.socket_label, "sock-a");
+        assert_eq!(state.status.as_ref(), Some(&status));
+        assert_eq!(state.error, None);
+        assert!(!state.busy);
+
+        // Identical successful poll is a no-op.
+        assert!(!state.apply_poll_result("sock-a".to_owned(), Ok(status.clone())));
+
+        // Error with different label still reports change and clears status.
+        assert!(state.apply_poll_result("sock-b".to_owned(), Err("offline".to_owned())));
+        assert_eq!(state.socket_label, "sock-b");
+        assert_eq!(state.status, None);
+        assert_eq!(state.error.as_deref(), Some("offline"));
+
+        // Repeated identical error is a no-op.
+        assert!(!state.apply_poll_result("sock-b".to_owned(), Err("offline".to_owned())));
+
+        // Identical error still clears busy and updates the socket label, reporting the change.
+        state.busy = true;
+        assert!(state.apply_poll_result("sock-c".to_owned(), Err("offline".to_owned())));
+        assert_eq!(state.socket_label, "sock-c");
+        assert_eq!(state.error.as_deref(), Some("offline"));
+        assert!(!state.busy);
+        assert!(!state.apply_poll_result("sock-c".to_owned(), Err("offline".to_owned())));
+
+        // Different error text reports change.
+        assert!(state.apply_poll_result("sock-b".to_owned(), Err("timeout".to_owned())));
+        assert_eq!(state.error.as_deref(), Some("timeout"));
+
+        // Recovery poll clears the error and restores status.
+        state.busy = true;
+        assert!(state.apply_poll_result("sock-b".to_owned(), Ok(status)));
+        assert_eq!(state.error, None);
+        assert!(state.status.is_some());
+        assert!(!state.busy);
+    }
+
+    #[test]
+    fn apply_action_result_reports_only_visible_changes_and_clears_busy() {
+        let mut state = IoFabricPanelState::default();
+        let status = FakeFabricClient::sample_desk()
+            .status()
+            .expect("sample desk status");
+
+        // Busy action clears busy and applies status/note/error.
+        state.busy = true;
+        state.error = Some("stale".to_owned());
+        assert!(state.apply_action_result(
+            "sock-a".to_owned(),
+            false,
+            Ok((status.clone(), Some("Devices refreshed".to_owned()))),
+        ));
+        assert_eq!(state.socket_label, "sock-a");
+        assert_eq!(state.status.as_ref(), Some(&status));
+        assert_eq!(state.error, None);
+        assert_eq!(state.last_action.as_deref(), Some("Devices refreshed"));
+        assert!(!state.busy);
+
+        // Identical successful action result is a no-op.
+        assert!(!state.apply_action_result(
+            "sock-a".to_owned(),
+            false,
+            Ok((status.clone(), Some("Devices refreshed".to_owned()))),
+        ));
+
+        // Changed note alone reports change.
+        assert!(state.apply_action_result(
+            "sock-a".to_owned(),
+            false,
+            Ok((status.clone(), Some("Preferred output: Desk".to_owned()))),
+        ));
+        assert_eq!(state.last_action.as_deref(), Some("Preferred output: Desk"));
+
+        // Failed focus action reports error diff; repeated identical failure is a no-op.
+        state.busy = true;
+        assert!(state.apply_action_result(
+            "sock-b".to_owned(),
+            true,
+            Err("focus failed".to_owned())
+        ));
+        assert_eq!(state.socket_label, "sock-b");
+        assert_eq!(state.error.as_deref(), Some("focus failed"));
+        assert!(!state.busy);
+        assert!(!state.apply_action_result(
+            "sock-b".to_owned(),
+            true,
+            Err("focus failed".to_owned()),
+        ));
+
+        // Recovery clears the error.
+        assert!(state.apply_action_result(
+            "sock-b".to_owned(),
+            false,
+            Ok((status, Some("Recovered".to_owned()))),
+        ));
+        assert_eq!(state.error, None);
+        assert_eq!(state.last_action.as_deref(), Some("Recovered"));
     }
 }

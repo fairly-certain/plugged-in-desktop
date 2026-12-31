@@ -110,6 +110,109 @@ fn strip_local_suffix(raw: &str) -> &str {
     trimmed
 }
 
+/// Active seat-focus target supplied to [`FocusSync::sync`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusSyncTarget<'a> {
+    pub focus_remote: bool,
+    pub peer_label: &'a str,
+    pub peer_daemon_id: Option<&'a str>,
+}
+
+/// Pure deduplication state for propagating KVM seat focus into `io-fabric`.
+///
+/// Tracks the last `(focus_remote, peer_key)` transition accepted so repeated seat updates do not
+/// issue redundant `FocusPeer` RPCs. Cleared when follow-focus is disabled, no seat session is
+/// active, the seat protocol becomes incompatible, or a focus RPC fails.
+#[derive(Clone, Debug, Default)]
+pub struct FocusSync {
+    last: Option<(bool, String)>,
+}
+
+impl FocusSync {
+    /// Clear the cached transition, forcing the next sync to evaluate a fresh RPC decision.
+    pub fn clear(&mut self) {
+        self.last = None;
+    }
+
+    /// Last accepted `(focus_remote, peer_key)` transition, if any.
+    #[must_use]
+    pub fn last(&self) -> Option<&(bool, String)> {
+        self.last.as_ref()
+    }
+
+    /// Whether no transition is currently cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.last.is_none()
+    }
+
+    /// Resolve the next focus [`PeerId`] to dispatch, updating the cached transition.
+    ///
+    /// Returns `Some(peer_id)` only when a `FocusPeer` RPC should be sent. Returns `None` when
+    /// follow-focus is disabled, there is no active seat target, no daemon status is available, the
+    /// transition is unchanged, resolution failed, or the initial sync can safely skip a redundant
+    /// RPC because the daemon already focuses that peer.
+    pub fn sync(
+        &mut self,
+        follow_mouse_focus: bool,
+        target: Option<FocusSyncTarget<'_>>,
+        status: Option<&DaemonStatus>,
+        force: bool,
+    ) -> Option<PeerId> {
+        if !follow_mouse_focus {
+            self.last = None;
+            return None;
+        }
+        let Some(target) = target else {
+            self.last = None;
+            return None;
+        };
+        let peer_key = target
+            .peer_daemon_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| target.peer_label.to_owned(), str::to_owned);
+        let transition = (target.focus_remote, peer_key);
+        if !force && self.last.as_ref() == Some(&transition) {
+            return None;
+        }
+        let status = status?;
+        let peer_id = resolve_focus_peer_id(
+            status,
+            target.focus_remote,
+            Some(target.peer_label),
+            target.peer_daemon_id,
+        )?;
+        let was_unsynced = self.last.is_none();
+        self.last = Some(transition);
+        // Only suppress a redundant RPC on initial sync when no prior FocusPeer could be in flight.
+        if !force && was_unsynced && status.focused_peer == peer_id {
+            return None;
+        }
+        Some(peer_id)
+    }
+}
+
+impl PartialEq for FocusSync {
+    fn eq(&self, other: &Self) -> bool {
+        self.last == other.last
+    }
+}
+
+impl Eq for FocusSync {}
+
+impl PartialEq<Option<(bool, String)>> for FocusSync {
+    fn eq(&self, other: &Option<(bool, String)>) -> bool {
+        &self.last == other
+    }
+}
+
+impl PartialEq<FocusSync> for Option<(bool, String)> {
+    fn eq(&self, other: &FocusSync) -> bool {
+        self == &other.last
+    }
+}
+
 pub(crate) fn normalize_slug(raw: &str) -> String {
     let base = strip_local_suffix(raw);
     let mut out = String::with_capacity(base.len());
@@ -340,5 +443,102 @@ mod tests {
             resolve_focus_peer_id(&empty_status, true, Some("unknown"), None),
             None
         );
+    }
+
+    #[test]
+    fn focus_sync_dedupes_transitions_and_skips_redundant_initial_rpc() {
+        let mac = PeerId::new("mac").expect("valid peer id");
+        let local = PeerId::new("local").expect("valid peer id");
+        let status = make_status("local", vec![make_peer("mac", None, None)], Vec::new());
+        let remote_target = FocusSyncTarget {
+            focus_remote: true,
+            peer_label: "mac",
+            peer_daemon_id: Some("  dmn_mac  "),
+        };
+        let local_target = FocusSyncTarget {
+            focus_remote: false,
+            peer_label: "mac",
+            peer_daemon_id: Some("dmn_mac"),
+        };
+        let mut sync = FocusSync::default();
+
+        // Disabled clears state and emits nothing.
+        assert_eq!(
+            sync.sync(false, Some(remote_target), Some(&status), false),
+            None
+        );
+        assert!(sync.is_empty());
+
+        // Enabled resolves remote target, trimming daemon id for the dedupe key.
+        assert_eq!(
+            sync.sync(true, Some(remote_target), Some(&status), false),
+            Some(mac.clone())
+        );
+        assert_eq!(sync.last(), Some(&(true, "dmn_mac".to_owned())));
+
+        // Identical transition is deduplicated.
+        assert_eq!(
+            sync.sync(true, Some(remote_target), Some(&status), false),
+            None
+        );
+
+        // Forced sync re-emits despite matching transition.
+        assert_eq!(
+            sync.sync(true, Some(remote_target), Some(&status), true),
+            Some(mac.clone())
+        );
+
+        // Transition to local fires once.
+        assert_eq!(
+            sync.sync(true, Some(local_target), Some(&status), false),
+            Some(local.clone())
+        );
+        assert_eq!(
+            sync.sync(true, Some(local_target), Some(&status), false),
+            None
+        );
+
+        // Clearing while daemon already focuses local suppresses the redundant initial RPC.
+        sync.clear();
+        assert_eq!(
+            sync.sync(true, Some(local_target), Some(&status), false),
+            None
+        );
+        assert_eq!(sync.last(), Some(&(false, "dmn_mac".to_owned())));
+
+        // Initial sync fires when daemon focus differs.
+        let mut stale = make_status("local", vec![make_peer("mac", None, None)], Vec::new());
+        stale.focused_peer = mac;
+        sync.clear();
+        assert_eq!(
+            sync.sync(true, Some(local_target), Some(&stale), false),
+            Some(local)
+        );
+    }
+
+    #[test]
+    fn focus_sync_falls_back_to_label_and_waits_for_status() {
+        let mut sync = FocusSync::default();
+        let target = FocusSyncTarget {
+            focus_remote: true,
+            peer_label: "  mac  ",
+            peer_daemon_id: Some("   "),
+        };
+        let status = make_status("local", vec![make_peer("mac", None, None)], Vec::new());
+
+        // Missing status leaves cache untouched and emits nothing.
+        assert_eq!(sync.sync(true, Some(target), None, false), None);
+        assert!(sync.is_empty());
+
+        // Blank daemon id falls back to the raw peer label for the dedupe key.
+        assert_eq!(
+            sync.sync(true, Some(target), Some(&status), false),
+            Some(PeerId::new("mac").expect("valid peer id"))
+        );
+        assert_eq!(sync.last(), Some(&(true, "  mac  ".to_owned())));
+
+        // No active seat target clears cached state.
+        assert_eq!(sync.sync(true, None, Some(&status), false), None);
+        assert!(sync.is_empty());
     }
 }
